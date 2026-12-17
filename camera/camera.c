@@ -17,6 +17,8 @@
 #include <ewoksys/vdevice.h>
 #include <ewoksys/proto.h>
 #include <ewoksys/usb_uvc.h>
+#include <ewoksys/posix_ipc.h>
+#include <ewoksys/ipc_router.h>
 #include <sys/shm.h>
 #include <graph/graph.h>
 #include <graph/graph_jpeg.h>
@@ -196,7 +198,12 @@ static void cam_try_start(void) {
 /* pull the newest complete frame out of the shm double buffer */
 static void cam_fetch_frame(void) {
 	usb_uvc_shm_header_t* h = _c.hdr;
-	if(h == NULL || h->seq == _c.last_seq) {
+	if(h == NULL)
+		return;
+	int guarded = h->reserved[1] == USB_UVC_NOTIFY;
+	uint32_t stamp = __atomic_load_n(&h->reserved[0], __ATOMIC_ACQUIRE);
+	uint32_t seq = h->seq;
+	if((guarded && (stamp & 1)) || seq == _c.last_seq) {
 		return;
 	}
 	uint32_t idx = h->index;
@@ -205,10 +212,12 @@ static void cam_fetch_frame(void) {
 		return;
 	}
 	memcpy(_c.copy, _c.shm_buf[idx], size);
-	if(h->index != idx) {
+	__atomic_thread_fence(__ATOMIC_ACQUIRE);
+	if(h->index != idx || seq != h->seq ||
+			(guarded && stamp != __atomic_load_n(&h->reserved[0], __ATOMIC_RELAXED))) {
 		return; /* flipped mid-copy: retry next loop pass */
 	}
-	_c.last_seq = h->seq;
+	_c.last_seq = seq;
 
 	if(_c.format == UVC_FRAME_FMT_YUY2) {
 		yuy2_to_argb(_c.copy, size, _c.yuy2_g);
@@ -313,6 +322,8 @@ static void loop(void* p) {
 	xwin_t* xwin = (xwin_t*)p;
 	uint64_t now = kernel_tic_ms(0);
 
+	/* A corrupt frame must not keep the UI spinning on an unchanged seq. */
+	uint32_t observed = _c.hdr ? _c.hdr->seq : 0;
 	if(_c.streaming) {
 		cam_fetch_frame();
 		if(now - _c.fps_t0 >= 1000) {
@@ -332,6 +343,19 @@ static void loop(void* p) {
 	}
 
 	xwin_repaint(xwin);
+	if(_c.hdr && _c.hdr->reserved[1] == USB_UVC_NOTIFY &&
+			ipc_router_get_mode() != IPC_MODE_LEGACY) {
+		uint32_t epoch;
+		px_key_t key = {_c.shm_id, PX_VIDEO, PX_READ};
+		if(px_epoch(&epoch) == 0) {
+			uint32_t seq = _c.hdr->seq;
+			if(seq != observed && seq != _c.last_seq)
+				return;
+			uint64_t deadline = px_now() + FRAME_US;
+			if(!px_watch(epoch, deadline, &key, 1) || px_now() >= deadline)
+				return;
+		}
+	}
 	usleep(FRAME_US);
 }
 
