@@ -26,6 +26,7 @@
 #include <ewoksys/proto.h>
 #include <ewoksys/kernel_tic.h>
 #include <ewoksys/usb_uvc.h>
+#include <ewoksys/posix_ipc.h>
 
 /* isochronous transport + speed query live in bsp_usb.c */
 extern int  bsp_usb_isoc_in_open(bsp_usb_dev_t* dev, uint8_t ep_addr,
@@ -397,6 +398,8 @@ static bool uvc_shm_create(uint32_t cap) {
     h->cap = cap;
     h->index = 0;
     h->seq = 0;
+    h->reserved[0] = 0;
+    h->reserved[1] = USB_UVC_NOTIFY;
     h->size = 0;
     return true;
 }
@@ -536,13 +539,15 @@ static void uvc_publish(const uint8_t* data, uint32_t size) {
         _uvc.dropped++;
         return;
     }
+    __atomic_add_fetch(&h->reserved[0], 1, __ATOMIC_ACQ_REL);
     uint32_t back = h->index ^ 1u;
     memcpy(_uvc.shm_buf[back], data, size);
     h->size = size;
     __sync_synchronize();
-    h->seq++;
     h->index = back;
-    __sync_synchronize();
+    h->seq++;
+    __atomic_add_fetch(&h->reserved[0], 1, __ATOMIC_RELEASE);
+    px_signal(PX_VIDEO, _uvc.shm_id, PX_READ);
     _uvc.frames++;
     _uvc.bytes += size;
 }
