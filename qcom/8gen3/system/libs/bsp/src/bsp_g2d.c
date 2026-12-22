@@ -123,10 +123,19 @@ static int gpu_buf_ok(ewokos_addr_t phy) {
 	return (phy != 0);
 }
 
+/* Capture the synchronous probe before device_run publishes /dev/g2d.
+   Later 3D/CL probes and runtime faults must not change the boot result. */
+static char a2d_boot[64] = "unprobed";
+
 int32_t bsp_g2d_init(void) {
-	/* 2D is optional to the daemon: probe (gated) so an opted-in board
-	   reports A2D availability; never fail init. */
-	(void)adreno_2d_available();
+	if (adreno_2d_available())
+		snprintf(a2d_boot, sizeof(a2d_boot), "ready");
+	else if (!adreno_dev()->init_tried)
+		snprintf(a2d_boot, sizeof(a2d_boot), "disabled");
+	else
+		snprintf(a2d_boot, sizeof(a2d_boot), "failed rc=%d", adreno_dev()->init_rc);
+	if (g_g2d_avail != 1)
+		slog("qcom8gen3 g2d: A2D boot %s, client CPU fallback\n", a2d_boot);
 	return G2D_OK;
 }
 
@@ -144,6 +153,12 @@ uint32_t bsp_g2d_version(void) {
 }
 
 int32_t bsp_g2d_cmd(int argc, char** argv, char* buf, uint32_t len) {
+	if (argc == 1 && argv && argv[0] && strcmp(argv[0], "status") == 0) {
+		/* No register reads, power votes, retries or test submissions. */
+		snprintf(buf, len, "Adreno 690 A2D boot=%s wedged=%d",
+		         a2d_boot, adreno_wedged());
+		return 0;
+	}
 	if (argc > 0 && argv && argv[0] &&
 	    (strcmp(argv[0], "submit") == 0 || strcmp(argv[0], "stat") == 0))
 		return adreno_ring_cmd(argc, argv, buf, len);
@@ -168,6 +183,10 @@ int32_t bsp_g2d_fill(uint32_t* argb, ewokos_addr_t argb_phy, int32_t argb_w, int
 		return G2D_ERR_NOT_SUPPORTED;
 	if (!gpu_buf_ok(argb_phy))
 		return G2D_ERR_FAILED;
+	/* The solid compute kernel stores opaque colours without blending. */
+	if ((argb_w & 15) && (color >> 24) == 255)
+		return a2d_result(adreno_compute_fill_alpha(argb_phy, argb_w, argb_h,
+				x, y, w, h, color));
 	return a2d_result(adreno_2d_fill(argb_phy, argb_w, argb_h, (uint32_t)argb_w * 4u,
 			x, y, w, h, color, 0));
 }
@@ -206,7 +225,10 @@ int32_t bsp_g2d_blt(uint32_t* argb_src, ewokos_addr_t src_phy, int32_t src_w, in
 		return G2D_ERR_NOT_SUPPORTED;
 	if (!gpu_buf_ok(src_phy) || !gpu_buf_ok(dst_phy))
 		return G2D_ERR_FAILED;
-	if (sw != dw || sh != dh)
+	/* A2D requires 64-byte pitches. The packed compute kernel indexes
+	   pixels by width, so a 1:1 scale copies odd-width SHM surfaces
+	   without CPU staging. It declines overlapping allocations. */
+	if (sw != dw || sh != dh || (src_w & 15) || (dst_w & 15))
 		return a2d_result(adreno_compute_scale(src_phy, src_w, src_h,
 			sx, sy, sw, sh, dst_phy, dst_w, dst_h, dx, dy, dw, dh, 0));
 	return a2d_result(adreno_2d_copy(src_phy, src_w, src_h, (uint32_t)src_w * 4u,

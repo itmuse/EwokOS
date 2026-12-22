@@ -171,6 +171,7 @@ int main(int argc, char** argv) {
     /* Panel-side power knobs (DCS sleep-in/out over the DSI command DMA
        engine) ride dev.cmd; powerd drives them on the TW220. */
     fbdisplayd_set_dev_cmd(dsi_panel_dev_cmd);
+    fbdisplayd_enable_gop_damage();
     /* No CPU flush-rect hook: partial dirty-rect pushes by the CPU into
        the UC-mapped scan-out leave stale pixels (bottom-anchored regions
        like the statusbar). Partial updates instead ride the library's g2d
