@@ -1141,7 +1141,7 @@ static int set_stdio(const char* dev, int pid, uint32_t uuid) {
 		return -1;
 	}
 
-	const int fds[] = {0, 1, VFS_BACKUP_FD0, VFS_BACKUP_FD1};
+	const int fds[] = {0, 1, 2, VFS_BACKUP_FD0, VFS_BACKUP_FD1};
 	bool keep = false;
 	for(int to : fds) {
 		if(fd == to)

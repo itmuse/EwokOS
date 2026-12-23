@@ -110,17 +110,17 @@ int main() {
     uuid = 43;
     assert(attach() < 0 && closes == 2 && !dups);
     uuid = 42;
-    for (int n : {0, 1, 125, 126, 3}) {
+    for (int n : {0, 1, 2, 125, 126, 3}) {
         fd = n;
         closes = dups = 0;
         assert(!attach());
-        assert(closes == (n == 3) && dups == 3 + closes);
+        assert(closes == (n == 3) && dups == 4 + closes);
     }
-    bad_to = 1;
-    assert(attach() < 0 && closes == 2 && env_calls == 5);
+    bad_to = 2;
+    assert(attach() < 0 && closes == 2 && env_calls == 6);
     bad_to = -1;
     env_error = -1;
-    assert(attach() < 0 && closes == 3 && env_calls == 6);
+    assert(attach() < 0 && closes == 3 && env_calls == 7);
     child = -1;
     assert(launch(0, nullptr) == 1 && !execs);
     child = 7;
