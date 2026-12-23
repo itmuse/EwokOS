@@ -15,7 +15,7 @@ CFLAGS += -I $(BUILD_DIR)/include
 COMMON_OBJS = $(ARCH)/himax_protocol.o $(ARCH)/himax_gpio.o $(ARCH)/hx_algo.o \
 		$(ARCH)/himax_mt.o
 TARGET = $(TARGET_DIR)/drivers/matebook/himaxd
-NSPI = $(ewokos)/machines/qcom/8gen3/system/libs/bsp/$(ARCH)/src/spi.o
+NSPI = ../../../../system/libs/bsp/$(ARCH)/src/spi.o
 NATIVE_TRANS = $(ARCH)/himax_native_transport.o $(ARCH)/himax_fifo.o $(NSPI)
 
 all: $(TARGET)
@@ -26,7 +26,7 @@ $(TARGET): $(ARCH)/himaxd.o $(COMMON_OBJS) $(NATIVE_TRANS) $(BUILD_DIR)/lib/libe
 $(ARCH)/himax_native_transport.o: himax_native_transport.c himax_gpio.h \
 		native/himax_fifo.h
 	@mkdir -p $(ARCH)
-	$(CC) $(CFLAGS) -I . -I native -I $(ewokos)/machines/qcom/8gen3/system/libs/bsp/include -c $< -o $@
+	$(CC) $(CFLAGS) -I . -I native -I ../../../../system/libs/bsp/include -c $< -o $@
 
 $(ARCH)/himax_fifo.o: native/himax_fifo.c native/himax_fifo.h
 	@mkdir -p $(ARCH)

@@ -6,11 +6,11 @@
 #include <stdio.h>
 #include <string.h>
 
-#include "../../../libs/bsp/include/bsp/gpi_dma.h"
+#include "../../../../../system/libs/bsp/include/bsp/gpi_dma.h"
 #include "../himax_protocol.h"
 #include "../native/himax_native_spi.h"
 #define QCOM8GEN3_GPI_DMA_TEST
-#include "../../../libs/bsp/src/gpi_dma.c"
+#include "../../../../../system/libs/bsp/src/gpi_dma.c"
 
 int main(void) {
     /* Mode 3 config: CPOL=1, CPHA=1, packed, CS deasserted, div ~ 2. */
