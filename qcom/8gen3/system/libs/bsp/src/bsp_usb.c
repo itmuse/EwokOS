@@ -851,6 +851,9 @@ int bsp_usb_ep_clear_halt(bsp_usb_dev_t* dev, uint8_t ep_addr) {
 
 /* ---------------- mass storage (bulk-only transport) ---------------- */
 
+#ifdef GAOKUN3_USB_MSC
+#include "msc.h"
+#else
 #define MSC_BULK_TIMEOUT_MS 800u  /* 单次数据阶段上限: 坏盘一次读最多吃 usbhostd 0.8s (HID 间隙有界) */
 #define MSC_CBW_TIMEOUT_MS 500u
 
@@ -1142,6 +1145,8 @@ static int msc_attach(bsp_usb_dev_t* dev, uint8_t iface_num,
     return 0;
 }
 
+#endif
+
 /* fork the fat32fsd mount daemon for a claimed MSC device; called from
    bsp_usb_poll with /dev/usb0 guaranteed registered */
 static void msc_mount_spawn(void) {
@@ -1167,6 +1172,17 @@ static void msc_mount_spawn(void) {
 
 /* Scan the config descriptor for the first bulk-only mass-storage interface. */
 int bsp_usb_msc_probe(bsp_usb_dev_t* dev, const uint8_t* cfg, int cfg_len) {
+#ifdef GAOKUN3_USB_MSC
+    if (!dev || !dev->on_xhci || cfg_len <= 0 ||
+            gaokun_msc_probe(&dev->xdev, cfg, (uint32_t)cfg_len) != 0)
+        return -1;
+    _msc.dev = dev;
+    _msc.ready = _msc.claimed = true;
+    _msc.sector_size = USB_MSC_SECTOR_SIZE;
+    _msc.sector_count = (uint32_t)gaokun_msc_capacity();
+    _msc_mount_pending = true;
+    return 0;
+#else
     const usb_iface_desc_t* msc_iface = NULL;
     uint8_t ep_in = 0, ep_out = 0;
     uint16_t mps_in = 0, mps_out = 0;
@@ -1221,6 +1237,7 @@ int bsp_usb_msc_probe(bsp_usb_dev_t* dev, const uint8_t* cfg, int cfg_len) {
     }
     return msc_attach(dev, msc_iface->bInterfaceNumber,
             ep_in, ep_out, mps_in, mps_out);
+#endif
 }
 
 /* device (or the tree it sits on) is gone: tell the fs daemon to exit
@@ -1229,6 +1246,9 @@ void bsp_usb_msc_detach(bsp_usb_dev_t* dev) {
     if (!_msc.claimed || _msc.dev != dev) {
         return;
     }
+#ifdef GAOKUN3_USB_MSC
+    gaokun_msc_detach(&dev->xdev);
+#endif
     _msc_mount_pending = false;
     if (_msc.child_pid > 0) {
         /* fire-and-forget: the device is already gone, the daemon only
@@ -1244,13 +1264,17 @@ bool bsp_usb_msc_attached(bsp_usb_dev_t* dev) {
 
 /* sector transport served to fat32fsd over FS_CMD_DEV_CNTL */
 static int usb_msc_read_sectors(uint32_t sector, uint32_t count, proto_t* out) {
-    uint8_t cdb[10];
     uint32_t len = count * USB_MSC_SECTOR_SIZE;
     uint8_t buf[USBMSC_MAX_SECTORS * USB_MSC_SECTOR_SIZE];
 
     if (len > sizeof(buf)) {
         return -1;
     }
+#ifdef GAOKUN3_USB_MSC
+    if (gaokun_msc_read(sector, buf, count) != count)
+        return -1;
+#else
+    uint8_t cdb[10];
     memset(cdb, 0, sizeof(cdb));
     cdb[0] = SCSI_OPCODE_READ10;
     put_be32(cdb + 2, sector);
@@ -1259,24 +1283,29 @@ static int usb_msc_read_sectors(uint32_t sector, uint32_t count, proto_t* out) {
     if (usb_msc_command(cdb, 10, true, buf, len) != 0) {
         return -1;
     }
+#endif
     PF->add(out, buf, len);
     return 0;
 }
 
 static int usb_msc_write_sectors(uint32_t sector, uint32_t count,
         const void* data, int32_t data_len) {
-    uint8_t cdb[10];
     uint32_t len = count * USB_MSC_SECTOR_SIZE;
 
     if ((uint32_t)data_len < len) {
         return -1;
     }
+#ifdef GAOKUN3_USB_MSC
+    return gaokun_msc_write(sector, data, count) == count ? 0 : -1;
+#else
+    uint8_t cdb[10];
     memset(cdb, 0, sizeof(cdb));
     cdb[0] = SCSI_OPCODE_WRITE10;
     put_be32(cdb + 2, sector);
     cdb[7] = (uint8_t)(count >> 8);
     cdb[8] = (uint8_t)(count & 0xFFu);
     return usb_msc_command(cdb, 10, false, (void*)data, len);
+#endif
 }
 
 int bsp_usb_msc_cntl(vdevice_t* vdev, int from_pid, int cmd,
@@ -1286,7 +1315,12 @@ int bsp_usb_msc_cntl(vdevice_t* vdev, int from_pid, int cmd,
 
     switch (cmd) {
     case USBMSC_CMD_STATS: {
+#ifdef GAOKUN3_USB_MSC
+        usbmsc_stats_t stats;
+        gaokun_msc_stats(&stats);
+#else
         usbmsc_stats_t stats = _msc_stats;
+#endif
         xhci_get_wait_stats(&stats);
         PF->add(out, &stats, sizeof(stats));
         return 0;
