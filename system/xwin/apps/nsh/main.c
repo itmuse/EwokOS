@@ -225,9 +225,25 @@ static void app_loop(void *data) {
     if(wait) x_wait_event_timeout(win->x,wait);
 }
 
+/* The test runs several clicks in one x_run callback. Give libx the
+ * retries it would normally get between events, or desktop_submit can
+ * skip the next paint while the previous frame is waiting for xserverd. */
+static bool smoke_present(xwin_t *win) {
+    for (int retry = 0; win->present_pending && retry < 1000; ++retry) {
+        xwin_retry_pending_presents();
+        if (win->present_pending) usleep(1000);
+    }
+    if (win->present_pending) puts("NSH smoke: timed out presenting frame");
+    return !win->present_pending;
+}
+
 /* Run the original TSX test through the mounted window. */
 static void smoke_loop(void *data) {
     xwin_t *win = data;
+    if (!smoke_present(win)) {
+        xwin_close(win);
+        return;
+    }
     desktop_begin_frame();
     desktop_submit();
     fsinfo_t info;
@@ -242,6 +258,7 @@ static void smoke_loop(void *data) {
 
     grect_t r = win->xinfo->wsr;
     for (int i = 0; i < 64; ++i) {
+        if (!smoke_present(win)) break;
         int target = nsh_test_step(i == 0);
         if (target < 0) {
             passed = target == -1 && i > 0;
