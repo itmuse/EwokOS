@@ -35,7 +35,7 @@ bool bsp_usb_xhci_owned(bsp_usb_dev_t *);
 HEADER
 printf '#endif\n' >> "$TEST_OUT/bsp/bsp_usb.h"
 printf '#include <stdint.h>\nuint64_t kernel_tic_ms(int);\n' > "$TEST_OUT/ewoksys/kernel_tic.h"
-printf 'void klog(const char *, ...);\n' > "$TEST_OUT/ewoksys/klog.h"
+printf 'void slog(const char *, ...);\n' > "$TEST_OUT/ewoksys/klog.h"
 "${CC:-cc}" -std=c99 -D_DEFAULT_SOURCE -g -O1 -Wall -Wextra -fsanitize=address,undefined \
     -fno-omit-frame-pointer -I"$TEST_OUT" \
     -I"$REPO_DIR/system/basic/libc/libewoksys/ewoksys/include" \
