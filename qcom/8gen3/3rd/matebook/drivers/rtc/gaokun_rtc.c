@@ -96,6 +96,7 @@ static uint32_t g_clock_seeds;
 static uint8_t g_warned_disabled;
 static uint8_t g_warned_stopped;
 static uint8_t g_warned_unset;
+static uint8_t g_efi_seed;
 
 static int gaokun_rtc_time_valid(uint64_t seconds)
 {
@@ -526,7 +527,19 @@ static int gaokun_rtc_seed(void)
     if (!gaokun_rtc_refresh()) {
         return 0;
     }
-    if (!g_hw_valid) return 0;
+    if (!g_hw_valid) {
+        uint32_t offset;
+        if (!g_ops.get_boot_offset || !g_ops.get_boot_offset(g_ops.ctx, &offset))
+            return 0;
+        uint32_t seconds = g_raw_sec + offset;
+        if (!gaokun_rtc_time_valid(seconds) || seconds > 0x7fffffffU) return 0;
+        g_ops.set_clock_seconds(g_ops.ctx, seconds);
+        g_clock_seeds++;
+        g_efi_seed = g_trusted = 1U;
+        g_failure = "efi-readonly";
+        slog("matebook-rtc: using EFI RTCInfo until explicit set, unix=%u\n", seconds);
+        return 1;
+    }
     g_ops.set_clock_seconds(g_ops.ctx, g_hw_sec);
     g_clock_seeds++;
     g_trusted = 1U;
@@ -585,7 +598,7 @@ void gaokun_rtc_dump(void)
 
 int gaokun_rtc_init(void)
 {
-    gaokun_rtc_ops_s ops;
+    gaokun_rtc_ops_s ops = {0};
 
     if (gaokun_rtc_hw_open(&ops) != 0 || !gaokun_rtc_ops_valid(&ops)) {
         return 0;
@@ -629,11 +642,13 @@ int gaokun_rtc_init(void)
     g_warned_disabled = 0U;
     g_warned_stopped = 0U;
     g_warned_unset = 0U;
+    g_efi_seed = 0U;
     g_trusted = 0U;
 
     /* Not fatal: the node is up, poll() retries and `set` can still seed
      * the clock. */
     if (gaokun_rtc_seed()) {
+        if (g_efi_seed) return 1;
         g_failure = "ready";
         slog("matebook-rtc: PMK8350 ready rtc_apid=%d sdam_apid=%d offset=0x%x unix=%llu\n",
              g_rtc_apid, g_sdam_apid, (unsigned)g_offset,
@@ -653,6 +668,8 @@ void gaokun_rtc_poll(void)
     if (!gaokun_rtc_bound()) {
         return;
     }
+    /* Never migrate a firmware seed during sync or drift correction. */
+    if (g_efi_seed) return;
     g_polls++;
     clock_sec = g_ops.get_clock_seconds(g_ops.ctx);
 
@@ -696,6 +713,7 @@ int gaokun_rtc_set_time(uint64_t unix_seconds)
     if (!gaokun_rtc_bound()) {
         return GAOKUN_RTC_SET_REFUSED;
     }
+    g_efi_seed = 0U;
     g_ops.set_clock_seconds(g_ops.ctx, unix_seconds);
     g_trusted = 1U;
     g_force_sync = 0U;

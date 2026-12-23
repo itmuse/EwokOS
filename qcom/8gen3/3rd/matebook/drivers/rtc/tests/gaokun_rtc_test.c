@@ -263,9 +263,18 @@ static int mock_read32(void *ctx, uintptr_t address, uint32_t *value)
     return -1;
 }
 
+static uint32_t mock_boot_offset;
+static int mock_get_boot_offset(void *ctx, uint32_t *offset)
+{
+    (void)ctx;
+    *offset = mock_boot_offset;
+    return mock_boot_offset != 0;
+}
+
 int gaokun_rtc_hw_open(gaokun_rtc_ops_s *ops)
 {
     ops->ctx = NULL;
+    ops->get_boot_offset = mock_get_boot_offset;
     ops->map = mock_map;
     ops->read32 = mock_read32;
     ops->write32 = mock_write32;
@@ -759,10 +768,35 @@ static void case_report_is_safe(void)
     gaokun_rtc_dump();
 }
 
+static void case_efi_seed(void)
+{
+    setup();
+    mock_boot_offset = TEST_BASE_SEC + 120 - 100001;
+    CHECK(gaokun_rtc_init() == 1);
+    CHECK(!g_efi_seed);
+    setup();
+    mock_put_u32(5U, GAOKUN_RTC_OFFSET, 0U);
+    CHECK(gaokun_rtc_init() == 1);
+    CHECK(strcmp(g_failure, "efi-readonly") == 0);
+    CHECK_U64(mock_get_clock_seconds(NULL), TEST_BASE_SEC + 120);
+    for (unsigned i = 0; i < 180; i++) gaokun_rtc_poll();
+    CHECK_U64(g_write_attempts, 0);
+    CHECK_U64(mock_get_u32(5U, GAOKUN_RTC_OFFSET), 0);
+    CHECK(gaokun_rtc_set_time(TEST_BASE_SEC) == GAOKUN_RTC_SET_OK);
+    CHECK_U64(g_writes, 1);
+    setup();
+    mock_put_u32(5U, GAOKUN_RTC_OFFSET, 0U);
+    mock_boot_offset = 1;
+    CHECK(gaokun_rtc_init() == 0);
+    CHECK_U64(mock_clock_sets, 0);
+    mock_boot_offset = 0;
+}
+
 int main(void)
 {
     printf("running suite: gaokun_rtc\n");
     case_unbound_core_is_inert();
+    case_efi_seed();
     case_seed();
     case_set_initializes_unset_offset();
     case_explicit_set();

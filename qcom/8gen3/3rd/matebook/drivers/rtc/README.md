@@ -93,7 +93,7 @@ reports a stage name instead of hanging.
 | Clock | kernel RTC timestamp (`OSSysCtrlGet/SetRtcTimestamp`), seeded into the kernel | the daemon's own clock published on `/dev/time`; EwokOS has no kernel RTC timestamp |
 | Set path | `power_class` `power_set_rtc_time` (used by Settings) | `devcmd /dev/time set ...` (uid <= 1) |
 | Locking | spinlock: IPC thread beside the poller thread | none: single-task vdevice, `loop_step` and the IPC handlers share one thread |
-| Unset SDAM6 | EFI loader captures Qualcomm's `RTCInfo` variable before `ExitBootServices`; the offset is recovered and migrated to SDAM6 | not available: the 8gen3 loader (`efi/main.c`) does not capture it, so the stage stays `sdam-unset` until the first `set` |
+| Unset SDAM6 | EFI loader captures Qualcomm's `RTCInfo` variable before `ExitBootServices`; the offset is recovered and migrated to SDAM6 | optional read-only RTCInfo seed, no migration until explicit `set` |
 | MMIO mapping | systemd `map_physical_at` | `SYS_MEM_MAP`, same virtual addresses |
 | Delays | busy-wait on `CNTVCT_EL0`, `OSSelfNanoSleep` above 200 us | `kernel_tic_spin_until()` on the same counter, `usleep()` above 200 us |
 | Battery | same daemon (`gaokun_power.c`) | separate daemon: `../powerd` |
@@ -180,12 +180,15 @@ the device (reference commit `04350bce`, "gaokun3:rtc ok").  What differs on
 the wire is only the hosting: `SYS_MEM_MAP` instead of the systemd mapper,
 and the ewoksys clocks.
 
-Known gap on this side: without the loader's `RTCInfo` capture a never-set
-SDAM6 stays unset until the first `set`.  Porting
-`platform/Gaokun3/board/efi/rtc_capture.h` into `efi/main.c` (the record
-goes to byte `0x100` of the GOP information page at `0x8efff000`) and
-restoring the core's fallback would make that first boot automatic; that
-touches the loader shared by every 8gen3 board, so it is left out here.
+For the optional fallback, build the matching kernel and use
+`make -C efi GAOKUN3=1 efi` from the 8gen3 directory. The loader reads
+RTCInfo before the final memory map and appends the converted offset to
+bootinfo. Bit 8 in serial_flags distinguishes the extension from unused
+memory left by older loaders. The kernel publishes it via platform_data.
+A valid SDAM6 date always wins. Only after successful hardware reads and
+an invalid SDAM6 date can a valid EFI seed publish the clock. In this
+case status is `efi-readonly` and periodic persistence is suspended until
+an explicit `set`. Generic EFI builds do not query RTCInfo.
 
 This is a gaokun3 driver, not an 8gen3 one.  The TW220 bring-up
 (`3rd/robokala/drivers/powerd/README.md`) found that RW-window writes to
@@ -206,7 +209,6 @@ and the SDAM6 offset are those of Linux
 
 - NTP.  Run `timed` instead where network time is available.
 - Alarm / wake timers of the PMIC RTC.
-- The EFI `RTCInfo` recovery (see above).
 
 One limit is inherited rather than chosen: the `/dev/time` reply carries
 the second count as a 32-bit integer (libc's `proto_read_int()`), exactly

@@ -9,6 +9,7 @@
 #define QCOM8GEN3_PLATFORM_H
 
 #include <stdint.h>
+#include "gaokun_rtc_info.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -53,6 +54,7 @@ typedef struct {
     qcom8gen3_fb_info_t fb;
     qcom8gen3_rd_info_t rd;
     qcom8gen3_sd_info_t sd;
+    gaokun_efi_rtc_info_s rtc;
 } qcom8gen3_platform_data_t;
 
 #ifdef __cplusplus

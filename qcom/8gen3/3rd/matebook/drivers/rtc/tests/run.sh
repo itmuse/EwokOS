@@ -12,3 +12,7 @@ cc -std=c99 -Wall -Wextra -Werror -I.. \
   ../rtc_time.c rtc_time_test.c -o rtc_time_test
 ./rtc_time_test
 rm -f rtc_time_test
+
+cc -std=c99 -Wall -Wextra -Werror rtc_capture_test.c -o rtc_capture_test
+./rtc_capture_test
+rm -f rtc_capture_test

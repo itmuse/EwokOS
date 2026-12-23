@@ -37,7 +37,7 @@ x: x_sys
 # RAM-disk hand-off layout, plus the Adreno 690 GPU physical-address map).
 platform_headers:
 	@mkdir -p $(BUILD_DIR)/include
-	@cp -p ../include/qcom8gen3_platform.h $(BUILD_DIR)/include/
+	@cp -p ../include/gaokun_rtc_info.h ../include/qcom8gen3_platform.h $(BUILD_DIR)/include/
 	@cp -p ../include/qcom8gen3_adreno.h $(BUILD_DIR)/include/
 
 # Adreno 690 firmware (GMU / SQE / board-selected signed zap). Redistributable

@@ -16,6 +16,11 @@
  * normal convention, so no assembly shim is required.
  */
 #include "efi.h"
+#include "../include/gaokun_rtc_info.h"
+#if defined(QCOM8GEN3_GAOKUN3) && !defined(QCOM8GEN3_QEMU_TEST) && !defined(QCOM8GEN3_VIRT)
+#include "rtc_capture.h"
+#define CAPTURE_RTCINFO 1
+#endif
 
 /* Must match the selected platform's kernel/config.mk, mkos.lds.S and ABI
  * header.  QCOM8GEN3_QEMU_TEST exercises the firmware handoff without touching
@@ -96,6 +101,7 @@ typedef struct {
     /* Device model from the firmware DTB /model, handed to the kernel so it
      * can publish the real board name in sys_info.machine (MACHINE_MAX). */
     char model[32];
+    gaokun_efi_rtc_info_s rtc;
 } qcom8gen3_bootinfo_t;
 #endif
 
@@ -3088,6 +3094,10 @@ uint64_t efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE* SystemTable) {
      * exception handler are still alive. */
     memcpy((void*)(uintptr_t)QCOM8GEN3_KERNEL_PHYS, kbuf, ksize);
 
+#ifdef CAPTURE_RTCINFO
+    gaokun_efi_rtc_info_s rtc;
+    gaokun_efi_capture_rtc_offset(gST, &rtc);
+#endif
     /* ---- final memory map (must be the last Boot Service call before EBS) ---- */
     if (get_memory_map() != 0) {
         con_puts("[uefi] FATAL: GetMemoryMap failed\n");
@@ -3126,6 +3136,10 @@ uint64_t efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE* SystemTable) {
      * decides at runtime whether to bring UART17 up and print diagnostics. */
     bi->serial_flags = (g_uart17_ok ? 1u : 0u) |
                        (g_serial_mode == 1 ? 2u : 0u);
+#ifdef CAPTURE_RTCINFO
+    bi->rtc = rtc;
+    bi->serial_flags |= GAOKUN_EFI_RTC_PRESENT;
+#endif
     bi->rd_base = (uint64_t)(uintptr_t)rbuf;
     bi->rd_size = rsize;
     bi->rd_flags = rd_flags;

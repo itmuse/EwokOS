@@ -4,6 +4,9 @@
 #include <unistd.h>
 
 #include <ewoksys/kernel_tic.h>
+#include <ewoksys/sys.h>
+#include <qcom8gen3_platform.h>
+#include <string.h>
 #include <ewoksys/syscall.h>
 
 #include "gaokun_rtc.h"
@@ -94,12 +97,25 @@ static void hw_set_clock_seconds(void *ctx, uint64_t seconds)
     publish_clock(seconds);
 }
 
+static int hw_boot_offset(void *ctx, uint32_t *offset)
+{
+    sys_info_t info;
+    qcom8gen3_platform_data_t pd;
+    (void)ctx;
+    if (sys_get_sys_info(&info) != 0) return 0;
+    memcpy(&pd, info.platform_data, sizeof(pd));
+    if (pd.rtc.magic != GAOKUN_EFI_RTC_MAGIC || pd.rtc.status != 0) return 0;
+    *offset = pd.rtc.unix_offset;
+    return 1;
+}
+
 int gaokun_rtc_hw_open(gaokun_rtc_ops_s *ops)
 {
     if (ops == NULL) {
         return -1;
     }
     ops->ctx = NULL;
+    ops->get_boot_offset = hw_boot_offset;
     ops->map = hw_map;
     ops->read32 = hw_read32;
     ops->write32 = hw_write32;
