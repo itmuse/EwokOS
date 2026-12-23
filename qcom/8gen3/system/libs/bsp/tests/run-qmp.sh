@@ -10,7 +10,7 @@ case $(uname -s) in
 esac
 ${CC:-clang} -DGK_RVN_KB12 -DGK_RVN_HS2 -I system/gui/libs/hid/include -std=c11 -g -O1 -fsanitize=address,undefined \
     -fno-omit-frame-pointer -ffunction-sections -fdata-sections "$gc_sections" \
-    -DGK_RVN_QMP \
+    -DGK_RVN_QMP -DGK_RVN_MP7 -DGK_RVN_PHYC8=1 \
     -I "$bsp"/include \
     -I "$bsp"/../../../include \
     -I system/gui/libs/usb/include \
