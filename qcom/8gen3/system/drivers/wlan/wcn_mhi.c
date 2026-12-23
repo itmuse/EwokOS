@@ -13,7 +13,7 @@
 #include "wcn_sta.h"
 #include "wcn_wpa.h"
 #include "wcn_net.h"
-#include <bsp/pcie.h>
+#include "wcn_profile.h"
 #include <ewoksys/dma.h>
 #include <ewoksys/klog.h>
 #include "wcn_util.h"
@@ -74,20 +74,7 @@ static struct {
 
 const char *wcn_firmware_path(const char *name) {
     static char path[160];
-    /* The QCNFA765 nfa765 payload is byte-identical in the linux-firmware
-     * hw2.0 and hw2.1 directories (AMSS/M3/regdb/board-2.bin). The endpoint
-     * revision is therefore accepted as hw2.0 or hw2.1 while this image tree
-     * keeps one canonical hw2.1 copy. The 17cb:0108 form is what replacement
-     * cards report; using the generic image makes firmware fall back to a
-     * generated MAC instead of exposing the module's calibrated identity. */
-    const uint32_t nfa765_qcom =
-            ((uint32_t)QCOM8GEN3_PCIE_WLAN_SUBSYS_QCOM_DID << 16) |
-            QCOM8GEN3_PCIE_WLAN_SUBSYS_QCOM_VID;
-    const uint32_t nfa765_alt =
-            ((uint32_t)QCOM8GEN3_PCIE_WLAN_SUBSYS_ALT_DID << 16) |
-            QCOM8GEN3_PCIE_WLAN_SUBSYS_ALT_VID;
-    const char *dir = (w.subsystem == nfa765_qcom ||
-            w.subsystem == nfa765_alt) ? "nfa765/" : "";
+    const char *dir = wcn_board_qcnfa765(w.subsystem) ? "nfa765/" : "";
     snprintf(path, sizeof(path),
             "/etc/firmware/ath11k/WCN6855/hw2.1/%s%s", dir, name);
     return path;
@@ -168,10 +155,7 @@ int wcn_attach(void) {
         qcom8gen3_pcie_device_t device;
         if (qcom8gen3_pcie_service_get_device((unsigned)i, &device))
             return -1;
-        if (device.vendor_id == QCOM8GEN3_PCIE_WLAN_VENDOR_ID &&
-                device.device_id == QCOM8GEN3_PCIE_WLAN_DEVICE_ID &&
-                qcom8gen3_pcie_wlan_subsystem_supported(device.subsystem_vendor,
-                        device.subsystem_device)) {
+        if (qcom8gen3_pcie_is_wlan(&device)) {
             w.pcie = device;
             found = 1;
             break;
@@ -218,10 +202,7 @@ int wcn_attach(void) {
     wcn_wmi_set_hardware_seed(seed);
     wcn_board_set_subsystem(w.pcie.subsystem_vendor, w.pcie.subsystem_device);
     wcn_log("wcn: firmware profile=%s\n",
-            (w.subsystem == (((uint32_t)QCOM8GEN3_PCIE_WLAN_SUBSYS_QCOM_DID << 16) |
-                    QCOM8GEN3_PCIE_WLAN_SUBSYS_QCOM_VID) ||
-             w.subsystem == (((uint32_t)QCOM8GEN3_PCIE_WLAN_SUBSYS_ALT_DID << 16) |
-                    QCOM8GEN3_PCIE_WLAN_SUBSYS_ALT_VID)) ? "nfa765" : "common");
+            wcn_board_qcnfa765(w.subsystem) ? "nfa765" : "common");
     w.bar_phys = w.pcie.bar_phys[0];
     if (qcom8gen3_pcie_map_bar(&w.pcie, 0, BAR_VA, BAR_SIZE)) {
         wcn_log("wcn: attach failed: BAR0 map phys=%llx size=%x\n",
