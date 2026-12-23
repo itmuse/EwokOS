@@ -2,6 +2,7 @@
 #define QCOM8GEN3_HW_ARCH_H
 
 #include <stdint.h>
+#include <gaokun_rtc_info.h>
 #include <mm/mmu.h>
 
 /*
@@ -330,6 +331,7 @@ typedef struct {
 
     /* Device model from the firmware DTB /model (MACHINE_MAX bytes). */
     char model[32];
+    gaokun_efi_rtc_info_s rtc;
 } qcom8gen3_bootinfo_t;
 
 /* low-level debug console (bsp/dbg.c) */

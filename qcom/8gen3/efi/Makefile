@@ -131,6 +131,9 @@ LOADER_CFLAGS = -ffreestanding -fno-stack-protector -fno-stack-check \
 	-fPIE -fvisibility=hidden -mgeneral-regs-only -mstrict-align \
 	-O2 -Wall -Wextra -I.
 
+ifeq ($(GAOKUN3),1)
+LOADER_CFLAGS += -DQCOM8GEN3_GAOKUN3
+endif
 ifeq ($(TEST_QEMU),1)
 LOADER_CFLAGS += -DQCOM8GEN3_QEMU_TEST
 endif
@@ -261,13 +264,15 @@ endif
 	@echo "==== $@ created from prebuilt kernel/system outputs ===="
 	@python3 mklz4.py "$@" "$@.lz4"
 
-$(LOADER_EFI): $(LOADER_ELF) mkpefi.py
+$(LOADER_EFI): $(LOADER_ELF) mkpefi.py force_loader
 	python3 mkpefi.py $(LOADER_ELF) $(LOADER_EFI) 10
 
-$(LOADER_ELF): $(LOADER_OBJ) linker.ld
+$(LOADER_ELF): $(LOADER_OBJ) linker.ld force_loader
 	$(LD) $(LOADER_OBJ) $(LOADER_LDFLAGS) -o $@
 
-$(LOADER_OBJ): main.c efi.h
+# Recompile when switching board flags even with an existing main.o.
+.PHONY: force_loader
+$(LOADER_OBJ): main.c efi.h rtc_capture.h ../include/gaokun_rtc_info.h force_loader
 	$(CC) $(LOADER_CFLAGS) -c $< -o $@
 
 clean:

@@ -21,6 +21,7 @@
 /* Host services, called from the daemon's single thread only. */
 typedef struct gaokun_rtc_ops {
     void *ctx;
+    int (*get_boot_offset)(void *ctx, uint32_t *offset);
     int (*map)(void *ctx, uintptr_t va, uint64_t pa, uint32_t size);
     int (*read32)(void *ctx, uintptr_t address, uint32_t *value);
     void (*write32)(void *ctx, uintptr_t address, uint32_t value);

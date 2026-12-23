@@ -7,7 +7,7 @@ BUILD_DIR = $(SYS_DIR)/build_$(ARCH)/$(HW)
 TARGET_DIR = ../../build
 
 LDFLAGS = -L $(BUILD_DIR)/lib
-CFLAGS += -I $(BUILD_DIR)/include -I ../../../../include
+CFLAGS += -I ../../../../include -I $(BUILD_DIR)/include
 
 SRCS = rtc.c gaokun_rtc.c gaokun_rtc_hw.c rtc_time.c
 OBJS = $(addprefix $(ARCH)/,$(SRCS:.c=.o))

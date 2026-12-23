@@ -157,6 +157,8 @@ void sys_info_init_arch(void) {
     pd.rd.size = (uint32_t)_bi.rd_size;
     pd.rd.flags = _bi.rd_flags;
     pd.rd.boot_source = _bi.boot_source;
+    if (_bi_valid && (_bi.serial_flags & GAOKUN_EFI_RTC_PRESENT))
+        pd.rtc = _bi.rtc;
     memcpy(_sys_info.platform_data, &pd,
             sizeof(pd) < PLATFORM_DATA_SIZE ? sizeof(pd) : PLATFORM_DATA_SIZE);
 
