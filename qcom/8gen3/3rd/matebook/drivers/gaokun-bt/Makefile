@@ -4,7 +4,7 @@ include $(SYS_DIR)/platform/$(ARCH)/make.rule
 TARGET = ../../build/drivers/matebook/gaokun-bt
 BTD_DIR = $(SYS_DIR)/gui/drivers/btd
 CFLAGS += -I$(SDK_DIR)/include -I$(SYS_DIR)/gui/libs/bt/include -I$(SYS_DIR)/gui/libs/hid/include
-SRCS = geni_uart.c qca_uart_protocol.c uart_transport.c btd.c btd_known.c btd_classic.c btd_l2cap.c btd_hid.c btd_le.c
+SRCS = geni_uart.c qca_uart_protocol.c uart_transport.c btd.c btd_known.c btd_classic.c btd_l2cap.c btd_hid.c btd_le.c btd_p256.c
 OBJS = $(addprefix $(ARCH)/,$(SRCS:.c=.o))
 vpath %.c $(BTD_DIR)
 $(ARCH)/btd.o: CFLAGS += -DGK_BT_INIT_BACKOFF=1
