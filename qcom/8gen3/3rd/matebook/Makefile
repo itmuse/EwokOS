@@ -12,7 +12,7 @@ $(DRIVERS):
 	$(MAKE) -C drivers/$@
 
 test:
-	@set -e; for driver in $(DRIVERS); do $(MAKE) -C drivers/$$driver test; done
+	@set -e; for driver in $(filter-out gaokun-usb,$(DRIVERS)); do $(MAKE) -C drivers/$$driver test; done
 
 clean:
 	@set -e; for driver in $(DRIVERS); do $(MAKE) -C drivers/$$driver clean; done
@@ -42,3 +42,13 @@ overlay: $(BOARD_DRIVERS) audio firmware profile
 	cp build/drivers/matebook/gaokun-usb build/drivers/8gen3/usbhostd
 	# init filters the canonical pcied path when the RAMFS already owns PCIe.
 	cp build/drivers/matebook/gaokun-pcied build/drivers/8gen3/pcied
+
+# Host-only RVN tests exercise the USB producer, keyb0 reader and
+# simulated controllers. No tablet, firmware package or cross SDK needed.
+EWOK_ROOT := $(if $(ewokos),$(abspath $(ewokos)),$(abspath ../../../../..))
+.PHONY: test-keyboard
+test: test-keyboard
+test-keyboard:
+	sh "$(EWOK_ROOT)/system/gui/drivers/usbhostd/tests/run.sh"
+	sh "$(EWOK_ROOT)/system/gui/drivers/usbhostd/tests/run-rvn-reader.sh"
+	$(MAKE) -C drivers/gaokun-usb test ewokos="$(EWOK_ROOT)"

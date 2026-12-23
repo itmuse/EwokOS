@@ -59,3 +59,24 @@ touch alignment, radio connectivity, audio output and NPU execution still
 need device validation. The overlay leaves the existing soundd LPASS
 hardware gate in place and does not create /etc/snd.lpass. It does not
 include the external QAIRT runtime.
+
+## Magnetic keyboard (Huawei RVN-KB12)
+
+The board overlay includes the keyboard in the early USB host. The
+persistent profile already connects hid_keybd to /dev/usb0 and the X
+input client to /dev/keyb0. No second USB owner is needed.
+
+The HID implementation follows the gk-rvn-qmp worktree (f001803a5 plus
+its later MI_02 changes). The cover exposes 12d1:10b8, MI_00 mouse and
+MI_02 keyboard/pointing input on interrupt endpoint 0x81. The driver
+keeps Report protocol for the shared touchpad and accepts eight-byte
+keyboard frames as well as a matching tagged keyboard layout. Detaching
+the keyboard releases held keys. Temporary raw report logging and port
+reset commands from the working copy are excluded.
+
+Run `make -C hardwares/qcom/8gen3/3rd/matebook test-keyboard` from the
+repository root for the offline HID, reader, controller and storage tests.
+The reader test mocks USB and VFS boundaries. On hardware, check for an
+advancing HC0 MFINDEX, root port 3 enumeration, MI_02 with kbd=1, actual
+typing, and release after detach. The default firmware profile leaves
+experimental HS2 and QMP setup disabled. See drivers/gaokun-usb/README.md.
