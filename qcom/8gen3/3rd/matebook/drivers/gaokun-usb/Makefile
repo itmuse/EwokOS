@@ -19,9 +19,19 @@ endif
 else ifeq ($(GK_RVN_QMP),1)
 $(error GK_RVN_QMP requires GK_RVN_HS2=1)
 endif
+# The deployed QMP image applies the Gaokun3 PHYC selector-0 override.
+# This also changes dwc3_hs2_reset_t, so use a separate object directory.
+GK_RVN_PHYC8 ?= $(GK_RVN_QMP)
+ifeq ($(GK_RVN_PHYC8),1)
+ifneq ($(GK_RVN_HS2),1)
+$(error GK_RVN_PHYC8 requires GK_RVN_HS2=1)
+endif
+PROFILE := $(PROFILE)-phyc8
+CFLAGS += -DGK_RVN_PHYC8=1
+endif
 OBJDIR = $(ARCH)/$(PROFILE)
 OBJS = $(addprefix $(OBJDIR)/,usbhostd.o bsp_usb.o msc.o xhci.o dwc3.o)
-CFLAGS += -I. -I$(BSP)/include -I$(BUILD_DIR)/include \
+CFLAGS += -I. -I$(BSP)/include -I$(BSP)/../../../include -I$(BUILD_DIR)/include \
           -I$(SYS_DIR)/gui/libs/usb/include -I$(SYS_DIR)/gui/libs/hid/include
 
 .PHONY: all clean test
@@ -50,9 +60,9 @@ $(TARGET): force-link $(OBJS) $(addprefix $(BUILD_DIR)/lib/,libbsp.a libhid.a li
 	$(LD) -Ttext=100 $(OBJS) -o $@ -L$(BUILD_DIR)/lib $(BSP_LFLAGS) -lusb -lhid $(EWOK_LIBC)
 
 test:
-	sh tests/run.sh
-	sh $(BSP)/tests/run-typec.sh
-	sh $(BSP)/tests/run-qmp.sh
+	ewokos="$(abspath $(ewokos))" sh tests/run.sh
+	ewokos="$(abspath $(ewokos))" sh $(BSP)/tests/run-typec.sh
+	ewokos="$(abspath $(ewokos))" sh $(BSP)/tests/run-qmp.sh
 
 clean:
 	rm -f $(ARCH)/*/*.o $(ARCH)/*/*.d $(TARGET)

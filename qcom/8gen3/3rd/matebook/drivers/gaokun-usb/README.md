@@ -32,15 +32,18 @@ The MateBook target builds its own xHCI, DWC3 and BSP USB objects.
 Only the six-port internal controller's direct full-speed device on root
 port 3 gets the eight-byte EP0 prefix, descriptor recovery and deferred
 retry policy. The USB-C controllers and external hubs keep their normal
-enumeration path. The default profile relies on firmware for the PHYs.
+enumeration path. Building this driver directly defaults to firmware-managed PHYs.
 Port snapshots use the existing USB lock and leave change bits pending.
 
 The separate experimental build options GK_RVN_HS2=1 and, additionally,
 GK_RVN_QMP=1 compile hardware bring-up paths. HS2 can change suspend
 and clock settings on a matched board. The one-shot HS2 reset and QMP
 initialization retain the source runtime gates. No experiment markers
-are installed by this target. Keep the default firmware profile for normal
-builds. A successful host simulation cannot establish that the internal
+are installed by this target. The explicit MateBook overlay selects HS2
+and QMP together. Set both to 0 for firmware-only operation. With QMP,
+GK_RVN_PHYC8 defaults to 1 to reproduce the deployed HS2 sequence
+(default X0 0x63, board override 0x67 after X3). Set GK_RVN_PHYC8=0
+to omit the override. PHYC8 requires HS2. A successful host simulation cannot establish that the internal
 controller clock advances or the keyboard enumerates on a real tablet.
 
 The host-only test target includes simulated controllers, descriptor
