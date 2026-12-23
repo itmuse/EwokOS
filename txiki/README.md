@@ -10,8 +10,9 @@ in the parent EwokOS checkout for the networking configuration.
 
 A static `/bin/tjs` assembled from:
 
-- **QuickJS-ng 0.17.0** at `7b5f588e` from the EwokOS SDK. Both `nsh` and
-  `tjs` link `libquickjs.a` from `system/basic/libs/quickjs`.
+- **QuickJS-ng** from the EwokOS SDK. Both `nsh` and `tjs` link
+  `libquickjs.a`. The parent checkout records the exact upstream release
+  and EwokOS extensions in `system/basic/libs/quickjs/README.md`.
 - **libuv** at `dd9f081c` (the revision txiki.js pins), with the EwokOS
   platform patch in `patches/libuv-ewokos.patch`
 - **txiki.js** at `4cf1ecce`, with patches for stack sizing, decompression, file watching and XWin in
