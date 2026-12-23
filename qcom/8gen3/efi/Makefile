@@ -227,6 +227,11 @@ endif
 	@cp -p "$(SYSTEM_ROOT)/drivers/timerd" \
 		"$(SYSTEM_ROOT)/drivers/piped" "$(SYSTEM_ROOT)/drivers/ramfsd" \
 		"$(SYSTEM_ROOT)/drivers/nulld" "$(RAMFS_STAGING)/drivers/"
+ifeq ($(GAOKUN3),1)
+ifeq ($(filter 1,$(KUDA_TEST) $(WIFI_TEST) $(SELF_ROOT)),)
+	@python3 ../3rd/matebook/rvn_profile.py ramfs "$(SYSTEM_ROOT)" "$(RAMFS_STAGING)"
+endif
+endif
 ifeq ($(KUDA_TEST),1)
 	@mkdir -p "$(RAMFS_STAGING)/lib/kuda" "$(RAMFS_STAGING)/etc/firmware/adreno"
 	@cp -p "$(SYSTEM_ROOT)/drivers/8gen3/g2dd" "$(RAMFS_STAGING)/drivers/8gen3/"
