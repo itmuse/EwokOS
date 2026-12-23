@@ -85,6 +85,32 @@ typedef struct xhci_dev {
 	xhci_ep_t eps[XHCI_MAX_EPS]; /* indexed by DCI, [1] = EP0 */
 } xhci_dev_t;
 
+/* Diagnostic history, maintained by the existing event and CSC paths. */
+typedef struct {
+	uint32_t boot, last, last_change, seen_flags;
+	uint32_t psc_events, csc_acks, rises, falls;
+} xhci_port_history_t;
+
+/* Preserve the original SET_ADDRESS result across a descriptor-first retry
+ * and the Disable Slot completion that would otherwise erase the evidence. */
+typedef struct {
+    bool enabled;
+    unsigned next_request, last_request; /* zero means direct SET_ADDRESS */
+    unsigned attempts8;
+    const char *stage8;
+    int cc8;
+    unsigned direct_attempts, bsr_attempts, slot, mps;
+    int direct_cc, bsr_cc, desc_cc, bytes, addr_cc;
+    const char *stage, *desc_error;
+    uint32_t desc_residue;
+    bool probing, recovering;
+    const char *wait_result, *recovery_stage;
+    unsigned timeouts, fatals, recoveries, recovery_cc, recovery_residue;
+    int recovery_cmd_cc, dequeue_cc;
+    unsigned streak, skipped;
+    uint64_t retry_ms;
+} xhci_fs_diag_t;
+
 struct xhci_hc {
 	bool     present;
 	/*
@@ -124,6 +150,8 @@ struct xhci_hc {
 	uint32_t port_change;
 	/* slot id -> device backref for event routing */
 	xhci_dev_t* slot_dev[XHCI_MAX_SLOTS + 1];
+	xhci_port_history_t history[XHCI_MAX_PORTS];
+	xhci_fs_diag_t fs3;
 };
 
 /* USB setup packet comes from the shared usb_defs.h (usb_setup_pkt_t) */
@@ -140,6 +168,11 @@ int  xhci_init(xhci_hc_t* hc, int id, ewokos_addr_t cap_base);
    handler. The handler must only wake/mark the owner; event-ring draining is
    still performed by xhci_process_events() in the owner thread. */
 void xhci_irq_enable(xhci_hc_t* hc);
+/* Only for the previously validated, never-used MP host under usb_lock. */
+bool xhci_mp_set_run(xhci_hc_t* hc, bool run);
+/* Stopped MP only. Returns 1 if reset, 0 if skipped, -1 if unusable. */
+int xhci_mp_reset_unused(xhci_hc_t* hc, uint32_t *cmd, uint32_t *sts);
+bool xhci_mp_restore_ports(xhci_hc_t* hc);
 void xhci_process_events(xhci_hc_t* hc);
 
 /* root ports (1-based) */

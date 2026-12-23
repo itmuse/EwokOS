@@ -73,6 +73,12 @@ static int fake_usleep(useconds_t us) {
     elapsed_ms += (us + 999) / 1000;
     return 0;
 }
+int32_t kernel_tic_nsec(uint64_t *ns) { *ns = elapsed_ms * 1000000; return 0; }
+int32_t sys_interrupt_setup(uint32_t irq, interrupt_handler_t *handler) {
+    assert(handler->data < BSP_USB_NUM_XHC);
+    assert(irq == QCOM8GEN3_XHCI_IRQ[handler->data]);
+    return -1;
+}
 uint64_t kernel_tic_ms(int zone) { (void)zone; return elapsed_ms; }
 void slog(const char* fmt, ...) { (void)fmt; }
 ewokos_addr_t dma_alloc(uint32_t size) {
@@ -217,6 +223,15 @@ static void test_missing_controller(void) {
 }
 
 int main(void) {
+    setup();
+    assert(bsp_usb_init() == 0);
+#ifdef GK_RVN_KB12
+    assert(_xhcs[0].fs3.enabled && _xhcs[0].fs3.next_request == 8);
+    assert(!_xhcs[1].fs3.enabled && !_xhcs[2].fs3.enabled);
+    assert(!strcmp(_mp.stage, "firmware") && !_mp.clock_stage);
+#else
+    assert(!_xhcs[0].fs3.enabled);
+#endif
     test_roles();
     test_controllers();
     test_missing_controller();
