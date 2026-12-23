@@ -75,10 +75,18 @@ typedef struct {
 
 static inline bool qcom8gen3_pcie_wlan_subsystem_supported(uint16_t vendor,
 		uint16_t device) {
+#if defined(PLATFORM_GAOKUN3) && PLATFORM_GAOKUN3
+	/* Soldered WCN6855. The controller and function IDs remain mandatory,
+	 * while the subsystem IDs are only used for board calibration. */
+	(void)vendor;
+	(void)device;
+	return true;
+#else
 	return (vendor == QCOM8GEN3_PCIE_WLAN_SUBSYS_QCOM_VID &&
 			device == QCOM8GEN3_PCIE_WLAN_SUBSYS_QCOM_DID) ||
 		(vendor == QCOM8GEN3_PCIE_WLAN_SUBSYS_ALT_VID &&
 			device == QCOM8GEN3_PCIE_WLAN_SUBSYS_ALT_DID);
+#endif
 }
 
 static inline bool qcom8gen3_pcie_is_wlan(const qcom8gen3_pcie_device_t *device) {
