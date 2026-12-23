@@ -122,7 +122,7 @@ static void switch_sys(int32_t u_id, int32_t g_id) {
 | `@/bin/ipcserv <程序> [挂载点]` | 以后台服务方式启动程序（可注册到 core） |
 | `@/bin/bgrun <命令>` | 后台运行 |
 | `@set_stdio <设备>` | 切换标准输入输出设备 |
-| `@export VAR=值` | 设置环境变量（如 `TZ` 时区、`XTHEME` 主题） |
+| `@export VAR=值` | 设置环境变量（如 `TZ` 时区） |
 | `@echo ...` | 打印 |
 
 完整版系统（带图形）的脚本在
@@ -133,6 +133,10 @@ static void switch_sys(int32_t u_id, int32_t g_id) {
 > 配置文件体系小结：内核配置是 `/etc/kernel/kernel.conf`（简单键值对），
 > 各服务用 JSON 配置（如 `/etc/console.json`），启动编排用 `.rd` 脚本。
 > 三者都是"谁用谁读"，没有集中的配置管理器。
+>
+> 内核的任务容量由唯一的 `max_task_num` 配置项决定（钳制在 256–4096）；
+> 任务表、vsyscall 的 `proc_info[]` 窗口、用户态 pid/tid 表都按它定大小。
+> 旧的 `max_proc_num` / `max_task_per_proc` 两项已废除（第 07 章）。
 
 ## 11.3 会话与 shell：提示符是怎么出现的
 

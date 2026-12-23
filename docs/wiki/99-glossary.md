@@ -95,6 +95,22 @@
 | **zombie** | — | A process that has exited but not yet been reaped by its parent; occupies a process-table slot. | Ch. 07 |
 | **context hijacking** | — | In single-task IPC mode, the kernel directly borrows the service process's main context to execute a callback. | Ch. 09 |
 
+## 4b. SMP Locking & RCU
+
+| Term | Full name | Meaning and explanation | Appears in |
+|---|---|---|---|
+| **BKL** | Big Kernel Lock | One global spinlock serializing every kernel entry. EwokOS keeps it: microkernel critical sections are microsecond-scale, so contention is low. | Ch. 33 |
+| **RCU** | Read-Copy-Update | Readers dereference published pointers locklessly; writers defer freeing the old version until every core passes a quiescent state. EwokOS ships a small "RCU-lite". | Ch. 33 |
+| **QS** | Quiescent State | A point where a core provably holds no RCU-protected reference: context switch, return to user, idle entry. | Ch. 33 |
+| **grace period** | — | The window from un-publication until every core has reported a QS; deferred frees wait for it. EwokOS uses a generation counter advanced by the 1Hz zombie sweep. | Ch. 33 |
+| **call_rcu** | — | Queues a callback to free an object after one grace period; on UP builds it runs immediately. | Ch. 33 |
+| **expedited rendezvous** | — | stop-machine-lite: IPI every core to a park point (local TLB flush + generation-stamped ack) so the initiator can retarget PTEs safely — unlocks SMP page compaction. The generation stamp invalidates stale acks across back-to-back quanta (no ABA race). | Ch. 33 |
+| **TLB shootdown** | — | Cross-core TLB invalidation after a mapping change. The full `flush_tlb()` uses IPI/SBI remote fences; inside the rendezvous only `flush_tlb_local()` is legal, or parked cores deadlock it. | Ch. 23/33 |
+| **klockstat** | — | Guest tool over `SYS_KLOCK_STATS`: BKL acquire/contention counts, wait/hold totals, longest hold with its syscall site, log2-usec hold histogram; `-r` resets, `-w` measures a window. | Ch. 33 |
+| **compaction quantum** | — | One work-budgeted slice of the restartable compaction scan (validation checks + `page_move` attempts); the BKL and rendezvous are dropped between quanta so a large evacuation never stalls other cores for its whole duration. | Ch. 33 |
+| **reserve partition** | — | The page free list split into [general \| shm-reserve \| dma-reserve]: general allocation drains general RAM first, shm-reserve next, dma-reserve last, so unmovable kernel pages stay out of the ranges where compaction must win windows. | Ch. 05/33 |
+| **page-table pool** | — | A fixed physical region carved at boot (`kalloc_pt_pool_init`) serving all page-table pages via `kalloc_page_table`/`kfree_page_table`; tables are unmovable (referenced by TABLE descriptors, refs==0), so keeping them in one region keeps shm/dma compaction windows winnable. Falls back to `kalloc_page` when drained. | Ch. 05/07/33 |
+
 ## 5. IPC and the Microkernel
 
 | Term | Full name | Meaning and explanation | Appears in |
@@ -150,7 +166,7 @@
 | **wsr / winr** | Workspace / Window Rect | The workspace rect (where the app draws) / the window outer-frame rect (including title bar, borders, shadow; computed by xwm). | Ch. 20 |
 | **frame_g** | Frame Graph | Each window's decoration-layer shared-memory canvas, on which xwm draws the title bar/buttons/borders. | Ch. 20 |
 | **frame areas (hot zones)** | — | The hit-test rectangles for the title bar, close/maximize/minimize buttons, and resize corner — computed by xwm, cached by xserverd. | Ch. 20 |
-| **theme** | — | A window-appearance style pack (ewokwm, misawm, openlook, etc.), chosen by `XTHEME`. | Ch. 13 |
+| **theme** | — | A window-appearance style pack (ewokwm, misawm, openlook, etc.), chosen by the `"theme"` key in `/etc/x/x.json`. | Ch. 13 |
 | **ARGB** | Alpha-Red-Green-Blue | 32 bits per pixel: 8 bits of alpha + three color channels. | Ch. 13 |
 | **font rendering** | — | Turning character outlines into pixel rasters, provided by the fontd service. | Ch. 13 |
 
@@ -170,7 +186,7 @@
 | **ir3** | — | mesa freedreno's shader compiler back end for Adreno (a6xx target). | Ch. 27/28 |
 | **SASS** | Shader ASSembly | NVIDIA's native GPU machine instruction set (sm_87 on GA10B). | Ch. 27 |
 | **cubin** | CUDA binary | An ELF container of compiled NVIDIA GPU code (SASS) plus kernel metadata. | Ch. 27/28 |
-| **PTX** | Parallel Thread Execution | NVIDIA's virtual ISA; KUDA does not JIT it — compile offline with `nvcc -cubin`. The in-house replacement kudacc has been started (Ch. 31); verification is still in progress. | Ch. 28/31 |
+| **PTX** | Parallel Thread Execution | NVIDIA's virtual ISA; KUDA deliberately does not JIT it — the operator set is closed, so compile offline with `kudacc` or `nvcc -cubin` (Ch. 31; GA10B, raspi5 and Adreno 690 board-verified). | Ch. 28/31 |
 | **JIT** | Just-In-Time compilation | Compiling at load/run time instead of ahead of time. | Ch. 28 |
 | **QMD** | Queue Meta Data | The NVIDIA launch descriptor (v3.0 on GA10B) describing grid/block/params for a compute launch. | Ch. 27/28/32 |
 | **CUDA Graph** | — | A recorded set of kernel launches and their dependencies, replayed with one call; KUDA implements the `cuGraph*` driver-API surface (`kuGraph*`) with kernel/empty nodes only. | Ch. 32 |
@@ -213,6 +229,11 @@
 | **prefill / decode** | — | The prompt-processing phase (all prompt tokens at once) vs the token-by-token generation phase. | Ch. 30 |
 | **SSE** | Server-Sent Events | HTTP streaming of `data:` lines; the OpenAI `"stream": true` wire format, terminated by `data: [DONE]`. | Ch. 30 |
 | **FCFS** | First Come, First Served | The vLLM subset's scheduling order. | Ch. 30 |
+| **SGLang subset** | — | EwokOS's SGLang-compatible serving layer (`projects/SGLang`): RadixAttention prefix cache + cache-aware scheduler + `Engine`/`launch_server`, pure Python importing the vllm package. | Ch. 34 |
+| **RadixAttention** | — | SGLang's KV prefix cache: a radix tree over token ids sharing computed pages across requests and turns, with lock refs and LRU eviction; the EwokOS tree is page-granular. | Ch. 34 |
+| **LPM** | Longest Prefix Match | The SGLang subset's cache-aware admission order: longest cached prefix first, FCFS breaks ties. | Ch. 34 |
+| **retract preemption** | — | Returning a running request to the waiting queue when pages run out, keeping its computed full pages cached so re-admission hits its own prefix. | Ch. 34 |
+| **chunked prefill** | — | Budgeting a long prompt's prefill across several engine steps instead of one giant step. | Ch. 34 |
 | **WPR** | Write Protected Region | The secure carve-out GA10B firmware boots from (WPR1). | Ch. 27 |
 | **PMU** | Power Management Unit | GA10B's power microcontroller running an RTOS; its dmesg ring must be acked. | Ch. 27 |
 | **FECS / GPCCS** | Front End / GPC Context Switch | The GR falcon microcontrollers handling context switch, HS-signed at boot. | Ch. 27 |

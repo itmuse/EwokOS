@@ -7,12 +7,13 @@ window.KUDA_MAP = {
   repo: "MisaZhu/ewokos",
   updated: "2026-12",
 
-  /* top navigation: hash routes #/home, #/screenshots, #/kuda */
+  /* top navigation: hash routes #/screenshots, #/hardware, #/kuda, #/related;
+     the cover (#/home) is reached by clicking the EWOKOS brand, not a tab */
   nav: [
-    { id: "home", label: "Cover" },
     { id: "screenshots", label: "Screenshots" },
     { id: "hardware", label: "Real Hardware" },
-    { id: "kuda", label: "KUDA Platform Map" }
+    { id: "kuda", label: "KUDA Platform Map" },
+    { id: "related", label: "Related Projects" }
   ],
 
   home: {
@@ -20,7 +21,7 @@ window.KUDA_MAP = {
     title: "A microkernel OS, from boot log to GPU compute",
     lines: [
       "Written from scratch: kernel, user-space services, native libc and an X-like desktop.",
-      "Pick an entry — the running system, the boards it runs on, or the CUDA-compatible compute story."
+      "Pick an entry — the running system, the boards it runs on, the CUDA-compatible compute story, or the projects around it."
     ],
     entries: [
       {
@@ -35,7 +36,7 @@ window.KUDA_MAP = {
         view: "kuda",
         kicker: "ENTRY 02 · GPU COMPUTE",
         name: "KUDA / kudacc Platform Map",
-        desc: "One CUDA source, six real boards: the driver-level runtime, the retargetable compiler with four backends, the build/load path and the toolset on top.",
+        desc: "One CUDA source, six real boards: the driver-level runtime, the retargetable compiler with five backends, the build/load path and the toolset on top.",
         image: "images/raspi5.png",
         foot: "6 BSPs · 5 backends · measured on board"
       },
@@ -43,10 +44,18 @@ window.KUDA_MAP = {
         view: "hardware",
         kicker: "ENTRY 03 · ON THE BOARDS",
         name: "Real Hardware Gallery",
-        desc: "Photos from the devices themselves: handhelds, a robot and bar-type DSI panels booting and running the same desktop — no emulator in sight.",
+        desc: "Photos from the devices themselves: handhelds, a robot, bar-type DSI panels and Snapdragon 2-in-1 laptops booting and running the same desktop — no emulator in sight.",
         image: "images/hardware/handheld-trio-desktop.jpg",
         pad: true,
-        foot: "6 photos · handhelds / robot / bar panels"
+        foot: "8 photos · handhelds / robot / bar panels / 8gen3 2-in-1s"
+      },
+      {
+        view: "related",
+        kicker: "ENTRY 04 · AROUND EWOKOS",
+        name: "Third-party & Related Projects",
+        desc: "Open-source projects built on or around EwokOS, each in its own repository: framework ports, ready-to-boot images and more — what they are and where to find them.",
+        image: "images/related/ewokos-desktop-ui.png",
+        foot: "3 projects · Qt port / VM images / desktop"
       }
     ]
   },
@@ -64,7 +73,11 @@ window.KUDA_MAP = {
       { image: "images/shots/xapps.jpg",   tag: "APPS · XAPPS",    name: "App launcher",      desc: "Native apps and folders: calendar, calculator, SndPlayer, xread, ereader, macemu, nesemu, Vulkan/OpenGL demos and more." },
       { image: "images/shots/sysinfo.jpg", tag: "SYSTEM · SYSINFO", name: "sysinfo dashboard", desc: "Live memory and per-core CPU usage with the physical memory map, refreshing every second in xconsole." },
       { image: "images/shots/xprocs.jpg",  tag: "SYSTEM · XPROCS", name: "Process monitor",   desc: "xprocs lists every service: drivers, daemons and apps are ordinary user-space processes with per-process CPU and heap." },
-      { image: "images/shots/widgets.jpg", tag: "GUI · WIDGETS",   name: "Desktop widgets",   desc: "xcores CPU/memory graphs and an analog clock beside a shell running ps -af — 55 tasks, ~3% memory used." }
+      { image: "images/shots/widgets.jpg", tag: "GUI · WIDGETS",   name: "Desktop widgets",   desc: "xcores CPU/memory graphs and an analog clock beside a shell running ps -af — 55 tasks, ~3% memory used." },
+      { image: "images/shots/theme-opencde.jpg", tag: "THEME · OPENCDE", name: "OpenCDE (SGI 4Dwm) theme", desc: "Motif/4Dwm-style decoration: the Setup appearance pane behind an xconsole running ps -af over a patterned wallpaper." },
+      { image: "images/shots/theme-macosx.jpg", tag: "THEME · MACOSX", name: "macOS-style theme + Vulkan teapot", desc: "The macosx theme with traffic-light buttons: Setup appearance, the vkteapot Vulkan demo and xcores per-core CPU graphs." },
+      { image: "images/shots/cards-finder.jpg", tag: "APPS · GAMES & FILES", name: "Cards & finder", desc: "Klondike solitaire (Cards), the xfinder file manager and xcores CPU/memory graphs sharing one desktop." },
+      { image: "images/shots/theme-misa-glass.jpg", tag: "THEME · MISA GLASS", name: "Misa liquid-glass desktop", desc: "Liquid-glass frost: the widget++ calendar dashboard, calculator and Setup Wi-Fi pane over a themed wallpaper." }
     ]
   },
 
@@ -72,7 +85,7 @@ window.KUDA_MAP = {
     eyebrow: "EWOKOS · REAL HARDWARE",
     title: "Real hardware, real panels",
     lines: [
-      "Photos from the boards themselves: handhelds, a robot and bar-type DSI panels, all running the same system.",
+      "Photos from the boards themselves: handhelds, a robot, bar-type DSI panels and Snapdragon 8cx Gen 3 2-in-1s, all running the same system.",
       "Click any photo to enlarge."
     ],
     items: [
@@ -81,8 +94,69 @@ window.KUDA_MAP = {
       { image: "images/hardware/handheld-trio-desktop.jpg", tag: "GUI · XSERVERD",       name: "Three handhelds, one desktop", desc: "The same themed compositor, app launcher and widget test on three handheld form factors — the desktop image stays panel- and board-agnostic." },
       { image: "images/hardware/xgo-robot-desktop.jpg",     tag: "ROBOT · XGO.PI",       name: "XGO robot panel",           desc: "The raspix xgo.pi overlay drives the robot's 320×240 front panel: EwokOS menu and dock on wheels, with camera and motion apps in the same rootfs." },
       { image: "images/hardware/raspi5-bar-macemu.jpg",     tag: "RASPI5 · DSI BAR",     name: "Bar panel on Pi 5",         desc: "A bar-type DSI LCD on Raspberry Pi 5: themed desktop and the xconsole process list beside a classic Mac session running in macemu." },
-      { image: "images/hardware/raspix-bar-mac1984.jpg",    tag: "RASPIX · MAC1984",     name: "Mac1984 on the bar panel",  desc: "raspix on a bar-type panel with the xwm_mac1984 theme: xconsole, finder and the xim_vkey soft keyboard; a mini handheld beside it runs the same desktop." }
+      { image: "images/hardware/raspix-bar-mac1984.jpg",    tag: "RASPIX · MAC1984",     name: "Mac1984 on the bar panel",  desc: "raspix on a bar-type panel with the xwm_mac1984 theme: xconsole, finder and the xim_vkey soft keyboard; a mini handheld beside it runs the same desktop." },
+      { image: "images/hardware/robokala-tw220-desktop.jpg", tag: "2-IN-1 · 8GEN3",      name: "Robo & Kala TW220 desktop", desc: "The Robo & Kala TW220 2-in-1 (Snapdragon 8cx Gen 3 / SC8280XP) running the full desktop on its 2560×1600 DSI panel: app launcher, status bar and dock, with Goodix Berlin touch and the TW220 power daemon in the same rootfs." },
+      { image: "images/hardware/matebook-ego-wallpaper.jpg", tag: "2-IN-1 · 8GEN3",      name: "MateBook E Go first light", desc: "Huawei MateBook E Go (gaokun3, SC8280XP): themed wallpaper and dock on the CSOT 2560×1600 panel — shown here on its native portrait 1600×2560 scan-out, so the landscape desktop lands sideways." }
     ]
+  },
+
+  /* third-party & related projects: add an item here to list a new one.
+     pad:true letterboxes a logo-style image instead of cropping it. */
+  related: {
+    eyebrow: "EWOKOS · RELATED PROJECTS",
+    title: "Third-party & related projects",
+    lines: [
+      "Open-source projects built on or around EwokOS, each living in its own repository.",
+      "Click a card to open the project."
+    ],
+    items: [
+      {
+        name: "ewokos.qt",
+        url: "https://github.com/MisaZhu/ewokos.qt",
+        image: "images/related/ewokos-qt.png",
+        pad: true,
+        tag: "FRAMEWORK PORT · QT 5.15",
+        by: "MisaZhu · EwokOS author",
+        desc: "The Qt framework ported to EwokOS: a vendored qtbase 5.15 cross-built as static libraries, plus a native \"ewokos\" QPA platform plugin so Qt Widgets applications run as EwokOS programs.",
+        points: [
+          "QPA plugin: window, backing store, screen, event dispatcher, font database and key map",
+          "ewokos-g++ mkspec and an SDK install of headers, static libraries and the moc / uic / rcc host tools",
+          "demo/ plus an apps/ tree: qterminal, pcmanfm-qt, notepadqq, nomacs, simulide and more"
+        ],
+        foot: "Apache-2.0 · C++ / Qt Widgets"
+      },
+      {
+        name: "ewokos-vm-images",
+        url: "https://github.com/7487/ewokos-vm-images",
+        image: "images/related/ewokos-vm-images.png",
+        tag: "COMMUNITY · VM IMAGES",
+        by: "7487 · community-maintained",
+        desc: "Ready-to-boot EwokOS virtual machine images for QEMU and cloud labs — try the microkernel, the serial shell and the graphical desktop without building anything. Kernel, drivers and apps come from MisaZhu/ewokos.",
+        points: [
+          "ARM64 desktop: kernel + 1 GiB QCOW2 root disk, boots straight to a 1280×720 desktop",
+          "ARM64 console: kernel + 128 MiB QCOW2 root disk, serial login for kernel study and headless CI",
+          "x86-64 PC: 193 MiB VDI whole-disk image, BIOS or UEFI boot",
+          "Launchers for macOS and Ubuntu, GitHub Codespaces / Actions, and cloud entry points (AWS EC2, Alibaba Cloud ECS, Azure VM, OpenStack Glance)"
+        ],
+        foot: "release ZIPs with SHA-256 checksums"
+      },
+      {
+        name: "ewokos-desktop",
+        url: "https://github.com/purefactory/ewokos-desktop",
+        image: "images/related/ewokos-desktop.png",
+        tag: "COMMUNITY · DESKTOP ENVIRONMENT",
+        by: "purefactory · community-maintained",
+        desc: "A native AArch64 desktop environment built around Desk Protocol v1.0: a damage-tracked C compositor (deskd), a multi-stream audio mixer (audiod), a zero-copy X compatibility bridge (xdeskd) and a resident multi-app TSX runtime (/bin/nsh). Overlays onto an existing EwokOS rootfs — no kernel or SDK source changes.",
+        points: [
+          "deskd: damage-tracked surfaces, double-buffered zero-copy swapchains, Subsurface media / 3D engines and /dev/g2d acceleration",
+          "Seven pure-TSX apps share one resident /bin/nsh binary: desktop shell, Finder, Music, Video, Studio 3D and System Settings",
+          "Live system-wide theme hot-reload: window chrome, MenuBar, Dock and every open application update on theme switch",
+          "xdeskd exposes desk surfaces as X shared memory, so unmodified EwokOS X applications run natively on deskd"
+        ],
+        foot: "C11 / Rust / TSX · builds against a read-only EwokOS SDK"
+      }
+    ],
+    note: "Third-party projects are maintained by their own authors in their own repositories; check each project for its license, status and support."
   },
 
   header: {
@@ -90,12 +164,15 @@ window.KUDA_MAP = {
     title: "One CUDA source, six real boards",
     lines: [
       "kuda is the driver-level runtime that already covers six shipped boards.",
-      "kudacc is the vendor-independent, retargetable compiler whose four backends land on five of them."
+      "kudacc is the vendor-independent, retargetable compiler whose five backends cover all six of them."
     ],
     legend: { yes: "supported", no: "not applicable / outside this layer" }
   },
 
-  /* supported:false renders the hollow dot + muted style (see A210 kudacc) */
+  /* distinct kudacc backends (the two Orins share nv) - drives the stat chip */
+  backends: ["nv", "qc", "v3d", "rv", "amdgpu"],
+
+  /* supported:false renders the hollow dot + muted style */
   boards: [
     {
       name: "NVIDIA Jetson Orin Nano",
@@ -143,23 +220,23 @@ window.KUDA_MAP = {
       measured: "QEMU-validated built-ins + 57 custom CUDA kernels; runs on-board."
     },
     {
-      name: "Zhihe A210",
-      tag: "NO GPU · RISC-V",
-      specs: ["XuanTie C920 / C908 · RVV 1.0", "TORQ-Tile tensor engine"],
-      image: "images/a210.png",
-      kuda:   { supported: true, text: "BSP: TORQ-Tile bound ops" },
-      kudacc: { supported: false, text: "not one of the four backends" },
-      measured: "Quantized ops bound directly; no kudacc artifact involved."
+      name: "AMD Strix Halo",
+      tag: "GPU · X86-64",
+      specs: ["Ryzen AI Max+ 395 · Radeon 8060S (gfx1151)", "40 CU · LPDDR5X unified memory · UEFI / BIOS"],
+      image: "images/ryzen-ai.png",
+      kuda:   { supported: true, text: "BSP: gfx1151 compute channel" },
+      kudacc: { supported: true, text: "backend amdgpu -> ops.gfx1151" },
+      measured: "Llama-3.2-1B Q4_K_M decode 81.5 tok/s (fused Q4K, 1 GiB GART); kuda_op_check all PASS."
     }
   ],
 
   pipeline: {
     title: "Build and load path",
-    subtitle: "one .cu goes through four backends, lands in one container, is picked by the runtime",
+    subtitle: "one .cu goes through five backends, lands in one container, is picked by the runtime",
     steps: [
       { name: ".cu source", desc: "one translation unit",              foot: "platform-neutral" },
-      { name: "kudacc",     desc: "front-end · mid-end · four backends", foot: "nv / qc / v3d / rv", accent: true },
-      { name: "kfatbin",    desc: "sm_87 | ops.q8b | ops.v3d | .rvk",    foot: "four image types, one file" },
+      { name: "kudacc",     desc: "front-end · mid-end · five backends", foot: "nv / qc / v3d / rv / amdgpu", accent: true },
+      { name: "kfatbin",    desc: "sm_87 | ops.q8b | ops.v3d | .rvk | ops.gfx1151", foot: "five image types, one file" },
       { name: "libkuda",    desc: "selects and loads by arch",           foot: "one API across six boards", accent: true },
       { name: "boards",     desc: "same calls, no recompile",            foot: "source unchanged" }
     ]
@@ -169,11 +246,12 @@ window.KUDA_MAP = {
     title: "The toolset on top of it",
     subtitle: "each layer promises a subset and fails honestly — no silent emulation",
     items: [
-      { path: "projects/kuda",   name: "libkuda", desc: "CUDA-compatible runtime: context, streams, events, graphs and the six BSPs.",        foot: "the floor everything else stands on" },
-      { path: "projects/kudacc", name: "kudacc",  desc: "Retargetable CUDA compiler: one .cu to four images, packed into kfatbin.",            foot: "nv · qc · v3d · rv" },
-      { path: "projects/llm",    name: "llm",     desc: "Hand-written GGUF inference; CLI plus llm_server with an OpenAI-compatible API.",     foot: "llama / mistral / qwen2 / qwen3" },
+      { path: "projects/kuda",   name: "libkuda", desc: "CUDA-compatible runtime: context, streams, events, graphs and the six BSPs.",       foot: "the floor everything else stands on" },
+      { path: "projects/kudacc", name: "kudacc",  desc: "Retargetable CUDA compiler: one .cu to five images, packed into kfatbin.",            foot: "nv · qc · v3d · rv · amdgpu" },
+      { path: "projects/llm",    name: "llm",     desc: "Hand-written GGUF inference; CLI plus llm_server with an OpenAI-compatible API.",     foot: "10 arch traits: llama / qwen / gemma / phi3 families" },
       { path: "projects/PyTorch",name: "PyTorch", desc: "A torch subset: tensors, matmul, norms, nn; device \"kuda\" (\"cuda\" aliases it).",  foot: "q4_k / q6_k weights via KUDA GEMV" },
-      { path: "projects/vLLM",   name: "vLLM",    desc: "A serving subset: continuous batching, paged KV, prefix cache, OpenAI HTTP server.",  foot: "built on the torch subset" }
+      { path: "projects/vLLM",   name: "vLLM",    desc: "A serving subset: continuous batching, paged KV, prefix cache, OpenAI HTTP server.",  foot: "7 dense archs (llama → gemma2 / phi3) on the torch subset" },
+      { path: "projects/SGLang", name: "SGLang",  desc: "RadixAttention serving: page-granular radix KV cache, cache-aware LPM scheduler, native /generate + OpenAI routes.", foot: "pure Python importing vLLM — no C module of its own" }
     ]
   },
 
@@ -183,19 +261,31 @@ window.KUDA_MAP = {
     /* status: starting | in-tree | not-started (drives the chip color) */
     items: [
       {
+        name: "Zhihe A210", status: "in-tree", statusLabel: "in-tree",
+        image: "images/a210.png",
+        specs: "XuanTie C920 / C908 · RVV 1.0 · TORQ-Tile tensor engine",
+        desc: "kuda BSP in tree (TORQ-Tile bound ops, RVV kernels); board port at boot-probe stage, no kudacc backend yet."
+      },
+      {
         name: "NVIDIA DGX Spark", status: "starting", statusLabel: "starting",
         image: "images/dgx-spark.png",
         specs: "GB10 Grace Blackwell · 6144 CUDA cores",
         desc: "BSP bring-up about to start; a kuda target, not yet implemented."
       },
       {
-        name: "AMD Ryzen AI Max+ 395", status: "not-started", statusLabel: "not started",
-        image: "images/ryzen-ai.png",
-        specs: "Radeon 8060S · unified memory",
-        desc: "No code in tree; the kudacc backend boundary is where an AMD target would enter."
+        name: "Apple Mac mini (M4)", status: "starting", statusLabel: "starting",
+        image: "images/macmini-m4.png",
+        specs: "Apple M4 / M4 Pro · ARMv9 aarch64 · 10-core Apple GPU",
+        desc: "EwokOS port about to start: iBoot/ADT boot chain, Apple AIC, ANS NVMe; nothing implemented yet."
+      },
+      {
+        name: "MThreads MTT E300", status: "in-tree", statusLabel: "in-tree",
+        image: "images/mtt-e300.png",
+        specs: "M1000 Changjiang SoC · 12× Cortex-A78 · MUSA GPU + dual NPU",
+        desc: "EwokOS board port in tree: 64GB RAM, 12-core PSCI SMP, serial login; eMMC/NVMe reads, GEM Ethernet (~645 Mbps RX / ~315 Mbps TX), I2C/PCA9555, QSPI, GPIO, PCIe xHCI and fan verified on board. GPU/DPU blocked on closed vendor firmware; NPU not started."
       }
     ],
-    footnote: "QEMU RISC-V virt is the pre-silicon check; other BSPs (Orange Pi, Powkiddy, Miyoo, PicoCalc, LEGO EV3, x86) run EwokOS but carry no kuda backend."
+    footnote: "QEMU RISC-V virt is the pre-silicon check; other BSPs (Orange Pi, Powkiddy, Miyoo, PicoCalc, LEGO EV3, generic x86) run EwokOS but carry no kuda backend."
   },
 
   notes: [
@@ -204,7 +294,7 @@ window.KUDA_MAP = {
   ],
 
   footer: {
-    source: "source: github.com/MisaZhu/ewokos — hardwares/*/*/system/libs/kuda · projects/{kuda,kudacc,llm,PyTorch,vLLM}",
+    source: "source: github.com/MisaZhu/ewokos — hardwares/*/*/system/libs/kuda · projects/{kuda,kudacc,llm,PyTorch,vLLM,SGLang}",
     caption: "kuda / kudacc platform map"
   }
 };

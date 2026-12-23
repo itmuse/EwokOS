@@ -205,9 +205,9 @@ protected:
 	bool onMouse(xevent_t* ev) {
 		if(ev->state != MOUSE_STATE_CLICK)
 			return false;
-		/*open the full wifi manager; it takes focus, so the panel
-		  closes itself through Popup::onUnfocus*/
-		x_exec("/apps/xwifi/xwifi");
+		/*open the unified setup app straight on its Wi-Fi pane (arg 0);
+		  it takes focus, so the panel closes itself through Popup::onUnfocus*/
+		x_exec("/apps/setup/setup 0");
 		return true;
 	}
 
@@ -384,8 +384,8 @@ void QuickPanel::onBuild() {
     Blank* indent=new Blank();
     indent->fix(X::hidpiSize(5),0);
     shortcuts->add(indent);
-    shortcuts->add(new PanelShortcut("Activity","/apps/xcores/xcores"));
-    shortcuts->add(new PanelShortcut("Appearance","/apps/xtheme/xtheme"));
+    shortcuts->add(new PanelShortcut("Activity","/apps/utils/xcores/xcores"));
+    shortcuts->add(new PanelShortcut("Appearance","/apps/setup/setup 2"));
     indent=new Blank();
     indent->fix(X::hidpiSize(5),0);
     shortcuts->add(indent);

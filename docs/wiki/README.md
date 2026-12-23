@@ -57,7 +57,7 @@ Part 4  The full system (graphics → building images → flashing real hardware
    │
 Part 5  The ewokos library series (ecosystem overview → libc → common libs → extra libs → dlopen)
    │
-Part 6  GPU & compute (platform GPU support → the KUDA CUDA-compatible layer → PyTorch on KUDA → vLLM serving on KUDA → the in-house kudacc compiler → KUDA graphs)
+Part 6  GPU & compute (platform GPU support → the KUDA CUDA-compatible layer → PyTorch on KUDA → vLLM serving on KUDA → SGLang RadixAttention serving on the vLLM subset → the in-house kudacc compiler → KUDA graphs)
 ```
 
 ## Table of Contents
@@ -82,6 +82,7 @@ Part 6  GPU & compute (platform GPU support → the KUDA CUDA-compatible layer �
 | [08 System Calls](08-syscall.md) | Why system calls exist, `svc #0`, dispatching, syscalls vs interrupts | `kernel/kernel/src/svc.c` |
 | [09 IPC: Inter-Process Communication](09-ipc.md) | How IPC works, data-exchange efficiency, synchronous RPC, communication as service | `kernel/kernel/src/ipc.c` |
 | [21 The Capability Permission Model](21-capability.md) | Capability tickets, the cnode, kernel checkpoints, mint/grant delegation, the declarative `/etc/cap.json` policy | `kernel/kernel/src/cap.c`, `system/basic/sys/init/cap_policy.c` |
+| [33 RCU-lite and the Big Kernel Lock](33-rcu.md) | Why a microkernel keeps the BKL (Amdahl view, where it bites); the RCU-lite grace period for process reclamation, acquire/release task-table publication, and the expedited rendezvous that unlocks SMP page compaction | `kernel/kernel/src/rcu.c`, `kernel/kernel/src/proc.c`, `kernel/kernel/src/mm/kalloc.c` |
 
 ### Part 3: Userland
 
@@ -120,7 +121,9 @@ wonder "which library do I use for X", look here.
 The graphics stack of [13](13-graphics.md) goes deeper here: how one user-space
 stack drives four real GPU families, how a CUDA-compatible compute layer
 runs LLM inference on a phone-class GPU, how a PyTorch-compatible torch
-subset brings framework-level inference to the same layer, how an
+subset brings framework-level inference to the same layer, how a
+vLLM-compatible serving subset and an SGLang-compatible RadixAttention
+layer turn that inference into batching HTTP services, how an
 in-house compiler turns one CUDA source into binaries for two GPU families,
 and how CUDA-compatible graphs orchestrate whole launch batches with one
 doorbell.
@@ -130,7 +133,8 @@ doorbell.
 | [27 GPU Support Across the Mainstream Platforms](27-gpu.md) | One daemon/IPC shape for VideoCore IV/VI/VII, Adreno 690 and GA10B; zero copy, sticky honest CPU fallback, cache discipline; per-machine shader compilers and `PGL_G3D`; what is board-verified on each platform | `system/gui/drivers/g2dd/`, `hardwares/*/system/libs/{videocore,adreno,ga10b,*compiler}` |
 | [28 KUDA: a CUDA-Compatible Compute Layer](28-kuda.md) | The `ku*`/`KU_*` driver-API subset (M0); core/BSP split and link contract; module/launch walkthrough; the built-in CPU simulator; the Adreno 690 `ops.q8b` backend with deferred batching and LLM operator set; the GA10B, SpacemiT K3 RVV and raspi5 VideoCore VII (`ops.v3d`) BSP paths; measured decode throughput | `projects/kuda/libs/kuda/`, `hardwares/{qcom/8gen3,nvidia/orin.nano,spacemit/k3,raspi5}/system/libs/kuda/` |
 | [29 PyTorch on KUDA: An Inference-First torch Subset](29-pytorch.md) | **Milestone**: the `torch`/`torch.nn` inference surface (libtorch.a C core + static `_torch` builtin + pure-Python package) dispatching through KUDA on the CPython 3.12 port; host-master tensors, npz save/load, weights-only Q4_K/Q6_K dtypes, deviations from upstream; build/run and the 83-assertion C selftest + 23-case guest suite | `projects/PyTorch/`, `projects/python/3.12/` |
-| [30 vLLM on KUDA: A vLLM-Compatible Serving Subset](30-vllm.md) | **Milestone**: the vLLM serving surface (`LLM`/`SamplingParams` offline API, continuous-batching engine with paged KV blocks + CoW + prefix caching, GGUF/HF/npz loading, OpenAI-compatible HTTP server with SSE) in pure Python over the torch subset; build/run and the 59-test host/guest suites + 13-check OpenAI protocol test | `projects/vLLM/` |
+| [30 vLLM on KUDA: A vLLM-Compatible Serving Subset](30-vllm.md) | **Milestone**: the vLLM serving surface (`LLM`/`SamplingParams` offline API, continuous-batching engine with paged KV blocks + CoW + prefix caching, GGUF/HF/npz loading, OpenAI-compatible HTTP server with SSE) in pure Python over the torch subset; build/run and the 67-test host/guest suites + 13-check OpenAI protocol test | `projects/vLLM/` |
+| [34 SGLang on the vLLM Subset: RadixAttention Serving on EwokOS](34-sglang.md) | **Milestone**: the SGLang serving surface (RadixAttention page-granular radix-tree KV prefix cache with lock refs + LRU eviction + dedup, cache-aware LPM scheduler with chunked prefill and retract preemption, `sglang.Engine` offline API reporting `cached_tokens`, `python3 -m sglang.launch_server` with native `/generate` + OpenAI routes and SSE) in pure Python importing the vLLM subset — no C module of its own; build/run and the 39-test host/guest suites + 16-check HTTP protocol test, guest server verified host→guest over QEMU hostfwd | `projects/SGLang/` |
 | [31 kudacc: A Fully In-House, Cross-Platform CUDA Compiler](31-kudacc.md) | **In development, GA10B & raspi5 board-verified**: one CUDA source → sm_87 cubin + Adreno 690 `ops.q8b` + V3D 7.1 `ops.v3d` + RV64/RVV rvk through an in-house frontend (`kfe`) → GLSL ES 3.10 + `kmeta` sidecar (the RV branch emits RVV C instead) → per-target backends → `kfatbin`; the unified-compilation architecture, one parameter ABI for every target, gridDim/blockDim without a format bump, what "fully in-house" honestly means; build/test, the GA10B bit-exact operator parity (~19 tok/s LLM), the raspi5 board-verified 39-kernel `ops.v3d` (0 FAIL / 504 PASS selftest, ~15.5 tok/s decode after the q6k 212-byte pad repack), the QEMU- and K3-board-verified RV path, and the kcaps capability-declaration / fail-closed coverage design | `projects/kudacc/`, `projects/kuda/libs/kuda/src/kfatbin.h` |
 | [32 KUDA Graphs: CUDA-Compatible Launch Orchestration](32-kuda-graph.md) | The CUDA-graph surface on top of M0: the `CUgraph`/`CUgraphExec`/`CUgraphNode` object model, explicit build with parameter snapshots and cycle refusal, stream capture at the single launch entry with event fork/join, instantiation pre-building GA10B QMD templates for one-doorbell batch replay, ordered-replay BSP paths (K3, 8gen3, A210 TORQ, raspi5 V3D), honest `NOT_SUPPORTED` degradation on backends without a graph path; host + sanitizer + 8gen3 board verification, raspi5 graph replay board-verified (`RASPI5_V3D_GRAPH_OK`) | `projects/kuda/libs/kuda/src/graph.c`, `hardwares/nvidia/orin.nano/system/libs/{kuda,ga10b}/` |
 
@@ -140,6 +144,7 @@ doorbell.
 |------|------|
 | [99 Glossary: A Quick Terminology Reference](99-glossary.md) | Every abbreviation and term: full English name, meaning, first-appearance chapter |
 | [Q8B Step by Step: Build, SD Card, Boot Test and Expected Results](../../docs/benchmark/q8b-kuda-step-by-step.md) | Manual build inside the platform directory, the MBR SD layout (EFI partition plus ext3 system partition), the boot test with expected serial output, measured three-model numbers, the UEFI DRAM frequency settings, and a troubleshooting chapter | `hardwares/qcom/8gen3/` |
+| [MTT E300 Step by Step: Build, Boot Media, Driver Tests and Expected Results](../../docs/benchmark/e300-step-by-step.md) | Building the SMP kernel, userspace and 16 MiB ext3 initramfs bundle; boot media installation for the U-Boot TFTP boot bundle and saved load addresses; serial login and 12-core PSCI expectations; eMMC/NVMe/GEM/I2C/QSPI/GPIO/xHCI/fan test commands and measured throughput; current hardware boundaries and troubleshooting | `hardwares/mthreads/mtt.e300/` |
 
 ## Hardware Requirements
 

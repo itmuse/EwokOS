@@ -12,6 +12,9 @@ SECTIONS
 {
 	.init start_address : AT(start_address) ALIGN(page_align_size)
 	{
+	/* __entry MUST be the first byte of the image: -kernel jumps straight
+	 * to the load address.  Pin boot.o's .init ahead of BSP .init helpers. */
+	KEEP(*/boot.o(.init .init.*))
     KEEP(*(.init .init.*))
 		*/start*.o(.text .text.*)
 		*/start*.o(.rodata .rodata.*)
@@ -58,13 +61,17 @@ SECTIONS
 	_svc_stack = .;
 	PROVIDE(_kernel_sp = .);
 
-	/* AP stacks: boot.S slave_core sets SP = _svc_stack + cid*0x4000
-	 * (one 16K slot per secondary, 3 secondaries on virt).  Reserve the
-	 * slots INSIDE the image: past _kernel_end the kernel places the
-	 * vsyscall page (mapped Device in kernel_vm, so AP stack writes made
-	 * through the cacheable boot alias read back as 0 after the VM
-	 * switch) and the kernel page-table pool. */
-	. = . + 0x4000 * 3;
+	/* AP entry stack: all APs enter on ONE shared static 16K stack
+	 * (_ap_boot_stack); bring-up is serialized by the boot core's actived
+	 * wait, and each AP hands off to a per-core SVC stack kmalloc'd at
+	 * runtime for the ACTUAL probed core count (kernel.c _core_svc_stacks)
+	 * once the full kernel VM is active.  Reserve the slot INSIDE the
+	 * image: past _kernel_end the kernel places the vsyscall page (mapped
+	 * Device in kernel_vm, so AP stack writes made through the cacheable
+	 * boot alias read back as 0 after the VM switch) and the kernel
+	 * page-table pool. */
+	. = . + 0x4000;
+	_ap_boot_stack = .;
 
 	. = ALIGN(page_align_size);
 	PROVIDE(_kernel_end = .);

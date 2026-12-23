@@ -10,16 +10,18 @@ CFLAGS += -I $(BUILD_DIR)/include
 TEST_OBJS = $(ARCH)/test.o
 DMATEST_OBJS = $(ARCH)/dmatest.o
 SHMCTEST_OBJS = $(ARCH)/shmctest.o
+KLOCKSTAT_OBJS = $(ARCH)/klockstat.o
 
 TEST = $(TARGET_DIR)/bin/test
 DMATEST = $(TARGET_DIR)/bin/dmatest
 SHMCTEST = $(TARGET_DIR)/bin/shmctest
+KLOCKSTAT = $(TARGET_DIR)/bin/klockstat
 
 ROUTER_TESTS = regiontest fastbench ipcstress posixtest routecheck ipcstat ipcbench corecontract msgcontract memcontract
 ROUTER_BINS = $(addprefix $(TARGET_DIR)/bin/,$(ROUTER_TESTS))
 
 .DEFAULT_GOAL := all
-all: $(ROUTER_BINS) $(TEST) $(DMATEST) $(SHMCTEST) $(TARGET_DIR)/bin/msgtest $(TARGET_DIR)/bin/buftest $(TARGET_DIR)/bin/lendtest $(TARGET_DIR)/bin/movetest
+all: $(ROUTER_BINS) $(TEST) $(DMATEST) $(SHMCTEST) $(TARGET_DIR)/bin/msgtest $(TARGET_DIR)/bin/buftest $(TARGET_DIR)/bin/lendtest $(TARGET_DIR)/bin/movetest $(KLOCKSTAT)
 
 $(TEST): $(TEST_OBJS) \
 		$(BUILD_DIR)/lib/libewoksys.a
@@ -60,7 +62,11 @@ $(ARCH)/tailprobe $(ARCH)/tailprobe-ns: $(ARCH)/%: $(ARCH)/%.o $(BUILD_DIR)/lib/
 	$(LD) -Ttext=100 $< -o $@ $(LDFLAGS) $(EWOK_LIBC)
 endif
 
+$(KLOCKSTAT): $(KLOCKSTAT_OBJS) \
+		$(BUILD_DIR)/lib/libewoksys.a
+		$(LD) -Ttext=100 $(KLOCKSTAT_OBJS) -o $(KLOCKSTAT) $(LDFLAGS) $(EWOK_LIBC)
+
 clean:
 	rm -f $(ARCH)/tailprobe $(ARCH)/tailprobe-ns $(ARCH)/tailprobe.o $(ARCH)/tailprobe-ns.o
 	rm -f $(addprefix $(ARCH)/,$(addsuffix .o,$(ROUTER_TESTS)))
-	rm -f $(ARCH)/movetest.o $(ARCH)/lendtest.o $(ARCH)/buftest.o $(ARCH)/msgtest.o $(TEST_OBJS) $(DMATEST_OBJS) $(SHMCTEST_OBJS)
+	rm -f $(ARCH)/movetest.o $(ARCH)/lendtest.o $(ARCH)/buftest.o $(ARCH)/msgtest.o $(TEST_OBJS) $(DMATEST_OBJS) $(SHMCTEST_OBJS) $(KLOCKSTAT_OBJS)

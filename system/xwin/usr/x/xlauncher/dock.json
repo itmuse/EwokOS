@@ -8,7 +8,7 @@
     {"app": "calculator", "label": "Calculator"},
     {"app": "SndPlayer", "label": "Music"},
     {"app": "nsh", "label": "Native Shell", "args": "--gallery"},
-    {"app": "xcores", "label": "Activity", "separator": 1},
-    {"app": "xwm_theme", "label": "Appearance"}
+    {"app": "sysmonitor", "label": "Activity", "separator": 1},
+    {"app": "setup", "label": "Appearance", "args": "2"}
   ]
 }

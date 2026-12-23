@@ -61,7 +61,7 @@ void overview_toggle(x_t* x) {
     if(view.open) { close_view(x); return; }
     graph_t* g = x_display_graph(x, x->current_display);
     if(!g || g->w < 480 || g->h < 300 || x->current.win_drag || x->current.popup_grab ||
-            x->current.mt_grab || strcmp(x->config.theme.name,"misawm")) return;
+            x->current.mt_grab || strcmp(x->config.theme.name,"misa")) return;
     x_slide_cancel(x);
     x_motion_cancel(x);
     view.open = true;
@@ -76,7 +76,7 @@ static int desk_at(int px, int py) {
 }
 
 int overview_bar_target(x_t* x, grect_t* highlight) {
-    if(strcmp(x->config.theme.name,"misawm")) return -1;
+    if(strcmp(x->config.theme.name,"misa")) return -1;
     grect_t area = x_work_area(x, x->current_display);
     int cell = area.y/2*7/4;
     int offset = x->cursor.cpos.x - (area.w-cell*X_SPACE_COUNT)/2;
@@ -95,7 +95,7 @@ bool overview_key(x_t* x, int key, bool down) {
         if(!down) x->space_keys &= ~32;
         return true;
     }
-    if(key=='0' && down && x->shortcut_ctrl && !strcmp(x->config.theme.name,"misawm")) {
+    if(key=='0' && down && x->shortcut_ctrl && !strcmp(x->config.theme.name,"misa")) {
         x->space_keys |= 32;
         overview_toggle(x);
         return true;

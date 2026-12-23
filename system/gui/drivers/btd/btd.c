@@ -44,6 +44,8 @@ static bool     _known_loaded  = false;
 #define BT_INIT_PAUSED 3
 #define BT_INIT_ATTEMPTS 4u
 static unsigned _init_failures = 0;
+#else
+static int _init_retry_count = 0;
 #endif
 /* set by "close" so the next "open" passes recovery=true to bsp_bt_init,
    per the bsp contract (open-after-close is a recovery bring-up, not the
@@ -2014,10 +2016,25 @@ static void bt_bringup_step(void) {
         slog("bluetooth init attempt=%u retry_ms=%u elapsed_ms=%u\n",
             _init_failures, delay_ms, (uint32_t)(kernel_tic_ms(0) - start_ms));
 #else
-        _init_state = 2;
-        _init_retry_ms = kernel_tic_ms(0) + 3000;
-        slog("bluetooth init retry_scheduled elapsed_ms=%u\n",
-            (uint32_t)(kernel_tic_ms(0) - start_ms));
+        /* No controller yet (e.g. QEMU without a BT device): the fast retries
+           are bounded so the log does not drown out other drivers'
+           diagnostics, but the controller may still show up later - the
+           MT7925 BT function is only claimed after usbhostd has pushed the
+           firmware, which is thousands of WMT round-trips. Falling back to a
+           slow probe keeps late bring-up possible; giving up for good left
+           bt_open_adapter() answering "open_busy" forever. */
+        if (++_init_retry_count > 10) {
+            _init_state = 2;
+            _init_retry_ms = kernel_tic_ms(0) + 60000;
+            slog("bluetooth init slow_retry after %d attempts (no controller)\n",
+                    _init_retry_count);
+        }
+        else {
+            _init_state = 2;
+            _init_retry_ms = kernel_tic_ms(0) + 3000;
+            slog("bluetooth init retry_scheduled elapsed_ms=%u\n",
+                (uint32_t)(kernel_tic_ms(0) - start_ms));
+        }
 #endif
     }
 }

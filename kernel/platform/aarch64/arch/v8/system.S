@@ -1,19 +1,22 @@
 .global __core_id
 __core_id:
-#ifdef ORIN_BOARD
-    /* Tegra234 affinity is Aff2=cluster/Aff1=core/Aff0=0; the generic merge
-       below drops Aff2 and collides across Orin Nano's two clusters.  Use
-       the BSP MPIDR-table resolver (normal .text, valid after boot). */
-    b orin_core_id
-#else
-    /* core id: Aff0 on A53/A72 (virt/pi4), Aff1 on DynamIQ A76 (pi5);
-       the unused level reads as 0, so merging both yields the core number */
+    b arch_core_id
+
+/*
+ * Weak default logical core id for the common aarch64 arch: Aff0 on
+ * A53/A72 (virt/pi4), Aff1 on DynamIQ A76 (pi5); the unused level reads as
+ * 0, so merging both yields the core number.  BSPs whose MPIDR layout needs
+ * cluster affinity override arch_core_id in normal .text.
+ */
+.weak arch_core_id
+.type arch_core_id, %function
+arch_core_id:
     mrs x0, mpidr_el1
     ubfx x1, x0, #8, #8
     and x0, x0, #0xFF
     orr x0, x0, x1
-	ret
-#endif
+    ret
+.size arch_core_id, . - arch_core_id
 
 .global __set_vector_table
 __set_vector_table:
@@ -178,6 +181,22 @@ __set_translation_table_base:
 	msr ttbr1_el1, x0
 	isb
 	ret
+
+#ifdef KERNEL_SMP
+/*
+ * void arch_ap_stack_handoff(uint32_t cid, void (*cont)(uint32_t)) - noreturn.
+ * Strong override of the weak default in kernel.c: switch this AP from the
+ * shared static _ap_boot_stack to its runtime per-core SVC stack (published
+ * by the boot core in _core_svc_stacks) and tail-call cont(cid).  Called only
+ * with the full kernel VM active, so the kmalloc'd stack is mapped.
+ */
+.global arch_ap_stack_handoff
+arch_ap_stack_handoff:
+	ldr x2, =_core_svc_stacks
+	ldr x2, [x2, x0, lsl #3]
+	mov sp, x2
+	br x1
+#endif
 
 /*
  * void __set_translation_table_base_asid(uint64_t base, uint64_t asid)

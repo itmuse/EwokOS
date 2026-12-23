@@ -65,7 +65,9 @@ Package，板级支持包）库把芯片点亮，共享守护进程（`g2dd`）�
    （Memory Management Unit，内存管理单元）翻译；Adreno 的 CB0（Constant
    Bank 0，常量 bank 0）是恒等映射（`pa == iova`）；GA10B 有真正的 GMMU
    （Graphics MMU，图形内存管理单元），但驱动喂给它的仍是 DMA（Direct
-   Memory Access，直接内存访问）池。
+   Memory Access，直接内存访问）池。碎片化导致凑不出连续段时，内核可以
+   搬移可移动页腾出一段——SMP 上也可以，靠 RCU 加速会合
+   （[第 33 章](33-rcu.zh.md)）。
 2. **粘性、诚实的回退。** GPU 路径一旦拒绝（不支持的着色器形态、点亮失败、
    不合格的缓冲区）就上报失败；API 层 latch（锁存）到 CPU 后端。已经*提交*
    的派发绝不重放——它可能已经写过目标缓冲。
@@ -193,8 +195,10 @@ ctx 缓冲（pagepool / bundle cb / attrib cb）提交上去，再提交 sw bund
   虚拟机，并经 GR compute 通道上的 **QMD v3.0** 发射（`ga10b_compute.c`）；
   `vectorAdd`（1024 元素，4 block × 256 线程）已板级验证。cubin 解析器与
   QMD 构建器与 `projects/kuda` 共用（[28 KUDA](28-kuda.zh.md)）。自研的
-  nvcc 替代编译器 kudacc 已经启动，验证仍在进行中（宿主侧已过、设备
-  数值对拍未完成，见 [31 kudacc](31-kudacc.zh.md)）；当前计算路径仍消费
+  nvcc 替代编译器 kudacc 的 GA10B、raspi5 与 Adreno 690 目标均已板级验证
+  （GA10B 对照 nvcc 参考档逐位一致并驱动连贯 LLM 解码；Adreno 690 于
+  2026-12-17 签核 68 核 q8b 镜像的数值等价，pp/tg 追平并反超手写基线，
+  见 [31 kudacc](31-kudacc.zh.md)）；当前计算路径仍消费
   nvcc 产出的 cubin。
 - **3D**：`nvcompiler` 是手写的纯 C **NIR → sm_87 SASS** 后端（编码器 +
   活跃性分析/线性扫描寄存器分配 + 结构化控制流），合成的 cubin 走同一条

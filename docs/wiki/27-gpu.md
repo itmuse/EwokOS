@@ -65,7 +65,10 @@ Three properties are shared by all ports:
    *physical* addresses (contiguous `sys_dma` / `shm_contig` memory, see
    [05 Memory & MMU](05-mmu.md)). There is no GPU MMU translation on the
    VideoCore path at all; Adreno's CB0 is identity-mapped (`pa == iova`);
-   GA10B has a real GMMU but the driver still feeds it DMA pools.
+   GA10B has a real GMMU but the driver still feeds it DMA pools. When
+   fragmentation leaves no free contiguous run, the kernel can evacuate
+   movable pages to build one — even on SMP, under the RCU expedited
+   rendezvous ([Ch. 33](33-rcu.md)).
 2. **Sticky, honest fallback.** A GPU path that declines (unsupported shader
    shape, failed bring-up, ineligible buffer) reports failure; the API layer
    latches to the CPU back end. A *submitted* dispatch is never replayed —
@@ -192,8 +195,10 @@ On top of that foundation:
   (`ga10b_compute.c`); `vectorAdd` (1024 elements, 4 blocks × 256 threads)
   is board-verified. The cubin parser and QMD builder are shared with
   `projects/kuda` ([28 KUDA](28-kuda.md)). The in-house nvcc replacement
-  kudacc has been started; verification is still in progress (host-side
-  checks pass, on-device numerical parity pending — see
+  kudacc's GA10B, raspi5 and Adreno 690 targets are all board-verified
+  (GA10B bit-exact against an nvcc reference, driving coherent LLM decoding;
+  Adreno 690 signed off the 68-kernel q8b image's numerical equivalence on
+  2026-12-17, pp/tg matching and beating the hand-written baseline — see
   [31 kudacc](31-kudacc.md)). The compute path currently consumes
   nvcc-produced cubins.
 - **3D**: `nvcompiler` is a hand-written pure-C **NIR → sm_87 SASS** back end

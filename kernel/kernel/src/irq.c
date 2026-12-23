@@ -195,8 +195,12 @@ static inline void _irq_handler(uint32_t cid, context_t* ctx, uint32_t irq_raw) 
 inline void irq_handler(context_t* ctx) {
     __irq_disable();
     arch_irq_prologue(ctx);
-    bool idle = proc_irq_pause_and_drain();
     uint32_t cid = get_core_id();
+    /* RCU expedited rendezvous park point, BEFORE the kernel lock: the
+     * initiator holds that lock while compacting, so taking it first
+     * would deadlock the rendezvous. No-op outside a rendezvous. */
+    rcu_expedite_gate(cid);
+    bool idle = proc_irq_pause_and_drain();
     bool local = cid && idle && irq_local_timer_supported();
     uint32_t raw = local ? arch_irq_raw(ctx) : 0;
     if(local && irq_get_unified_arch(raw) == IRQ_TIMER0 &&
@@ -214,12 +218,19 @@ inline void irq_handler(context_t* ctx) {
     proc_account_resume_current();
 
     proc_t* cproc = get_current_proc();
+    /* Returning to user code: park point for a rendezvous opened while
+     * this core was inside the kernel, and a quiescent-state report. */
+    rcu_expedite_gate(cid);
+    if(cproc != NULL && !cproc->is_core_idle_proc)
+        rcu_qs_report();
     if(cproc != NULL && cproc->is_core_idle_proc) {
 #ifdef KERNEL_SMP
         __sync_synchronize();
         if(_cpu_cores[cid].need_resched != 0)
             return;
 #endif
+        rcu_qs_report();
+        rcu_expedite_gate(cid);
         arch_irq_idle();
     }
 }
@@ -535,10 +546,31 @@ void data_abort_handler(context_t* ctx, ewokos_addr_t addr_fault, uint32_t statu
                 abort_guard_leave(core);
                 return;
             }
+            /*
+             * Backing failed: the page allocator or page-table memory is
+             * exhausted. This is OOM, not a kernel bug - the syscall writing
+             * into the user buffer cannot complete, but halting would take
+             * the whole system down for one task's memory shortage. End the
+             * faulting task exactly like a user-mode OOM fault and schedule
+             * away. The interrupted syscall flow never resumes, so when this
+             * core owns the kernel lock it must be released here (locked=1
+             * makes abort_user_kill do it); otherwise take it first so the
+             * teardown runs serialized like every other exit path.
+             */
+            if(kernel_lock_check() == 0)
+                kernel_lock();
+            printf("pid: %d(%s), core: %d, kernel write to user page 0x%llX failed: out of memory, task ended\n",
+                cproc->info.pid, cproc->info.cmd, core,
+                (unsigned long long)addr_fault);
+            push_proc_core_dump(cproc, ctx, KEV_CORE_DUMP_DATA, status, addr_fault);
+            abort_user_kill(ctx, cproc, 1);
+            abort_guard_leave(core);
+            return;
         }
         printf("_kernel, data abort in KERNEL mode!! (core %d) at: 0x%llX status: 0x%X - kernel bug\n",
             core, (unsigned long long)addr_fault, status);
         dump_ctx(ctx);
+        kout_abort_release();
         halt();
     }
     //kprintf("handle data abort: %d, 0x%x, 0x%x\n", cproc->info.pid, status, addr_fault);

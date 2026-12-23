@@ -177,7 +177,7 @@ static bool pinned(xwin_t* win) {
    compositor visibility, even for moves between two inactive spaces. */
 static void place(x_t* x, xwin_t* group, int space, bool activate) {
     if(space < 0 || space >= X_SPACE_COUNT ||
-            strcmp(x->config.theme.name, "misawm") || x->current.win_drag ||
+            strcmp(x->config.theme.name, "misa") || x->current.win_drag ||
             x->current.mt_grab)
         return;
     bool switching = activate && space != x->active_space;
@@ -960,7 +960,7 @@ grect_t x_work_area(x_t* x, int display) {
     if(!screen)
         return (grect_t){0};
     grect_t full = {0, 0, screen->w, screen->h};
-    if(strcmp(x->config.theme.name, "misawm") != 0)
+    if(strcmp(x->config.theme.name, "misa") != 0)
         return full;
     int top = 0, bottom = full.h;
     for(xwin_t* w = x->win_head; w; w = w->next) {
@@ -981,7 +981,7 @@ grect_t x_work_area(x_t* x, int display) {
 bool x_snap_target(x_t* x, grect_t* target, bool* maximize) {
     xwin_t* win = x->current.win_drag;
     if(!win || !win->xinfo || x->current.drag_state != X_win_DRAG_MOVE ||
-            strcmp(x->config.theme.name, "misawm") != 0 ||
+            strcmp(x->config.theme.name, "misa") != 0 ||
             win->xinfo->state != XWIN_STATE_NORMAL ||
             (win->xinfo->style & (XWIN_STYLE_NO_TITLE | XWIN_STYLE_NO_RESIZE |
                 XWIN_STYLE_NO_FRAME | XWIN_STYLE_PROMPT)) ||

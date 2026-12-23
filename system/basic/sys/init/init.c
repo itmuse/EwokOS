@@ -120,6 +120,7 @@ static int write_all(int fd, const char* data, off_t size) {
 
 static int make_init_without_pcied(const char* source, const char* target) {
     char text[8192];
+    char filtered[8192];
     int source_fd = open(source, O_RDONLY);
     if(source_fd < 0) {
         klog("init: filter open failed %s\n", source);
@@ -133,14 +134,9 @@ static int make_init_without_pcied(const char* source, const char* target) {
     }
     off_t size = read_size;
 
-    int fd = open(target, O_WRONLY | O_CREAT | O_TRUNC, 0644);
-    if(fd < 0) {
-        klog("init: filter target open failed %s\n", target);
-        return -1;
-    }
-
+    /* Build the filtered copy in memory first. */
+    off_t out = 0;
     off_t line = 0;
-    int rc = 0;
     for(off_t i = 0; i <= size; i++) {
         if(i != size && text[i] != '\n')
             continue;
@@ -153,12 +149,32 @@ static int make_init_without_pcied(const char* source, const char* target) {
                 break;
             }
         }
-        if(!skip && write_all(fd, text + line, end - line) != 0) {
-            rc = -1;
-            break;
+        if(!skip) {
+            memcpy(filtered + out, text + line, end - line);
+            out += end - line;
         }
         line = end;
     }
+
+    /* Steady-state boots re-filter the same profiles every time; the SD
+     * write channel costs hundreds of ms per small file (and can stall for
+     * seconds), so skip the rewrite when the existing copy already matches.
+     * This also keeps the truncate-then-write window off the hot path. */
+    int fd = open(target, O_RDONLY);
+    if(fd >= 0) {
+        char old[8192];
+        ssize_t old_size = read(fd, old, sizeof(old));
+        close(fd);
+        if(old_size == out && memcmp(old, filtered, out) == 0)
+            return 0;
+    }
+
+    fd = open(target, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if(fd < 0) {
+        klog("init: filter target open failed %s\n", target);
+        return -1;
+    }
+    int rc = write_all(fd, filtered, out);
     close(fd);
     return rc;
 }
@@ -268,6 +284,41 @@ static int rootfs_policy(void) {
     return policy;
 }
 
+static int profile_starts_usbhostd(void) {
+    char text[8192];
+    for(int i = 0; i <= 8; i++) {
+        char path[32];
+        if(i == 8)
+            snprintf(path, sizeof(path), "/etc/init.rd");
+        else
+            snprintf(path, sizeof(path), "/etc/init%d.rd", i);
+        int fd = open(path, O_RDONLY);
+        if(fd < 0)
+            continue;
+        ssize_t n = read(fd, text, sizeof(text) - 1);
+        close(fd);
+        if(n <= 0)
+            continue;
+        text[n] = 0;
+        for(ssize_t p = 0; p < n; ) {
+            ssize_t end = p;
+            while(end < n && text[end] != '\n')
+                end++;
+            ssize_t q = p;
+            while(q < end && (text[q] == ' ' || text[q] == '\t'))
+                q++;
+            if(q < end && text[q] != '#' && text[q] != 0) {
+                for(ssize_t j = q; j + 8 <= end; j++) {
+                    if(memcmp(text + j, "usbhostd", 8) == 0)
+                        return 1;
+                }
+            }
+            p = end + (end < n ? 1 : 0);
+        }
+    }
+    return 0;
+}
+
 static usb_root_owner_t _usb_owner;
 
 static int start_usb_host(void) {
@@ -283,6 +334,10 @@ static int start_usb_host(void) {
     }
     if(_usb_owner.pid > 0) {
         klog("init: usb host already running\n");
+        return 0;
+    }
+    if(profile_starts_usbhostd()) {
+        klog("init: usbhostd is started by root profile\n");
         return 0;
     }
     snprintf(cmd, sizeof(cmd), "/drivers/%s/usbhostd /dev/usb0 --no-msc-mount",
@@ -310,20 +365,33 @@ static int start_bootfs(void) {
     return run_before_vfs("/sbin/sdfsd -b /");
 }
 
-static int try_usb_rootfs(void) {
-    /* The boot USB is an ext3 rootfs.  Reuse the ext3 VFS server used by SD;
-     * usbfat32fsd remains available for ordinary FAT32 removable media. */
-    return run_before_vfs("/sbin/sdfsd -u /dev/usb0 /");
-}
-
-static void enable_usb_automount(void) {
+static void set_usb_automount(int on) {
     fsinfo_t info;
     proto_t in;
     if(vfs_get_by_name("/dev/usb0", &info) != 0)
         return;
-    PF->init(&in)->addi(&in, 1);
+    PF->init(&in)->addi(&in, on);
     (void)dev_cntl_by_pid(info.mount_pid, USBMSC_CMD_AUTOMOUNT, &in, NULL);
     PF->clear(&in);
+}
+
+static void enable_usb_automount(void) {
+    set_usb_automount(1);
+}
+
+static int try_usb_rootfs(void) {
+    /* The boot USB is an ext3 rootfs.  Reuse the ext3 VFS server used by SD;
+     * usbfat32fsd remains available for ordinary FAT32 removable media.
+     * usbhostd may already be running with automount on (a boot profile can
+     * start it before the rootfs policy is known): a FAT32 mount daemon
+     * racing the probe would contend for the shared MSC transport, so keep
+     * automount off while sdfsd takes the disk.  The caller re-enables it
+     * after switchroot when the USB disk is not the root. */
+    set_usb_automount(0);
+    int ret = run_before_vfs("/sbin/sdfsd -u /dev/usb0 /");
+    if(ret != 0)
+        set_usb_automount(1);
+    return ret;
 }
 
 /* NVMe rootfs: sdfsd -n mounts the first ext3 partition of the NVMe disk
@@ -496,7 +564,7 @@ static void rescue_shell(void) {
             bsp_init_driver_dir(), bsp_init_serial_driver());
     run_before_vfs(cmd);
     run_before_vfs("/sbin/sessiond");
-    run_before_vfs("/bin/bgrun /bin/session -r -t /dev/tty0");
+    run_before_vfs_sync("/bin/bgrun /bin/session -r -t /dev/tty0");
     while(true)
         usleep(100000);
 }
@@ -512,6 +580,8 @@ int main(int argc, char** argv) {
 
     if(getpid() != 0) //not first proc, must be cpu core idle
         idle();
+
+    cap_policy_install_defaults();
 
     snprintf(_pcied_path, sizeof(_pcied_path), "/drivers/%s/pcied",
             bsp_init_driver_dir());
@@ -533,6 +603,13 @@ int main(int argc, char** argv) {
          * rootfs replaces that initial root. */
         if(!_ramfs_ready && start_bootfs() != 0)
             return -1;
+        /* core/vfsd are up and the boot filesystem is mounted at /: every
+         * later command can be executed through the VFS.  Falling back to
+         * read_fs in a forked child would call bsp_sd_init() and re-derive
+         * the storage stack from the disk -- on an NVMe root just mounted by
+         * sdfsd -n that reinitialises (resets) the controller under its live
+         * queues. */
+        _ramfs_ready = 1;
         /* On platforms whose PCIe bring-up power-cycles a module shared with
          * the USB bus (WLAN on PCIe, BT on USB), the cold-cycle churns the bus
          * while the early usbhostd is scanning it, and transient read failures
@@ -550,6 +627,11 @@ int main(int argc, char** argv) {
         int usb_host = 0;
         int usb_root = 0;
         if(policy == ROOTFS_SELF) {
+            /* The boot profile starts usbhostd with --no-msc-mount so a USB
+             * rootfs probe never has an automount client on the MSC
+             * transport.  Self-root never probes one, so turn removable-media
+             * automount back on for the desktop/rescue console. */
+            enable_usb_automount();
             /* Two self-root shapes:
              * - a full UI image packs the complete graphical system into the
              *   boot RAMFS: run its xwin profile straight from the RAMFS --

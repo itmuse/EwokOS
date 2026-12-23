@@ -56,6 +56,34 @@ int32_t sd_write(uint32_t block, const void* buf, uint32_t buf_size);
 > into its own memory via `SYS_MEM_MAP_NOCACHE` and implements a userland driver.
 > Two codebases serving two different stages.
 
+### 10.2.1 Sector caching: three layers, all write-through
+
+Card commands are slow, and ext2/ext3 re-read the same metadata (superblock,
+group descriptors, bitmaps, inode tables) constantly, so every stage keeps a
+read cache. All of them are **write-through**: a write goes to the card
+first; on success the cached copy is refreshed, on failure the covered range
+is invalidated so stale bytes are never served. Caches never defer writes.
+
+1. **Kernel boot window** — [bsp/sd.c](../../hardwares/raspix/kernel/bsp/sd.c)
+   keeps one small contiguous window (8 sectors for random reads, growing to
+   32 once reads turn sequential). Read-only; it only serves early boot.
+2. **BSP page cache** — each machine's
+   [bsp_sd.c](../../hardwares/raspix/system/libs/bsp/src/bsp_sd.c) keeps a
+   three-level radix cache of 4KB pages (8 sectors), filled by batched CMD18
+   bursts. Large sequential reads bypass the cache straight into the caller's
+   buffer so bulk data cannot evict hot metadata. Machines with this cache
+   disable the generic one below.
+3. **Generic libsd sector buffer** —
+   [sd.c](../../system/basic/libs/sd/src/sd.c) provides a fallback cache for
+   ports without a BSP cache (x86, k3, rk3128, qemu.riscv, orin SD). It is
+   page-granular too: one 4KB allocation covers 8 sectors with a per-sector
+   valid mask (a fill never reads beyond the caller's request), runs of 32+
+   uncached sectors stream past the cache on both reads and writes (a
+   bypassed write still invalidates any resident copies of its range), and
+   eviction ages individual pages, freeing the cold ones down to half the
+   budget instead of wiping whole 512KB blocks. All IO is serialized by one
+   mutex because sdfsd serves concurrent IPC workers.
+
 ## 10.3 ext2: How Files Are Organized on Top of Sectors
 
 Bare sectors only have numbers (0, 1, 2, ...); the concept of a "file"
@@ -249,6 +277,55 @@ numbers** — any language, any process can use it by sending IPC. Device
 files work the same way — `FS_CMD_DEV_CNTL` can even send "vendor-defined
 commands" to a driver (like ejecting a USB stick).
 
+### The Per-Process fd Table: O(1) Slots, Lazy fd Arrays
+
+`vfsd` also keeps the fd metadata of **every** task: a pid-indexed slot
+table `_proc_fds_table` ([vfsd.h](../../system/basic/sys/vfsd/vfsd.h)),
+allocated once at boot with `max_task_num` slots (the kernel's task
+ceiling, Ch. 07). Looking up a task's fd state is O(1) —
+`&_proc_fds_table[pid]`, no search. Each slot (`proc_fds_t`) carries the
+task's uuid, state, owning pid (threads share their PROC's fds), its
+read/write waiters, and a pointer to its fd array:
+
+```c
+typedef struct {
+    uint32_t uuid;
+    uint32_t state;
+    int32_t owner_pid;
+    wait_entry_t read_waiter;
+    wait_entry_t write_waiter;
+    file_t* fds;   /* NULL until the task installs its first fd */
+} proc_fds_t;
+```
+
+The fd array (`MAX_OPEN_FILE_PER_PROC` = 128 `file_t` entries) is
+**lazily allocated**. It used to be embedded in every slot — ~19 KB per
+slot, ~78 MB of table at the 4096-task ceiling even if most tasks never
+open a file. Now a slot is ~100 bytes (~400 KB for the whole table at the
+ceiling), and only tasks that actually hold fds pay the array's cost:
+
+- **Materialize on first use**: the write paths call `vfs_fds_ensure()`
+  ([fd.c](../../system/basic/sys/vfsd/fd.c)) — `vfsd_open()` before
+  installing an fd, and `do_vfs_proc_clone()`
+  ([proc_handlers.c](../../system/basic/sys/vfsd/proc_handlers.c)) when a
+  fork inherits fds (Ch. 07's `VFS_PROC_CLONE` handshake). A parent with
+  `fds == NULL` has nothing to inherit, so the child's array is not
+  allocated either.
+- **NULL reads like an all-empty array**: every reader guards it —
+  `vfs_get_file()` returns NULL (no such fd), `get_free_fd()` answers 3
+  (the first non-stdio fd is free). No reader can tell a never-used slot
+  from an empty one.
+- **Free at slot reap**: `clear_zombie()`
+  ([proc.c](../../system/basic/sys/vfsd/proc.c)) closes the dead task's
+  fds, removes its waiters, then `free()`s the array and marks the slot
+  UNUSED. The next occupant re-materializes it on first use; async driver
+  jobs re-check `fds != NULL` before touching a slot, so a job left over
+  from a reaped task simply finds nothing to do.
+- **OOM degrades one operation, never the system**: if the `calloc`
+  fails, that single open returns -1; on a fork the child inherits no fds
+  (logged) while the fork itself — already completed in the kernel —
+  still succeeds. Same policy as the kernel's OOM handling (Ch. 07).
+
 ## 10.5 Follow Along: Observing the Filesystem
 
 After booting the system:
@@ -285,6 +362,9 @@ the service process list and match commands against the mount table.
   during boot (to load the config and init);
 - At runtime, every file operation is an IPC chain of app → `vfsd` → the
   concrete filesystem process;
+- `vfsd`'s per-task fd state lives in a pid-indexed slot table (O(1)
+  lookup); the 128-entry fd arrays are allocated lazily on first open /
+  fork inheritance and freed when the slot is reaped;
 - Devices are files too — behind every `/dev/*` is a driver process.
 
 Next chapter: how the system brings these services up in the right order —

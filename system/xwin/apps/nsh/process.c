@@ -145,10 +145,12 @@ static JSValue activity_mounts(JSContext *ctx, const procinfo_t *tasks, int coun
     JSValue mounts = JS_NewArray(ctx);
     if (JS_IsException(mounts)) return mounts;
     int n = 0;
-    for (int i = 0; i < FS_MOUNT_MAX; ++i) {
+    for (int i = 0; ; ++i) {
         mount_t m;
         fsinfo_t root;
-        if (vfs_get_mount_by_id(i,&m) || vfs_get_by_name(m.org_name,&root) ||
+        int res = vfs_get_mount_by_id(i,&m);
+        if (res == FS_MOUNT_ITER_END) break;
+        if (res || vfs_get_by_name(m.org_name,&root) ||
             !FS_IS_TYPE(root.type,FS_TYPE_DIR)) continue;
         const char *cmd = "Unknown";
         for (int j = 0; j < count; ++j)

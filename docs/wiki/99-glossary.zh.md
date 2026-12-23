@@ -93,6 +93,22 @@
 | **Zombie / 僵尸** | — | 已退出但未被父进程回收的进程，占一个进程表项。 | 07 章 |
 | **内核劫持** | — | 单任务 IPC 模式下，内核直接借用服务进程的主上下文执行回调。 | 09 章 |
 
+## 四之二、SMP 锁与 RCU
+
+| 术语 | 英文全称 | 含义与解释 | 出现于 |
+|---|---|---|---|
+| **BKL / 大内核锁** | Big Kernel Lock | 串行化所有内核入口的一把全局自旋锁。EwokOS 保留它：微内核临界区是微秒级，争用很低。 | 33 章 |
+| **RCU** | Read-Copy-Update | 读者无锁解引用已发布指针；写者把旧版本的释放推迟到每个核都经过静止态之后。EwokOS 实现了一个小巧的 "RCU-lite"。 | 33 章 |
+| **QS / 静止态** | Quiescent State | 可以证明本核不再持有 RCU 保护引用的点：上下文切换、返回用户态、进入 idle。 | 33 章 |
+| **宽限期** | Grace Period | 从撤发布到所有核都上报 QS 的窗口；延迟释放要等它结束。EwokOS 用代号计数器，由 1Hz 僵尸清扫推进。 | 33 章 |
+| **call_rcu** | — | 把"一个宽限期后释放对象"的回调排队；UP 构建立即执行。 | 33 章 |
+| **加速会合** | Expedited Rendezvous | stop-machine-lite：IPI 把所有核停到停靠点（刷本地 TLB + 代号戳 ack），发起者才能安全改指 PTE——解锁 SMP 页压缩。代号戳让背靠背量子间的旧 ack 立即失效（无 ABA 竞争）。 | 33 章 |
+| **TLB shootdown** | — | 改映射后的跨核 TLB 失效。完整 `flush_tlb()` 走 IPI/SBI 远端 fence；会合内只能用 `flush_tlb_local()`，否则停靠的核让它死锁。 | 23/33 章 |
+| **klockstat** | — | 基于 `SYS_KLOCK_STATS` 的 guest 工具：BKL 拿锁/争用计数、等待/持锁总量、最长持锁及其系统调用 site、log2-µs 持锁直方图；`-r` 清零、`-w` 测窗口。 | 33 章 |
+| **压缩量子** | Compaction Quantum | 可重启压缩扫描的一个工作量计费切片（校验检查 + `page_move` 尝试）；量子之间放下 BKL 与会合，大型搬移不再全程卡死其他核。 | 33 章 |
+| **reserve 分区** | Reserve Partition | 页空闲链表分段为 [general \| shm-reserve \| dma-reserve]：通用分配先耗 general RAM，其次 shm-reserve，最后 dma-reserve，不可移动的内核页进不了压缩必须赢得窗口的区间。 | 05/33 章 |
+| **页表池** | Page-Table Pool | 启动时切出的固定物理区域（`kalloc_pt_pool_init`），所有页表页经 `kalloc_page_table`/`kfree_page_table` 供应；页表不可移动（被 TABLE 描述符引用，refs==0），圈在一处才能保住 shm/dma 压缩窗口可赢。池耗尽回退 `kalloc_page`。 | 05/07/33 章 |
+
 ## 五、IPC 与微内核
 
 | 术语 | 英文全称 | 含义与解释 | 出现于 |
@@ -148,7 +164,7 @@
 | **wsr / winr** | Workspace / Window Rect | 工作区矩形（应用绘制区）/ 窗口外框矩形（含标题栏、边框、阴影，由 xwm 计算）。 | 20 章 |
 | **frame_g** | Frame Graph | 每窗口的装饰层共享内存画布，xwm 在其上绘制标题栏/按钮/边框。 | 20 章 |
 | **热区 / frame areas** | — | 标题栏、关闭/最大化/最小化按钮、缩放角的命中测试矩形，xwm 计算、xserverd 缓存。 | 20 章 |
-| **主题 / theme** | — | 窗口外观风格包（ewokwm、misawm、openlook 等），由 `XTHEME` 选择。 | 13 章 |
+| **主题 / theme** | — | 窗口外观风格包（ewokwm、misawm、openlook 等），由 `/etc/x/x.json` 的 `"theme"` 键选择。 | 13 章 |
 | **ARGB** | Alpha-Red-Green-Blue | 每像素 32 位：8 位透明度+三通道颜色。 | 13 章 |
 | **字体渲染 / font** | — | 把字符轮廓转成像素点阵，由 fontd 服务提供。 | 13 章 |
 
@@ -168,7 +184,7 @@
 | **ir3** | — | mesa freedreno 面向 Adreno 的着色器编译器后端（a6xx 目标）。 | 27/28 章 |
 | **SASS** | Shader ASSembly | NVIDIA 原生 GPU 机器指令集（GA10B 上为 sm_87）。 | 27 章 |
 | **cubin** | CUDA binary | CUDA 二进制：装着编译好的 NVIDIA GPU 代码（SASS）与 kernel 元数据的 ELF 容器。 | 27/28 章 |
-| **PTX** | Parallel Thread Execution | NVIDIA 虚拟指令集；KUDA 不做 JIT——离线用 `nvcc -cubin` 编译。自研替代 kudacc 已启动（31 章），验证仍在进行中。 | 28/31 章 |
+| **PTX** | Parallel Thread Execution | NVIDIA 虚拟指令集；KUDA 刻意不做 JIT——算子集封闭，离线用 `kudacc` 或 `nvcc -cubin` 编译（31 章；GA10B、raspi5 与 Adreno 690 已板级验证）。 | 28/31 章 |
 | **JIT** | Just-In-Time compilation | 即时编译：加载/运行时才编译，而非提前编译。 | 28 章 |
 | **QMD** | Queue Meta Data | 队列元数据：NVIDIA 的发射描述符（GA10B 上为 v3.0），描述 compute 发射的 grid/block/参数。 | 27/28/32 章 |
 | **CUDA Graph** | — | 计算图：录制一组内核发射及其依赖、之后一次调用回放；KUDA 实现 `cuGraph*` driver API 面（`kuGraph*`），节点只有 kernel/empty 两种。 | 32 章 |
@@ -211,6 +227,11 @@
 | **prefill / decode** | — | 预填充（一次处理全部 prompt token）与逐 token 生成两个阶段。 | 30 章 |
 | **SSE** | Server-Sent Events | 服务器推送事件：以 `data:` 行流式返回的 HTTP 格式；OpenAI `"stream": true` 的传输格式，以 `data: [DONE]` 收尾。 | 30 章 |
 | **FCFS** | First Come, First Served | 先来先服务：vLLM 子集的调度顺序。 | 30 章 |
+| **SGLang 子集** | — | EwokOS 的 SGLang 兼容服务层（`projects/SGLang`）：RadixAttention 前缀缓存 + 缓存感知调度器 + `Engine`/`launch_server`，导入 vllm 包的纯 Python。 | 34 章 |
+| **RadixAttention** | — | SGLang 的 KV 前缀缓存：token id 上的基数树，跨请求、跨轮次共享已算页，带 lock 引用与 LRU 驱逐；EwokOS 的树是页粒度。 | 34 章 |
+| **LPM** | Longest Prefix Match | 最长前缀匹配：SGLang 子集的缓存感知准入顺序，缓存前缀最长者优先，FCFS 打破平局。 | 34 章 |
+| **retract 抢占** | — | 页不够时把运行中请求退回等待队列，其已算整页留在缓存，再准入命中自己的前缀。 | 34 章 |
+| **chunked prefill** | — | 分块预填充：把长 prompt 的 prefill 预算摊到多个引擎 step，而非一次巨型 step。 | 34 章 |
 | **WPR** | Write Protected Region | 写保护区：GA10B 固件启动所用的安全 carve-out（WPR1）。 | 27 章 |
 | **PMU** | Power Management Unit | 电源管理单元：GA10B 上跑 RTOS 的电源微控制器；其 dmesg 环必须被 ack。 | 27 章 |
 | **FECS / GPCCS** | Front End / GPC Context Switch | 前端/GPC 上下文切换：负责上下文切换的 GR falcon 微控制器，启动时做 HS 签名。 | 27 章 |

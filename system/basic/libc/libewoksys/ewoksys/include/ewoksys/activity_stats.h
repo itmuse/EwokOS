@@ -2,7 +2,7 @@
 #define EWOKSYS_ACTIVITY_STATS_H
 
 #include <stdlib.h>
-#include <sysinfo.h>
+#include <ewoksys/sys.h>
 #include <ewoksys/activity.h>
 #include <ewoksys/proc.h>
 #include <ewoksys/proto.h>
@@ -14,8 +14,17 @@
 typedef struct {
     spinlock_t lock;
     activity_io_t total;
-    activity_io_t rows[MAX_PROC_NUM];
+    activity_io_t* rows;
+    uint32_t capacity;
 } activity_stats_t;
+
+/* Called once before workers start. If allocation fails, retain service
+ * totals without blocking boot or indexing a missing per-task array. */
+static inline void activity_stats_init(activity_stats_t* stats) {
+    uint32_t capacity = sys_get_max_task_num();
+    stats->rows = calloc(capacity, sizeof(*stats->rows));
+    stats->capacity = stats->rows ? capacity : 0;
+}
 
 static inline activity_io_t activity_owner(int pid) {
     int owner = pid < 0 ? -1 : proc_getpid(pid);
@@ -32,7 +41,7 @@ static inline void activity_record(activity_stats_t* stats, activity_io_t owner,
     stats->total.bytesIn += in;
     stats->total.bytesOut += out;
     /* proc_check_uuid only reads the shared vsyscall process table. */
-    if(owner.uuid && proc_check_uuid(owner.pid, owner.uuid)) {
+    if(owner.uuid && (uint32_t)owner.pid < stats->capacity && proc_check_uuid(owner.pid, owner.uuid)) {
         activity_io_t* row = &stats->rows[owner.pid];
         if(row->uuid != owner.uuid)
             *row = owner;
@@ -43,14 +52,14 @@ static inline void activity_record(activity_stats_t* stats, activity_io_t owner,
 }
 
 static inline int activity_snapshot(activity_stats_t* stats, proto_t* out) {
-    activity_io_t* rows = malloc((MAX_PROC_NUM + 1) * sizeof(*rows));
+    activity_io_t* rows = malloc((stats->capacity + 1) * sizeof(*rows));
     if(!rows)
         return -1;
     unsigned count = 1;
     spin_lock(&stats->lock);
     rows[0] = stats->total;
     rows[0].pid = -1;
-    for(int i = 0; i < MAX_PROC_NUM; i++) {
+    for(uint32_t i = 0; i < stats->capacity; i++) {
         activity_io_t* row = &stats->rows[i];
         if(row->uuid && proc_check_uuid(i, row->uuid))
             rows[count++] = *row;

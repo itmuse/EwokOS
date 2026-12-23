@@ -156,6 +156,7 @@ class MenuBar: public RootWidget {
     QuickPanel panel;
     int powerFD, battery, minute;
     bool charging;
+    int tempFD = -1, tempC = -1;
     struct Item {int left,right;const char* app;};
     Item items[12 + X_SPACE_COUNT];
     int active = 0;
@@ -214,6 +215,12 @@ protected:
                       charging?0xff6bf4a8:white);
             region(x-size,2*size,NULL);
         }
+        if(tempC>=0 && x>size*11) {
+            snprintf(text,sizeof(text),"%dC",tempC);
+            font_text_size(text,font,size,&w,&h);
+            x-=size+w;
+            label(g,font,text,x+w/2,c,size,white);
+        }
         if(x>size*11) {
             x-=size*9/4;
             int half=size/2;
@@ -227,7 +234,7 @@ protected:
             graph_round(g,x-size/2,c-size/3,size,size*2/3,3,2,white);
             stroke(g,x,c+size*.30f,x,c+size*.46f,1,white);
             stroke(g,x-size*.25f,c+size*.46f,x+size*.25f,c+size*.46f,1,white);
-            region(x-size,2*size,"/apps/xcores/xcores");
+            region(x-size,2*size,"/apps/utils/xcores/xcores");
         }
         if(x>size*8) {
             x-=size*9/4;
@@ -266,7 +273,7 @@ protected:
         region(0,size*3,"/apps/xapps/xapps");
         int left=size*3;
         const char* names[]={"EwokOS","Apps","Files","Terminal","Settings"};
-        const char* apps[]={"xcores","xapps","xfinder","xterm","xtheme"};
+        const char* apps[]={"/apps/utils/xcores/xcores","xapps","xfinder","xterm","setup"};
         for(int i=0;i<5;i++) {
             font_text_size(names[i],font,size,&w,&h);
             if(left+(int)w>x-size*2)break;
@@ -303,7 +310,22 @@ protected:
     void onTimer(uint32_t,uint32_t ticks) {
         struct tm t=localNow();
         if(t.tm_min!=minute){minute=t.tm_min;update();}
-        if(ticks%5 || powerFD==-2)return;
+        if(ticks%5)return;
+        if(tempFD>=0) {
+            char buf[128];
+            int n=read(tempFD,buf,sizeof(buf)-1);
+            ::close(tempFD);
+            tempFD=::open("/dev/temp0",O_RDONLY);
+            int mc=-1;
+            if(n>0) {
+                buf[n]=0;
+                const char* value=strstr(buf,"tctl_mc=");
+                if(value)sscanf(value+8,"%d",&mc);
+            }
+            int tC=mc<0 ? -1 : (mc+500)/1000;
+            if(tC!=tempC){tempC=tC;update();}
+        }
+        if(powerFD==-2)return;
         if(powerFD<0)powerFD=::open("/dev/power0",O_RDONLY);
         uint8_t p[3];
         if(powerFD>=0 && read(powerFD,p,sizeof(p))==3 && p[0] && p[2]<=100) {
@@ -319,6 +341,7 @@ public:
         sys_info_t sys={};
         sys_get_sys_info(&sys);
         if(!strcmp(sys.machine,"virt"))powerFD=-2;
+        tempFD=::open("/dev/temp0",O_RDONLY);
         selectSpace(-1);
     }
     void desktopEvent(int action,int index) {
@@ -332,7 +355,7 @@ public:
             refresh();
         }
     }
-    ~MenuBar(){if(powerFD>=0)::close(powerFD);}
+    ~MenuBar(){if(tempFD>=0)::close(tempFD);if(powerFD>=0)::close(powerFD);}
 };
 
 class StatusWin : public WidgetWin {

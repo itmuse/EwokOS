@@ -166,6 +166,16 @@ private:
 		return X::getResFullName("icons/folder.png");
 	}
 
+	string getAppFolderIconFname() {
+		//app-group directories use the folder-with-app-badge icon
+		char fname[FS_FULL_NAME_MAX+1] = {0};
+		x_get_theme_fname(X_THEME_ROOT, "xapps", "icons/app.png", fname, FS_FULL_NAME_MAX);
+		string ret = fname;
+		if(access(ret.c_str(), R_OK) == 0)
+			return ret;
+		return X::getResFullName("icons/app.png");
+	}
+
 	void clearItem() {
 		for(int i=0; i<ITEM_MAX; i++) {
 			if(items[i].iconImg != NULL) {
@@ -394,6 +404,10 @@ public:
 					(pinnedMonitor && !strcmp(it->d_name,"xprocs")))
 				continue;
 
+			/*never list xapps itself in the top-level app grid*/
+			if(cwd == "/apps" && strcmp(it->d_name, "xapps") == 0)
+				continue;
+
 			string path = cwd + "/" + it->d_name;
 			/*an app directory holds an executable named after itself;
 			  other directories are multi-level app groups shown as folders*/
@@ -411,7 +425,7 @@ public:
 			}
 			else {
 				items[i].fname = path;
-				items[i].icon = getFolderIconFname();
+				items[i].icon = getAppFolderIconFname();
 			}
 			items[i].iconImg = get_icon(items[i].icon.c_str(), iconSize);
 			loadCount++;
@@ -492,7 +506,7 @@ int main(int argc, char** argv) {
 	/* scale item/icon sizes on high-DPI screens, same as xlauncher */
 	uint32_t itemSize = X::hidpiSize(_itemSize);
 	grect_t desk;
-	bool panel=!_launcher && !strcmp(theme->basic.name,"misawm") &&
+	bool panel=!_launcher && !strcmp(theme->basic.name,"misa") &&
 		X::getDesktopSpace(desk,0) && desk.w>=480 && desk.h>=360;
 	Container* body=root;
 	SearchBar* search=NULL;

@@ -265,10 +265,10 @@ void Widget::repaint(graph_t* g, XTheme* theme) {
 			return;
 		}
 		graph_set_clip(g, clip.x, clip.y, clip.w, clip.h);
-		/* raw-write the theme background the way the legacy clear+root-fill
-		 * pair lays it, so ink-only widgets (labels) don't ghost. Widgets
-		 * that manage their own canvas (ConsoleWidget) override repaint. */
-		if(!hasStyle()) graph_set(g, clip.x, clip.y, clip.w, clip.h, theme->basic.bgColor);
+		/* the container restores its own surface beneath a dirty opaque
+		 * child before calling us (Container::repaint), so ink-only widgets
+		 * don't ghost; widgets that manage their own canvas (ConsoleWidget)
+		 * override repaint. */
 		onRepaint(g, theme, r);
 		dirty = false;
 		return;
@@ -302,8 +302,14 @@ void Widget::update() {
 			father->update();
 	}
 
-	if(root != NULL)
+	if(root != NULL) {
+		/*full mode paints only dirty widgets too, so the union of updated
+		  rects is exactly what changes on the canvas: record it so the
+		  compositor can shrink its recomposite to the band instead of
+		  redrawing the whole frame on every press/hover*/
+		root->addDamage(getRootArea(false));
 		root->refresh();
+	}
 }
 
 void Widget::update(const grect_t& sub) {
@@ -352,12 +358,15 @@ void Widget::fix(const gsize_t& size) {
 }
 
 void Widget::resizeTo(int w, int h) {
-	if(area.w == w && area.h == h)
-		return;
+	/*clamp before the no-op check: a negative request that clamps to the
+	  current size must early-return too, otherwise onResize + father
+	  layout re-run forever on degenerate (too small) layouts*/
 	if(w < 0)
 		w = 0;
 	if(h < 0)
 		h = 0;
+	if(area.w == w && area.h == h)
+		return;
 
 	area.w = w;
 	area.h = h;

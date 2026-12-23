@@ -7,6 +7,22 @@
 #include <string.h>
 #include <stdio.h>
 #include "xtheme.h"
+#include "cursor.h"
+
+/*the xwm theme follows the WM's own name, not the x server "theme" key:
+  each WM project installs its pack under /usr/x/xwm/<its name>. Loading it
+  here (boot / WM switch / registration) keeps the live state authoritative
+  for the WM, which adopts it with GET_XWM_THEME instead of a disk reload.*/
+void xserver_load_xwm_theme(x_t* x, const char* name) {
+    if(name == NULL || name[0] == 0)
+        return;
+    if(x_load_xwm_theme(x, name, &x->config.xwm_theme) != 0)
+        return;
+    cursor_init(name, &x->cursor);
+    memset(x->config.xwm_theme_name, 0, THEME_NAME_MAX);
+    strncpy(x->config.xwm_theme_name, name, THEME_NAME_MAX-1);
+    x_dirty(x, -1);
+}
 
 int x_load_theme(x_t* x, const char* name, x_theme_t* theme) {
     if(x == NULL || theme == NULL || name == NULL || name[0] == 0) 
@@ -52,7 +68,7 @@ int x_load_xwm_theme(x_t* x, const char* name, xwm_theme_t* theme) {
         return -1;
 
     char fname[FS_FULL_NAME_MAX];
-    snprintf(fname, FS_FULL_NAME_MAX-1, "%s/%s/xwm/theme.json", X_THEME_ROOT, name);
+    snprintf(fname, FS_FULL_NAME_MAX-1, "%s/%s/theme.json", X_XWM_THEME_ROOT, name);
     json_var_t* conf_var = json_parse_file(fname);
 
     theme->frameFGColor = json_get_int_def(conf_var, "frame_fg_color", 0xff222222);
@@ -63,11 +79,18 @@ int x_load_xwm_theme(x_t* x, const char* name, xwm_theme_t* theme) {
     theme->shadow = json_get_int_def(conf_var, "shadow", 0);
     theme->round = json_get_int_def(conf_var, "round", 0);
     theme->titleH = json_get_int_def(conf_var, "title_h", 24);
-    theme->fontSize = json_get_int_def(conf_var, "font_size", 14);
 
-    theme->fontSize = x_hidpi_size(theme->fontSize);
     theme->titleH = x_hidpi_size(theme->titleH);
     theme->round = x_hidpi_size(theme->round);
+    /*every metric in the xwm theme is hidpi-scaled here, so the server's
+      compositing math and all WMs consume device pixels alike; theme files
+      and setup store logical pixels*/
+    theme->frameW = x_hidpi_size(theme->frameW);
+    theme->shadow = x_hidpi_size(theme->shadow);
+    /*the title text size is derived from the band height (2/3 of it), not
+      a font_size config: it tracks the Title height setting and the HiDPI
+      scale alike. XWM::updateTheme applies the same rule on the WM side.*/
+    theme->fontSize = theme->titleH * 2 / 3;
 
     const char* v = json_get_str_def(conf_var, "font", DEFAULT_SYSTEM_FONT);
     memset(theme->fontName, 0, FONT_NAME_MAX);

@@ -22,6 +22,13 @@ extern void set_translation_table_base(ewokos_addr_t);
 /* per-space switch: asid 0 means "no ASID, flush on switch" */
 extern void set_translation_table_base_asid(ewokos_addr_t, uint32_t asid);
 extern void flush_tlb(void);
+/* Local-core TLB invalidate only, never a software remote round-trip. For
+ * RCU expedited rendezvous participants (parked cores cannot answer a
+ * synchronous SBI/IPI shootdown) and for page_move under the rendezvous,
+ * where every other core is parked with its TLB already dropped. Archs
+ * whose flush_tlb is hardware-broadcast (aarch64) or local-only may alias
+ * it; riscv/x86 must skip their remote fence/shootdown here. */
+extern void flush_tlb_local(void);
 /* TLB-only invalidate after map_page/unmap_page already published the changed
  * descriptors to PoC (ARMv7) or the walk is PIPT-coherent (aarch64): skips the
  * whole-D-cache sweep and I-cache drop. Data mappings only - never for bulk or
@@ -51,6 +58,7 @@ extern int arch_cache_op(const void* start, uint32_t size, uint32_t op);
 
 #ifdef KERNEL_SMP
 #include <kernel/smp/ipi.h>
+#include <sysinfo.h>
 
 #ifdef __aarch64__
 extern int kernel_try_pin(unsigned core);
@@ -60,11 +68,19 @@ extern void kernel_lock_init(void);
 extern int32_t kernel_lock_check(void);
 extern void kernel_lock(void);
 extern void kernel_unlock(void);
+/* Hold-site tagging for SYS_KLOCK_STATS attribution (see system.c). */
+extern void kernel_lock_site(uint32_t site);
+extern uint32_t kernel_lock_site_get(void);
+/* Snapshot (and optionally reset) the BKL hold/wait counters. The caller
+ * must hold kernel_lock so the copy is consistent. */
+extern void kernel_lock_stats(klock_stats_t* out, int reset);
 #else
 #define kernel_lock_init()
 #define kernel_lock_check() 0
 #define kernel_lock()
 #define kernel_unlock()
+#define kernel_lock_site(site) do { (void)(site); } while(0)
+#define kernel_lock_site_get() 0u
 #endif
 
 extern void halt(void);

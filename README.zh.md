@@ -39,10 +39,10 @@ Misa.Z
 - Qualcomm 8gen3（Adreno 690）上的 Vulkan：`projects/vulkan` 栈在板卡上运行真实的 GPU 图形/计算 dispatch，`vkolddisp` 现在是一个接到 `/bin/shell` 的复古 CRT 终端；一次全屏 GPU 卡死被定位到协作式光栅化器"每个带纹理三角形一个 workgroup"的 dispatch 形态，并通过把全屏覆盖细分为网格 mesh 修复（像素级精确，保留 GPU 路径）
 - 四个真实 GPU 后端共享同一个 **OpenGL ES 2.0 / EGL** 前端：Raspberry Pi 5（VideoCore VII / V3D 7.1）、Raspberry Pi 4/CM4（VideoCore VI / V3D 4.2，`raspix` 镜像）、Qualcomm 8gen3（Adreno 690，mesa freedreno/ir3）和 NVIDIA Jetson Orin Nano（GA10B Ampere，手写 NIR → sm_87 SASS 编译器）—— 同样的 GLES 应用无需改源码即可在 CPU 或任一 GPU 上运行
 - **KUDA**（`projects/kuda`）：兼容 CUDA 驱动 API 的计算层（`kuInit`/`kuModuleLoad`/`kuLaunchKernel`、stream、event、occupancy），拥有机器无关核心、CPU 模拟回退和按机器划分的 BSP 后端；CUDA 兼容的 **graph**（`cuGraph*` 面 + 流捕获）在 GA10B 上以一次门铃回放整批发射，在 Adreno 690、SpacemiT K3、A210 TORQ 与 raspi5 VideoCore VII 上经各自 BSP 的发射分发生效有序回放（见 [wiki 32](docs/wiki/32-kuda-graph.zh.md)）；在 Adreno 690 上，其批量化/链式计算 launch 驱动量化 LLM 推理达到约 50 tok/s（Llama-3.2-1B Q4_K_M）和约 15.6 tok/s（Qwen3-4B Q4_K_M），均为板卡实测
-- **kudacc**（`projects/kudacc`）：全自研、nvcc 形态的 CUDA 设备编译器 —— 一份 `.cu` 源码同时产出 sm_87 cubin（GA10B）、Adreno 690 `ops.q8b` 镜像、V3D 7.1 `ops.v3d` 镜像（raspi5 VideoCore VII QPU）**与** RV64+RVV `.rvk` PIC 镜像（SpacemiT K3 A100 核，RV64GCV + IME2），装进同一个 `kfatbin` 容器，回路里没有任何 NVIDIA 工具链或虚拟机；在 Orin Nano 上编译出的算子集已对照 nvcc 参考档板级验证逐位一致，并驱动连贯的 LLM 解码约 19 tok/s；在 raspi5 上 39 kernel 的 `ops.v3d` 已板级验证（`llm --selftest` 0 FAIL / 504 PASS，q6k 212 字节 pad 重排后量化解码约 15.5 tok/s）；RV 路径已经 QEMU 验证（内置算子 + 57 个自定义 CUDA kernel）并在 K3 上板级验证，GGUF LLM 推理已跑在编译模块上（见 [wiki 31](docs/wiki/31-kudacc.zh.md)）
+- **kudacc**（`projects/kudacc`）：全自研、nvcc 形态的 CUDA 设备编译器 —— 一份 `.cu` 源码同时产出 sm_87 cubin（GA10B）、Adreno 690 `ops.q8b` 镜像、V3D 7.1 `ops.v3d` 镜像（raspi5 VideoCore VII QPU）**与** RV64+RVV `.rvk` PIC 镜像（SpacemiT K3 A100 核，RV64GCV + IME2），装进同一个 `kfatbin` 容器，回路里没有任何 NVIDIA 工具链或虚拟机；在 Orin Nano 上，[Llama、Qwen 和 Gemma](docs/benchmark/orin-nano-step-by-step.zh.md#orin-kudacc-nvcc) 各生成 1000 个 token，正文均与 nvcc 对照逐字节一致。[同程序对照](docs/benchmark/orin-nano-step-by-step.zh.md#orin-kudacc-three-final)中，kudacc 相对 nvcc 的解码吞吐依次为 **−1.66%（tanh320）、+1.34% 和 +4.53%（后两项为 §8.130 的 P 版）**。新版 final3 单轮为 91.75、27.56 和 18.60 tok/s，尚无同程序 nvcc 对照。在 raspi5 上 39 kernel 的 `ops.v3d` 已板级验证（`llm --selftest` 0 FAIL / 504 PASS，q6k 212 字节 pad 重排后量化解码约 15.5 tok/s）；RV 路径已经 QEMU 验证（内置算子 + 57 个自定义 CUDA kernel）并在 K3 上板级验证，GGUF LLM 推理已跑在编译模块上（见 [wiki 31](docs/wiki/31-kudacc.zh.md)）
 - **KUDA 上的 PyTorch**（`projects/PyTorch`）：推理优先的 PyTorch 兼容 `torch` 子集 —— `libtorch.a` C 核心 + 静态 `_torch` CPython builtin + 纯 Python `torch`/`torch.nn` 包 —— 算子在 CPython 3.12 移植上经 KUDA dispatch；计算层的第一个框架级消费者，经 83 断言 C 自测、23 用例 guest 套件与 cpu/kuda 双设备 MLP demo 验证（见 [wiki 29](docs/wiki/29-pytorch.zh.md)）
-- **KUDA 上的 vLLM**（`projects/vLLM`）：vLLM 兼容的推理服务子集 —— 离线 `LLM`/`SamplingParams` 引擎，带 continuous batching 与 paged KV 块（copy-on-write fork、前缀缓存），GGUF / HuggingFace safetensors / npz 加载，Q4_K/Q6_K 权重保持量化并经 KUDA `q4k_gemv`/`q6k_gemv` 内核计算，外加 OpenAI 兼容 HTTP 服务器（`/v1/models`、`/v1/completions`、`/v1/chat/completions`，支持 SSE 流式）—— torch 子集之上的纯 Python，经 59 项宿主/guest 引擎测试、13 项 OpenAI 协议检查与 QEMU virt 上宿主→guest 真实服务验证（见 [wiki 30](docs/wiki/30-vllm.zh.md)）
-- **玄铁 A210 上的 TORQ-Tile 加速**。KUDA 的 TORQ 后端为玄铁 CPU 提供基于 RVV 1.0 的量化 Llama 推理路径。量化 Q4_K/Q6_K 和 FP32 运算复用 [TORQ-Tile](https://github.com/XUANTIE-RV/torq-tile) 微内核，其余模型算子也使用 RVV。从仓库根目录运行 `git submodule update --init projects hardwares third_party/torq-tile` 拉取固定版本，A210 构建会自动使用子模块。见 [A210 构建与性能验证说明](docs/a210/README.md)。
+- **KUDA 上的 vLLM**（`projects/vLLM`）：vLLM 兼容的推理服务子集 —— 离线 `LLM`/`SamplingParams` 引擎，带 continuous batching 与 paged KV 块（copy-on-write fork、前缀缓存），GGUF / HuggingFace safetensors / npz 加载，Q4_K/Q6_K 权重保持量化并经 KUDA `q4k_gemv`/`q6k_gemv` 内核计算，外加 OpenAI 兼容 HTTP 服务器（`/v1/models`、`/v1/completions`、`/v1/chat/completions`，支持 SSE 流式）—— torch 子集之上的纯 Python，经 67 项宿主/guest 引擎测试、13 项 OpenAI 协议检查与 QEMU virt 上宿主→guest 真实服务验证（见 [wiki 30](docs/wiki/30-vllm.zh.md)）
+- **玄铁 A210 上的 TORQ-Tile 加速**。KUDA 的 TORQ 后端为玄铁 CPU 提供基于 RVV 1.0 的量化 Llama 推理路径。量化 Q4_K/Q6_K 和 FP32 运算复用 [TORQ-Tile](https://github.com/XUANTIE-RV/torq-tile) 微内核，其余模型算子也使用 RVV。运行 `git submodule update --init projects hardwares` 初始化子模块。执行 `make -C hardwares/zhihe/a210/system rootfs TORQ_AUTO_FETCH=1` 可按需下载 TORQ-Tile，也可以用 `TORQ_TILE_DIR` 指定本地源码。见 [A210 构建与性能验证说明](docs/a210/README.md)。
 - **OpenCL 1.2**（`projects/opencl`）和 **Vulkan 1.0**（`projects/vulkan`）栈：标准 Khronos 风格 API，始终存在一个 CPU 设备，在有 CL 计算路径的机器（V3D CSD / Adreno）上再加一个 GPU 设备；SPIR-V 在 CPU 上解释执行或转译为片上 GLSL 计算着色器，GPU 子集之外像素级精确地回退到 CPU
 - 新机器移植：`hardwares/qcom/8gen3/`（Radxa Dragon SC8280XP，UEFI + PXE 启动，NVMe rootfs，Adreno 690 GPU + Hexagon NPU）和 `hardwares/nvidia/orin.nano/`（Jetson Orin Nano Tegra234，UEFI 启动，GA10B GPU，完整安全启动链，计算/3D 已板卡验证）
 - AArch64 上的运行时动态加载（`dlopen`/`dlsym`/`dlclose`）：用户空间 ELF 动态加载器（`libdl`），基于新的内核匿名映射窗口，具备真正的按页 **W^X** 权限、cache 同步 syscall，以及构建期生成的宿主 ABI 导出表 —— 已在 `porting.qemu` 上通过自测试启动验证（见[动态库支持](#动态库支持dlopen)）
@@ -133,12 +133,10 @@ ewokos/
 │   ├── qemu.riscv/           # QEMU RISC-V virt 目标
 │   ├── x86/                  # x86 PC 风格目标
 │   └── zhihe/a210/           # 知合 A210 RV64 板级支持
-├── projects/                 # 较大的独立项目：browser、camera、cube、
-│                             # ereader、games、git、imgui、kuda、llm、macemu、
-│                             # minivmac、nesemu、nx11、opencl、opengl、PyTorch、
-│                             # re3、saver、sdl2、video、vLLM、vulkan
-└── third_party/
-    └── torq-tile/             # 固定版本的玄铁 RVV 微内核
+└── projects/                 # 较大的独立项目：browser、camera、cube、
+                              # ereader、games、git、imgui、kllm、kuda、llm、macemu、
+                              # minivmac、nesemu、nx11、opencl、opengl、PyTorch、
+                              # re3、saver、sdl2、video、vLLM、vulkan
 ```
 
 ### 关键源码目录
@@ -219,8 +217,9 @@ ewokos/
 - Framebuffer 渲染、2D 辅助、字体、PNG/JPEG/GIF/SVG/TGA 支持
 - 架构加速的图形路径，包括 ARM、AArch64 和 x86 的缩放与旋转（`graph_rotate_to_arch`）
 - C 和 C++ 两种形式的 X 客户端库
-- 桌面应用，如 `xterm`、`xread`、`ximg`、`xlog`、`xapps`、`xeyes`、`clock`、`cards` 和 `mine`
-- `system/xwin/xwm/` 下的备选窗口管理器（`opencde`、`ewokwm`、`misawm`、`openlook`）
+- 桌面应用位于 `system/xwin/apps/`：`xterm`、`xfinder`（文件管理器）、`xapps`（应用网格），以及 macOS 风格的统一设置应用 `setup`（Wi-Fi / 蓝牙 / 外观 / 窗口管理器 / 终端面板），设置按用户持久化到 `~/.setup/`；旧的 `xwifi`、`xbt`、`xtheme`、`xwm_theme` 已并入其中
+- 工具与演示类应用归入 `system/xwin/apps/utils/`（`xread`、`ximg`、`xlog`、`xeyes`、`xcores`、`xprocs` 等）；`calculator`、`clock`、`calendar`、`SndPlayer` 位于 `projects/apps`，`cards`/`mine` 游戏位于 `projects/games`
+- `system/xwin/xwm/` 下的备选窗口管理器（默认 `opencde`，复刻 SGI IRIX 4Dwm Motif 装饰风格；另有 `ewokwm`、`misawm`、`openlook`）
 - 软件 **OpenGL ES 2.0 / EGL** 栈（`opengl`），带片上 GLSL 编译器，在 Raspberry Pi 5（VideoCore VII）、Raspberry Pi 4/CM4（VideoCore VI，`raspix`）、Qualcomm 8gen3（Adreno 690）和 Jetson Orin Nano（GA10B）上有真实 GPU 卸载 —— 见 [3D 图形与 OpenGL](#3d-图形与-opengl)
 - **Vulkan 1.0**（`vulkan`）和 **OpenCL 1.2**（`opencl`）栈，含 CPU + GPU 设备，以及 **KUDA**（`kuda`），一个 CUDA 驱动 API 兼容的计算层 —— 见 [GPU 计算：Vulkan、OpenCL 与 KUDA](#gpu-计算vulkanopencl-与-kuda)
 
@@ -279,9 +278,9 @@ ewokos/
 
 实现详解（核心/BSP 划分、CPU 模拟器、`ops.q8b` 格式、launch 批处理和 LLM 算子集）见 wiki 章节 [28 KUDA：CUDA 兼容计算层](docs/wiki/28-kuda.zh.md)；CUDA 兼容 graph 特性有专章 [32 KUDA Graph：CUDA 兼容的发射编排](docs/wiki/32-kuda-graph.zh.md)。
 
-**kudacc**（`projects/kudacc`）是为全部四个计算后端供料的自研 nvcc 兼容设备编译器：一份 CUDA 源码经自建 `kfe` 前端 → GLSL ES 3.10 + `kmeta` 元数据旁车 → 项目自有的 `nvcompiler` / `adrenocompiler` / `v3dcompiler` 着色器后端（RISC-V 则走 RV64/RVV C99 直接 codegen + `kudacc-rv` PIC 链接）→ 一个同时携带 sm_87 cubin、Adreno 镜像、V3D 7.1 `v3d` 镜像与 RV64+RVV `.rvk` 条目的 `kfatbin` 容器，加载时按后端 arch 选择 —— 全程不需要 `nvcc`、`ptxas` 或虚拟机。在 Orin Nano 上，kudacc 编译的算子集已对照 nvcc 参考档**板级验证逐位一致**（opseq 差分套件），Llama 解码连贯、**约 19 tok/s**；在 raspi5 上，39 kernel 的 `ops.v3d` 子集镜像已**板级验证**（板上正确性套件、`llm --selftest` 0 FAIL / 504 PASS，经 grid 塌缩、q4k 整字加载/仿射因式分解与 q6k 212 字节 pad 重排优化战役后量化解码约 15.5 tok/s）；Adreno 一侧已通过加载器契约验证，设备数值对拍仍受硬件限制；RV 路径已经 QEMU 端到端验证（内置算子 + 57 个自定义 CUDA kernel，VLEN=1024/256 双档）并经 `k3_rvk_check` 在 K3 上板级验证，GGUF LLM 推理已跑在编译模块上。见 wiki 章节 [31 kudacc：全自研的跨平台 CUDA 编译器](docs/wiki/31-kudacc.zh.md)。
+**kudacc**（`projects/kudacc`）是为全部四个计算后端供料的自研 nvcc 兼容设备编译器：一份 CUDA 源码经自建 `kfe` 前端 → GLSL ES 3.10 + `kmeta` 元数据旁车 → 项目自有的 `nvcompiler` / `adrenocompiler` / `v3dcompiler` 着色器后端（RISC-V 则走 RV64/RVV C99 直接 codegen + `kudacc-rv` PIC 链接）→ 一个同时携带 sm_87 cubin、Adreno 镜像、V3D 7.1 `v3d` 镜像与 RV64+RVV `.rvk` 条目的 `kfatbin` 容器，加载时按后端 arch 选择 —— 全程不需要 `nvcc`、`ptxas` 或虚拟机。在[此前的 Orin Nano 真机对照（§8.130）](docs/benchmark/orin-nano-step-by-step.zh.md#orin-kudacc-prefill)中，优化 Q4_K、Q6_K 多列核后，Gemma-4-E4B-It 和 Qwen3-4B-Instruct-2507 的 128 token 预填充耗时比上一版 kudacc 分别降低 **13.20% 和 17.15%**，吞吐达到 **43.51 和 60.13 tok/s**，固定 nvcc 镜像则为 57.77 和 88.84 tok/s。用 `Count` 生成 1000 个 token 时，kudacc 解码达到 **17.91 和 27.54 tok/s**，分别领先 nvcc 4.53% 和 1.34%，正文均逐字节一致。在 raspi5 上，39 kernel 的 `ops.v3d` 子集镜像已**板级验证**（板上正确性套件、`llm --selftest` 0 FAIL / 504 PASS，经 grid 塌缩、q4k 整字加载/仿射因式分解与 q6k 212 字节 pad 重排优化战役后量化解码约 15.5 tok/s）；Adreno 一侧已通过加载器契约验证，设备数值对拍仍受硬件限制；RV 路径已经 QEMU 端到端验证（内置算子 + 57 个自定义 CUDA kernel，VLEN=1024/256 双档）并经 `k3_rvk_check` 在 K3 上板级验证，GGUF LLM 推理已跑在编译模块上。见 wiki 章节 [31 kudacc：全自研的跨平台 CUDA 编译器](docs/wiki/31-kudacc.zh.md)。
 
-要端到端复现板卡实测数字（构建 → 制作 SD 卡 → 上板启动 → 跑模型 → 对照预期结果），请按手把手跑分指南操作：[Q8B（高通 8gen3，Adreno 690）KUDA 跑分](docs/benchmark/q8b-kuda-step-by-step.zh.md)、[Orin Nano（GA10B）LLM 跑分](docs/benchmark/orin-nano-step-by-step.zh.md) 与 [raspi5（VideoCore VII，V3D 7.1）KUDA 跑分](docs/benchmark/raspi5-kuda-step-by-step.zh.md)。
+要端到端复现板卡实测数字（构建 → 制作 SD 卡 → 上板启动 → 跑模型 → 对照预期结果），请按手把手跑分指南操作：[Q8B（高通 8gen3，Adreno 690）KUDA 跑分](docs/benchmark/q8b-kuda-step-by-step.zh.md)、[Orin Nano（GA10B）LLM 跑分](docs/benchmark/orin-nano-step-by-step.zh.md)、[raspi5（VideoCore VII，V3D 7.1）KUDA 跑分](docs/benchmark/raspi5-kuda-step-by-step.zh.md) 与 [Strix Halo（Radeon 8060S，gfx1151）LLM 跑分](docs/benchmark/strix-halo-step-by-step.zh.md)。
 
 **封面网页：**[`docs/webpages/`](docs/webpages/index.html) 是数据驱动的封面站点 —— 双入口主页分别通往 EwokOS 截图画廊与上述 kuda/kudacc 平台全景（可深链 `#/kuda`）：五张板卡卡片、编译/加载管线、工具集与进行中列表全部在加载时从单一可编辑的 [`data.js`](docs/webpages/data.js) 动态渲染（不是一张定死的大图），在线时还会实时显示 GitHub 仓库状态；更新全景图只需改这一个数据文件。通过 GitHub Pages 发布的方式：在仓库 **Settings → Pages → Build and deployment → Deploy from a branch** 中选择 `master` 分支的 `/docs` 目录，页面即发布到 `https://misazhu.github.io/ewokos/webpages/`。本地预览可运行 `python3 -m http.server -d docs/webpages` 后打开 `http://localhost:8000`。
 
@@ -291,11 +290,11 @@ ewokos/
 
 #### vLLM（`projects/vLLM`）—— KUDA 上的 vLLM 兼容推理服务
 
-**重大节点：** vLLM 兼容的推理*与服务*栈跑在 CPython 3.12 移植上：离线 `LLM`/`SamplingParams` API、带 paged KV 块（引用计数物理块、并行采样 copy-on-write fork、可选前缀缓存）的 continuous-batching `LLMEngine`、GGUF / HuggingFace safetensors / npz 模型加载，以及 OpenAI 兼容 HTTP 服务器（`GET /v1/models`、`POST /v1/completions`、`POST /v1/chat/completions`，`"stream": true` SSE）。引擎、调度器、采样器与协议都是 torch 子集之上的纯 Python；Q4_K/Q6_K 投影保持量化并 dispatch 到 KUDA `q4k_gemv`/`q6k_gemv` 内核。以 `python3 -m vllm.entrypoints.openai.api_server` 启动（EwokOS 只 exec ELF，模块形式即入口 —— 与上游 vLLM 完全一致）。经 59 项宿主/guest 引擎测试、驱动真实子进程服务器的 13 项 OpenAI 协议检查，以及 QEMU user-net hostfwd 宿主→guest 服务验证。见 wiki 章节 [30 KUDA 上的 vLLM](docs/wiki/30-vllm.zh.md) 与 `projects/vLLM/README.md`。
+**重大节点：** vLLM 兼容的推理*与服务*栈跑在 CPython 3.12 移植上：离线 `LLM`/`SamplingParams` API、带 paged KV 块（引用计数物理块、并行采样 copy-on-write fork、可选前缀缓存）的 continuous-batching `LLMEngine`、GGUF / HuggingFace safetensors / npz 模型加载，以及 OpenAI 兼容 HTTP 服务器（`GET /v1/models`、`POST /v1/completions`、`POST /v1/chat/completions`，`"stream": true` SSE）。引擎、调度器、采样器与协议都是 torch 子集之上的纯 Python；Q4_K/Q6_K 投影保持量化并 dispatch 到 KUDA `q4k_gemv`/`q6k_gemv` 内核。以 `python3 -m vllm.entrypoints.openai.api_server` 启动（EwokOS 只 exec ELF，模块形式即入口 —— 与上游 vLLM 完全一致）。经 67 项宿主/guest 引擎测试、驱动真实子进程服务器的 13 项 OpenAI 协议检查，以及 QEMU user-net hostfwd 宿主→guest 服务验证。见 wiki 章节 [30 KUDA 上的 vLLM](docs/wiki/30-vllm.zh.md) 与 `projects/vLLM/README.md`。
 
 ### 额外软件
 
-- `projects/` 容纳较大的独立项目：web 浏览器、`ereader` TXT/PDF 阅读器、`macemu` 和 `minivmac` Macintosh 模拟器、`nesemu`、`re3`、`opengl` / `vulkan` / `opencl` / `kuda` GPU 栈、`sdl2`、`imgui`、`nx11`、`games`、`git`、`lighttpd`、`camera` 、`cube`、`llm`、`PyTorch`、`vLLM`、`video` 和 `saver`
+- `projects/` 容纳较大的独立项目：web 浏览器、`ereader` TXT/PDF 阅读器、`macemu` 和 `minivmac` Macintosh 模拟器、`nesemu`、`re3`、`opengl` / `vulkan` / `opencl` / `kuda` GPU 栈、`sdl2`、`imgui`、`nx11`、`games`、`git`、`lighttpd`、`camera`、`cube`、`kllm`、`llm`、`PyTorch`、`vLLM`、`video` 和 `saver`
 - `hardwares/qcom/8gen3/system/bin/nputest/` 提供 QCOM8GEN3 原生 HTP 测试窗口和 `npudemo` CLI，附带模型资源
 - 部分安装依赖本地 checkout 的子模块
 
@@ -600,6 +599,7 @@ QEMU_HOSTFWD='hostfwd=tcp:127.0.0.1:2022-:22' make run
   - [Q8B（高通 8gen3，Adreno 690）KUDA 跑分](docs/benchmark/q8b-kuda-step-by-step.zh.md)
   - [Orin Nano（GA10B）LLM 跑分](docs/benchmark/orin-nano-step-by-step.zh.md)
   - [raspi5（VideoCore VII，V3D 7.1）KUDA 跑分](docs/benchmark/raspi5-kuda-step-by-step.zh.md)
+  - [Strix Halo（Radeon 8060S，gfx1151）LLM 跑分](docs/benchmark/strix-halo-step-by-step.zh.md)
 - `porting.qemu/` 和 `hardwares/*/`：目标特定构建文件
 - `kernel/platform/` 和 `system/platform/`：架构和构建规则
 - `hardwares/README.md` 和按目标的 `docs/` 树：板卡笔记和截图
@@ -610,7 +610,6 @@ QEMU_HOSTFWD='hostfwd=tcp:127.0.0.1:2022-:22' make run
 
 - `hardwares`
 - `projects`
-- [`third_party/torq-tile`](https://github.com/XUANTIE-RV/torq-tile) 提供 A210 RVV 推理所需的固定版本微内核源码，采用 Apache-2.0 许可证。
 
 如果文档中提到的目录在本地缺失，请先初始化子模块再构建或探索完整软件集。
 

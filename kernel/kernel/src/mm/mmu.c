@@ -195,9 +195,10 @@ static int32_t page_move_walk(ewokos_addr_t phy_from, ewokos_addr_t phy_to,
  * -1 on bad arguments / unsupported arch, in which case nothing is changed
  * and both pages stay with the caller.
  *
- * Caller contract: kernel lock held and the page quiescent - until the final
- * flush_tlb() completes, another core may still translate through a stale
- * TLB entry for phy_from, so concurrent stores to the page would be lost.
+ * Caller contract: kernel lock held and the page quiescent. On SMP the
+ * caller runs inside the RCU expedited rendezvous (rcu_expedite_begin):
+ * every other core is parked with its TLBs dropped, so the local flush
+ * below suffices to publish the new PTEs before phy_from is recycled.
  * DMA-owned/pinned pages and live shm runs are refused: their
  * physical runs are tracked by the DMA/shm allocators, which a PTE retarget
  * alone cannot update.
@@ -234,10 +235,13 @@ int32_t page_move(ewokos_addr_t phy_from, ewokos_addr_t phy_to) {
     _pages_ref.refs[ti] += _pages_ref.refs[fi];
     _pages_ref.refs[fi] = 0;
 
-    /* Publish to every core before phy_from can be recycled. User-half
-       entries are ASID-tagged, so an address-space switch alone would not
-       drop the stale translations. */
-    flush_tlb();
+    /* Publish the new PTEs before phy_from can be recycled. Other cores are
+       parked by the expedited rendezvous (see contract above) and dropped
+       their TLBs at the gate, so a local flush is enough - a full flush_tlb()
+       would try to fence the parked cores and deadlock. User-half entries
+       are ASID-tagged, so an address-space switch alone would not drop the
+       stale translations. */
+    flush_tlb_local();
     kfree_page((void*)P2V(phy_from));
     return total;
 }
@@ -252,9 +256,11 @@ int32_t page_move(ewokos_addr_t phy_from, ewokos_addr_t phy_to) {
  * dma_alloc uses). phy_size == 0 leaves the upper end open. All page-aligned:
  * size rounds up, phy_base rounds up, the grant is a whole-page run. Returns
  * the physical base, or 0. Caller holds the kernel lock, pages quiescent.
+ * may_yield == 0 forbids the compaction's quantum yields (caller holds a
+ * secondary spinlock across this call; see kalloc_contig_compact).
  */
 ewokos_addr_t mm_alloc_contig(uint32_t size, ewokos_addr_t phy_base,
-        ewokos_addr_t phy_size) {
+        ewokos_addr_t phy_size, int may_yield) {
     size = ALIGN_UP(size, PAGE_SIZE);
     if(size == 0)
         return 0;
@@ -265,7 +271,7 @@ ewokos_addr_t mm_alloc_contig(uint32_t size, ewokos_addr_t phy_base,
         if(phy_hi < phy_base) /* wrap-around */
             return 0;
     }
-    void* base = kalloc_contig_compact(size / PAGE_SIZE, phy_base, phy_hi);
+    void* base = kalloc_contig_compact(size / PAGE_SIZE, phy_base, phy_hi, may_yield);
     if(base == NULL)
         return 0;
     return V2P((ewokos_addr_t)base);
@@ -540,6 +546,14 @@ int32_t dl_window_clone(proc_space_t* to, proc_space_t* from) {
                 return 0;
             if(((from->dl_slot_used[b] >> k) & 1) == 0)
                 continue;
+            /* Mark the slot BEFORE cloning its pages: a mid-slot failure
+               below rolls back through dl_window_release(to), which only
+               sweeps marked slots. Marking after the loop would strand the
+               pages already mapped in a partially cloned slot - the bitmap
+               would not know them and free_page_tables() frees the tables,
+               not the pages they point to. Unmapped holes inside a marked
+               slot are skipped by the release's resolve check. */
+            to->dl_slot_used[b] |= (uint8_t)(1u << k);
             for(p = 0; p < DL_WINDOW_PAGES_PER_SLOT; p++) {
                 ewokos_addr_t v = DL_WINDOW_BASE +
                         (ewokos_addr_t)slot * DL_WINDOW_SLOT +
@@ -562,7 +576,6 @@ int32_t dl_window_clone(proc_space_t* to, proc_space_t* from) {
                     return -1;
                 }
             }
-            to->dl_slot_used[b] |= (uint8_t)(1u << k);
         }
     }
     flush_tlb_nosweep();

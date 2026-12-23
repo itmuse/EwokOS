@@ -109,7 +109,7 @@ void x_motion_update(x_t* x, xwin_t* win, grect_t old, grect_t workspace, uint32
     win->motion_hidden = hidden;
     if(!change && (state == info->state || hidden)) return;
     if(win->off_space || !info->is_main || (info->style & (XWIN_STYLE_NO_TITLE | XWIN_STYLE_NO_RESIZE)) ||
-            strcmp(x->config.theme.name, "misawm") || !win->frame_g ||
+            strcmp(x->config.theme.name, "misa") || !win->frame_g ||
             !win->frame_g->buffer || !win->ready || info->display_index != x->current_display)
         return;
     graph_t* g = x_display_graph(x, info->display_index);

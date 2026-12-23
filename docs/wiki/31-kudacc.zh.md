@@ -9,18 +9,21 @@
 > 整条 CUDA 编译流水线全自研，**不依赖 NVIDIA
 > 的专有工具链**。本章逐阶段走查这套统一编译架构，并给出具体架构图。
 >
-> **状态：仍在开发中，GA10B 与 raspi5 两侧已板级验证。** M1 设备编译流水线
+> **状态：仍在开发中，GA10B、raspi5 与 Adreno 690 均已板级验证。** M1 设备编译流水线
 > 已实现并
 > 通过宿主验证（整个在树算子子集在两个目标上都能编译，每个产物都通过其
 > 加载器的结构契约）。在 GA10B（Orin Nano）上，kudacc 编译的算子集已对照
 > nvcc 参考档**板级验证逐位一致**（opseq 差分套件；少数已声明的失配见
-> §31.9），并驱动连贯的 LLM 解码约 19 tok/s；在 Adreno 690（Q8B 板）上编译与
-> 加载器契约已验证，但设备的数值对拍仍受硬件限制。V3D 后端
+> §31.9），并驱动连贯的 LLM 解码约 19 tok/s；在 Adreno 690（8gen3 板）上
+> 设备数值等价**已板级签核**：72 核 q8b 镜像的贪心解码 id 与 generate.c
+> 基线逐位一致，合成模型 pp/tg 与手写基线持平（pp −0.1%、tg +0.6%；
+> §31.7）。V3D 后端
 > （`kudacc-v3d`，`--target raspi5`）把适配 V3D CSD CL 路径的子集
 > （≤4 个 SSBO 指针、无共享内存、无 shuffle、≤256 线程）编译成 39 kernel
 > 的 `ops.v3d` 镜像，并**已在 raspi5 上板级验证**：板上正确性套件通过，
 > `llm --selftest` 在 14 个模型家族上 0 FAIL / 504 PASS，量化 LLM 解码
-> 已跑在编译产物上，q6k 212 字节 pad 重排后小合成模型约 15.5 tok/s
+> 已跑在编译产物上，q6k pad 重排、多核 CSD 发射与字索引修复 + attention
+> 在线 softmax 后小合成模型约 23.4 tok/s
 > （§31.7）。RV64+RVV 后端
 > （`kudacc-rv`，`--target riscv64|spacemit.k3`）已经 QEMU 端到端验证
 > （内置算子 + 57 个自定义 CUDA kernel，VLEN=1024 与 VLEN=256 双档），
@@ -370,8 +373,8 @@ V3D 后端（§31.2）正是这样落地的，复用图形栈早已交付的 ras
 
 ```sh
 make -C projects/kudacc            # bin/kudacc + kudacc-nv + kudacc-qc + kudacc-v3d + kudacc-rv
-make -C projects/kudacc test       # 宿主套件: kfe / scope / codegen / pack
-make -C projects/kudacc check-ops  # 对 GPU 目标编译 ops_all.cu + 校验产物
+make -C projects/kudacc test       # 宿主套件: kfe / scope / codegen / pack / contract / rv_contract
+make -C projects/kudacc check-ops  # 对全部四个目标编译 ops_all.cu + 校验产物
 make -C projects/kudacc check-passes  # RV 优化 pass 命中/健全性 CI 断言
 make -C projects/kudacc check-rv   # RV 端到端 QEMU 验证（VLEN 1024 与 256）
 projects/kuda/scripts/build_kfatbin.sh   # 重新生成 cubin/ops.kfatbin
@@ -407,7 +410,13 @@ kudacc 在**宿主**（macOS/Linux）上构建并运行。它被刻意排除在
   **0 个翻译单元失败**，包括
   `gridDim` kernel 以及此前较难的（`attention_decode`、`ssm_conv_silu`、
   `gdn_step`）。按宏配置分档的核名单（默认 67 核、交付配置 85 核）及其
-  发射/拒绝/失配口径见 §31.9。
+  发射/拒绝/失配口径见 §31.9（extensions 合并后默认名单为 81 核并集）。
+- `bin/verify_kmeta` 对旁车判定 §31.10 语义契约（C01–C15）；`check-ops`
+  在逐目标校验器之前先对 58-kernel ops TU 跑它，同一检查器还在生产者与
+  三个 GPU 后端两端 fail-closed 把关。
+- `bin/verify_rvmeta` 对 rvmeta 旁车判定 RV 语义契约（R01–R12）；
+  `check-ops` 对 ops TU 跑它，同一检查器还在 `kudacc_rv_sidecar`
+  与 `kudacc-rv` 两端 fail-closed 把关。
 - `bin/verify_multi` 用**真实的** `projects/kuda` `cubin_parse` 解析 cubin，
   检查每个 kernel 的 text/reg/exit/参数窗口适配。
 - `bin/verify_q8b` 把 Adreno 镜像对照 qcom8gen3 加载器（`image.c
@@ -423,9 +432,24 @@ kudacc 在**宿主**（macOS/Linux）上构建并运行。它被刻意排除在
   q6k pad 整字加载孪生核，`RASPI5 V3D KUDA vec_add PASS`）与
   `/bin/kuda_graph`（`RASPI5_V3D_GRAPH_OK`）；`llm --selftest` 在
   14 个模型家族上 **0 FAIL / 504 PASS**（量化 logits 对 double 参照
-  max_diff ≲ 1e-3，容差 2e-3）；流式 `vec_add` 实测约 8.99 GB/s，
-  对照约 9.9 GB/s 的 TMU 上限；小型合成模型在下述 q6k pad 重排后
-  解码约 **15.5 tok/s**（prefill 约 23.3 tok/s）。
+  max_diff ≲ 1e-3，容差 2e-3）；流式 `vec_add` 多核 CSD 发射（`csdsgid`）
+  实测约 11.1 GB/s；小型合成模型在下述 q6k pad 重排、多核发射与
+  字索引修复 + attention 在线 softmax 后解码约 **23.4 tok/s**
+  （prefill 约 39.1 tok/s）。
+- **Adreno 路径已在 8gen3 上板级签核**（2026-12-17 实测，见
+  [q8b 基准指南 §5.4](../benchmark/q8b-kuda-step-by-step.zh.md)）：
+  kudacc 编译的 68 核 `ops_all.q8b` 加载成功，`llm --gen-ids` 32 token
+  贪心输出与 generate.c 基线镜像**逐位一致**；合成模型（4 层 llama
+  bench_c256）pp/tg 追平并反超基线（kd24：pp 1202.65 / tg 637.78 vs
+  基线 1189.66 / 633.63 tok/s；extensions 合并后复测持平）。完整 68 核
+  镜像要求系统 g2dd/adreno 程序槽表 ≥68（2026-12-17 起 64→128）。
+  2026-12-18 以 72 核镜像（新增 4 个可选融合 AN 核）复测：pp 持平
+  （1204.92 vs 1206.15）、tg +0.6%（639.62 vs 635.66）——12-17 的 pp
+  优势是热偏差/跑序伪影。可选 decode 杠杆：`LLM_SPEC=1` lookup 投机
+  （bench tg +18%，id 逐位一致）与 regime 门控的 `LLM_QC_AN=1` 融合
+  （仅 `KUDA_Q8B_SYNC=1` / `KUDA_Q8B_BATCH=0` 下 tg +33%，批处理驱动下
+  拒绝启用）；见
+  [q8b 基准指南 §5.5](../benchmark/q8b-kuda-step-by-step.zh.md)。
 - **RV 路径的数值验证不需要硬件**：`make check-rv` 编译真实算子 TU
   加 57 个自定义 CUDA kernel
   （[`tests/test_rv_custom.cu`](../../projects/kudacc/tests/test_rv_custom.cu)），
@@ -441,12 +465,11 @@ kudacc 在**宿主**（macOS/Linux）上构建并运行。它被刻意排除在
 
 **仍在开发/验证中的：**
 
-- **Adreno 一侧的设备数值对拍仍受硬件限制。** 在 GA10B（Orin Nano）上，
-  kudacc 编译的算子已板级验证：opseq 差分套件对照 nvcc 参考档逐位一致
-  （已声明的失配见 §31.9），`projects/llm` 解码连贯、约 19 tok/s。QEMU 没有
-  Adreno 模型，q8b 板没有宿主 ssh 通路，所以 Adreno 上 GPU-vs-CPU 的逐位
-  结果尚未签核。`check-ops` 本身证明的是*编译流水线与加载器契约*，不是
-  芯片上的数值等价。
+- **Adreno 一侧的真模型速度指标尚未板上实测。** 设备数值等价已板级签核
+  （2026-12-17：68 核镜像贪心 id 与 generate.c 基线逐位一致，合成模型
+  pp/tg 追平并反超基线，见上文与下方追平战役）；板上目前只有 4 层合成
+  模型，1B 级真模型的速度对比仍待测。`check-ops` 本身证明的是*编译流水线
+  与加载器契约*，不是芯片上的数值等价。
 - **M2 — 宿主编译 + 发射 lowering** 尚未实现：编译宿主侧、把
   `<<<grid,block,smem,stream>>>` lowering 到 `kuLaunchKernel`、生成内嵌
   kfatbin 的注册 ctor，以及在 driver API 之上的 cudart 风格桩。
@@ -480,7 +503,7 @@ kudacc 在**宿主**（macOS/Linux）上构建并运行。它被刻意排除在
 可复现 out-of-tree 构建，以及 kudacc 源码的 Apache-2.0 SPDX 对齐。
 
 请把当前状态当作一个更大、仍在演进的 nvcc 兼容工程里，一个可工作的 M1
-设备编译器——所有目标均经宿主验证，GA10B 与 raspi5 已板级验证。
+设备编译器——所有目标均经宿主验证，GA10B、raspi5 与 Adreno 690 已板级验证。
 
 ### raspi5 V3D kernel 优化战役（2026-12-16）
 
@@ -519,6 +542,65 @@ kudacc 在**宿主**（macOS/Linux）上构建并运行。它被刻意排除在
   （`v - ((v & 0x80) << 1)`，`q6k_sc_w`），`kuda_vec_add` 新增 15 个板上
   差分用例，让这类误编译在 selftest 门之前就被抓住。编译器侧修复仍未
   完成。
+
+### raspi5 V3D：多核发射 + 编译器修复 + 在线 softmax（2026-12-17）
+
+上述战役的延续，全部在真机 Pi 5 上 A/B 验证（测量日志：
+[raspi5 基准指南 §5.8–5.9](../benchmark/raspi5-kuda-step-by-step.zh.md)）：
+
+- **多核 CSD 发射（`csdsgid`，驱动侧，默认开启）**：CL 路径原编码 CFG3
+  `MAX_SG_ID=0`，grid-stride workgroup 被串行在单核上；按精确 supergroup
+  数编程后 q4k_gemv 1.02 → **1.48 GB/s**（1.46×），小模型 decode
+  15.37 → **18.6 tok/s**（+21%），prefill 23.10 → 30.8 tok/s（+33%），
+  vec_add 9.44 → 11.1 GB/s。运行时开关 `devcmd /dev/g2d csdsgid <0|1>`，
+  完全可逆。
+- **编译器字索引修复（`emit_wi`）**：整字索引 lowering 把每个偏移常量除以 4，
+  前提是字节根指针；浮点根算术（q4k 字点积 x 窗口）的发射索引只有正确值
+  的 ¼——只在板上数值损坏。快路径按根指向字节数 == 1 门控后，q4k 字点积
+  可从源码复现：独立 **2.12 GB/s**，decode profile 中 1.40 → 1.89 GB/s。
+- **attention 在线 softmax**：`gqa_head_scalar` 把 max 与 exp-sum 两遍融合
+  为一次运行式 (m, sum) 更新——K 点积三遍减为两遍，rescale 纯标量
+  （不保留会溢出到 TMU scratch 的 hd 宽累加器）。attention
+  4095 → **3194 us/call（−22%）**。
+- **已交付**：合并镜像（改名前核源码 + 修复后编译器，md5 `182935e0…`）
+  通过 vec_add + selftest 504/0/0；同启动周期 ABBA decode
+  18.65 → **23.4 tok/s（+25.5%）**，prefill 30.85 → **39.1 tok/s（+26.7%）**，
+  可逆。HEAD 的核改名（`q4k_gemvr8s1`、去掉 `q6k_gemv`）仍与引擎名字契约
+  不兼容——对齐是待办。
+
+### Adreno 690 q8b 追平战役（2026-12-17）
+
+Adreno 一侧的板上签核同样伴随一轮 kernel 级优化战役：kudacc 编译的 q8b
+镜像从最初 tg 85 / pp 97 tok/s（标量 portable 形态）追平并反超 generate.c
+手写基线（同板交替 A/B，合成模型 bench_c256）：
+
+- **批量核 QC 协作移植**：q4k_gemvc3（8 行/组分段 3 列）、q6k_gemvc3
+  （32 行/组 3 列）、q4k_gemv3x2（双 warp 4 行 2 列融合 QKV）从标量
+  portable 形态改为 workgroup 协作形态，prefill 调用数与基线对齐
+  （q4k 3564→1884、q6k 1528→856），pp 694→1173 tok/s。
+- **store 整字 hoist**：glsl.c 的 4 字节对齐 store 改整字索引发射——
+  `(X*4)/4` 的移位对在无符号回绕语义下 NIR 折不掉，既冗余又阻断
+  连续 store 向量化；修复后 rmsnorm/emb 单次耗时反超基线。
+- **attention 协作形态**：attention_decode_gqa/gqa_rows 移植 64 线程/组
+  两级归约（scores[2048]+red[64]+red2[8]、8 宽点积、4 宽 V 累加），
+  通用核以 `#ifndef KUDACC_QC` 包裹。kd24 镜像同板 A/B：**pp 1202.65 /
+  tg 637.78 tok/s vs 基线 1189.66 / 633.63**，双指标反超，贪心 id 逐位一致。
+- **extensions 合并与 64-slot 上限解除**：kudacc-compiler-extensions 分支
+  合入 main 后镜像增至 68 核，触发 adreno/g2dd 共享程序槽表 64 上限
+  （kuModuleLoad unspecified launch failure）；两处上限同步 64→128
+  （`ADRENO_3D_MAX_PROGS` / `G2DD_PROG_OWNERS`）并重建部署 g2dd 后，
+  完整 68 核镜像加载成功、贪心 id 逐位一致、与 64 核裁剪版 bench 持平
+  （4 个额外核均为 llm opt[] 可选核，零开销）。
+- **decode 战役（2026-12-18）**：`q4k_gemv2` 二级归约修复（累加全部
+  8 个 lane-quad）；f32 gemv 的 warp-per-row QC 门（`gemv_f32`
+  1.56→40.43 GB/s，25.9×；端到端 pp/tg 不变——量化热路径已贴带宽墙）；
+  bench/gen-ids 支持可选 `LLM_SPEC=1` lookup 投机（tg +18%，id 逐位
+  一致）与 regime 门控的 `LLM_QC_AN=1` 融合 decode（sync/defer 驱动
+  regime 下 tg +33%，批处理下拒绝启用）；镜像增至 72 核，对基线
+  pp 持平 / tg +0.6%（指南 §5.5）。
+- **遗留**：`KUDACC_DIV_SHFL` / `KUDACC_TENSOR` 宏配置的 nv 侧编译存在
+  预存 GLSL 前端失败（向量 `?:` 条件），已归因为 extensions 分支预存
+  问题，与合并无关；真模型（1B GGUF）速度板上未测。
 
 ## 31.8 从第一天起就形似 nvcc 的 CLI
 
@@ -597,8 +679,9 @@ orin.nano 置 hw/compiler/runtime/**tested**，qcom8gen3 只置 hw/compiler（ir
 与名单不符、名单含不存在的核或漏登记核，整次编译失败且不写出容器。不带 `--expect`
 时默认严格：TU 内每个核都必须在每个请求目标上发射。
 
-`ops_all.cu` 的名单落在 `projects/kuda/scripts/ops_all.kernels`（67 核：NV 53 发射
-／14 登记拒绝，QC 54／13）。`verify_multi` 由"输出是 sidecar 子集"改为精确集合相等。
+`ops_all.cu` 的名单落在 `projects/kuda/scripts/ops_all.kernels`（本轮审计时 67 核：
+NV 53 发射／14 登记拒绝，QC 54／13；extensions 合并后重生成，默认名单为 81 核并集：
+NV 62 发射+1 失配+18 拒绝，QC 66+2+13，被宏裁出某目标 TU 的核登记 decline:preprocess）。`verify_multi` 由"输出是 sidecar 子集"改为精确集合相等。
 验收：`make check-ops` 含 `test-coverage`（7 个门控用例：1 正例 + 6 负例，负例篡改名单
 必须失败且不出容器；另 3 个缩窄声明用例）与 `test-kcaps`（声明 ABI 与 kmeta 常量一致、
 warp32 与物理 subgroup 分开、硬件位不冒充已实现）。该轮产物与改动前逐字节一致。
@@ -733,7 +816,8 @@ llm 实际 dispatch 到 `q4k_gemv3r_rope_an`，输出连贯、19.07 tok/s。
 ### 名单按宏配置分档，且 mk.sh 必须查退出码
 
 `KUDACC_TENSOR=1 KUDACC_DIV_SHFL=1` 会改变 TU 发射的核集合，所以名单必须分配置：
-`ops_all.kernels`（默认，67 核：53 发射/14 拒绝）与 `ops_all.tensor.kernels`
+`ops_all.kernels`（默认，本轮审计时 67 核：53 发射/14 拒绝；extensions 合并后
+为 81 核并集）与 `ops_all.tensor.kernels`
 （交付，85 核：74 发射/11 拒绝）。`mk.sh` 按传入的宏自动选名单。
 
 **已修的判据错误**：`mk.sh` 原来只看 `ops_all.cubin` 是否存在。带 `-keep` 时后端
@@ -783,6 +867,186 @@ NVIDIA 侧保留四层：第 0 层复用标准 GLSL 入口，但 int64、double�
 残缺容器；拒绝不计入已支持。顺序为基线与名单 → 所有权/诊断及目标契约 → 类型布局/ABI →
 逐目标 profile → 控制流/warp/内存 → C++ 与数值/原子 → WMMA → UR 与性能。仅同配置纯机械
 重构要求字节一致；语义修复靠回归与真机对拍，覆盖率看独立预期名单，性能看正确输出与实测吞吐。
+
+## 31.10 语义契约：kmeta C01–C15、rvmeta R01–R12、检查器与保持性论证
+
+§31.4 给出的是*工程*契约：双方一致同意的结构体布局。本节把它升级为
+**可检查的语义契约**——有限规则枚举 C01–C15，每条规则保住源 kernel 的一个
+可观察量；一个在旁车**两端**强制执行的机器检查器；以及一个半形式化论证：
+只要每个消费者严格遵守记录在案的语义，降级（lowering）就保持源语义。
+它刻意不是机械化（Coq 式）证明，而是轻量的中间点：规范即代码、规则可枚举、
+每条规则都有反例测试。RV 腰部在块函数 ABI 下执行同一纪律：自有枚举
+R01–R12、自有检查器、两端闸门、变异套件与独立校验器。
+
+### 实现地图（契约是代码，不是散文）
+
+| 部件 | 位置 | 职责 |
+|---|---|---|
+| 规则表 + 检查器 | [`src/kmeta_contract.{h,c}`](../../projects/kudacc/src/kmeta_contract.c) | `kmeta_contract_rules[]` 携带每条规则的编号、规范语句与它保住的可观察量；`kmeta_contract_check()` 对整个旁车字节缓冲判定符合性（有界读取，C99/C++17 双兼容） |
+| 生产者闸门 | [`glsl.c`](../../projects/kudacc/src/codegen/glsl.c) 的 `kudacc_glsl_sidecar()` | **fail-closed**：组装好的旁车必须先过检查器，驱动器才会写出 |
+| 消费者闸门 | [`nv`](../../projects/kudacc/backends/nv/main.c) / [`qc`](../../projects/kudacc/backends/qc/main.c) / [`v3d`](../../projects/kudacc/backends/v3d/main.c) 后端 | 同一检查器在消费任何记录之前先跑一遍收到的字节（取代旧的临时 magic/version 检查） |
+| 变异测试套件 | [`tests/test_contract.c`](../../projects/kudacc/tests/test_contract.c)（`make test`） | 5-kernel 夹具（grid-stride、shared+device 辅助、null 测试、shuffle、亚字长缓冲）：正例检查，然后**每条规则一个定向变异**——必须*被该规则*拒绝——外加覆盖断言（不允许任何规则没有反例），外加截断/字节翻转健壮性 |
+| 独立校验器 | [`tests/verify_kmeta.c`](../../projects/kudacc/tests/verify_kmeta.c) → `bin/verify_kmeta <file.kmeta>`（`--list` 打印枚举） | 接入 `make check-ops`，对 58-kernel 的 ops TU 校验 |
+| RV 规则表 + 检查器 | [`src/rvmeta_contract.{h,c}`](../../projects/kudacc/src/rvmeta_contract.c) | `rvmeta_contract_rules[]` R01–R12 覆盖 rvmeta 记录**与内嵌 C 翻译单元**；`rvmeta_contract_check()` 与 GPU 检查器同构（有界读取，恶意输入下安全） |
+| RV 生产者闸门 | [`rv_driver.c`](../../projects/kudacc/src/codegen/rv_driver.c) 的 `kudacc_rv_sidecar()` | 与 GPU 侧同样 **fail-closed** |
+| RV 消费者闸门 | [`backends/rv/main.c`](../../projects/kudacc/backends/rv/main.c)（kudacc-rv） | 消费任何记录之前先跑同一检查器 |
+| RV 变异测试套件 | [`tests/test_rv_contract.c`](../../projects/kudacc/tests/test_rv_contract.c)（`make test`） | 4-kernel 夹具（grid-stride SPMD、shared+barrier、warp shuffle、分阶段归约 argmax），针对 `spacemit.k3`（非 strict FP32）构建，使 R10 有真实声明可咬：正例检查、每条规则一个定向反例、同一覆盖断言、8 处截断 + 2000 次单字节变异 |
+| RV 独立校验器 | [`tests/verify_rvmeta.c`](../../projects/kudacc/tests/verify_rvmeta.c) → `bin/verify_rvmeta <file.rvmeta>`（`--list`） | 接入 `make check-ops`，对 `bin/ops-check/ops_all.rvmeta` 校验 |
+
+旁车跨越**进程边界**（驱动器 → 后端可执行文件，经临时文件），同一份字节被
+同一份代码检查两次：不符合契约的产物既发不出去也消费不进来——包括过期或
+版本混用的产物。
+
+### 规则枚举
+
+| 规则 | 规范语句（节选；全文在 `kmeta_contract_rules[]`） | 保住什么 |
+|---|---|---|
+| C01 | header magic/version/size、记录数、每条记录都在缓冲内 | 产物身份与帧定界 |
+| C02 | payload 按 4 字节跨步、NUL 结尾、`#version 310 es`、偏移总和 == `payload_n` | 后端编译的文本就是生产者检查过的文本 |
+| C03 | kernel 名 NUL 结尾、非空、唯一 | 按名查模块是单射 |
+| C04 | 参数按 ordinal 序；指针 8 B / 标量 4 B，offset = 累计末端按尺寸对齐；计数一致 | **实参对应**——`kuda_pack_params` 与记录算出同一个窗口 |
+| C05 | 指针 *j* ↔ binding *j*（稠密），`pointer_ordinals` 恰为逆映射，标量不绑定，≤ `KMETA_MAX_SSBO` | **缓冲对应**——运行时第 *j* 个缓冲落在 body 读取的位置 |
+| C06 | 元素类型在范围内；指针步长 ∈ {1,2,4,8,12,16}，vec4 ⇒ 16；标量为标量类型、步长 0 | std430 布局 = 源指向类型布局 |
+| C07 | flags ⊆ {ROWS, READONLY}；READONLY 仅限指针；ROWS ⇒ `rows_per_group` ≠ 0；presence 字段为布尔 | 内存视图限定符、发射几何良构 |
+| C08 | `local_size` 每轴 ≥ 1，乘积 ≤ 1024 | 一个 CUDA block = 一个 workgroup |
+| C09 | GLSL `layout(local_size_*)` 与记录一致 | 运行时 dispatch 几何 = 编译期几何 |
+| C10 | 每个指针恰有一条 `layout(std430, binding = j) [readonly] buffer Bufj { elem bj[]; };`，元素类型/限定符与记录完全一致 | SSBO 声明与运行时绑定的记录一致 |
+| C11 | 每个标量恰有一条类型匹配的 `uniform <t> p<ordinal>;`；uniform 闭包 = 标量数 + 7 个保留 | **标量值**以正确的名字/类型进入 body |
+| C12 | `grid_dim_present`/`block_dim_present`/`null_mask_present` ⇔ 对应注入 uniform 的使用标记 | builtin 重写与 null 降级是*显式声明*的，绝不静默 |
+| C13 | 每个发出的 `u_null_mask & 0x…` 掩码非零且在指针位域内 | **null 测试**恰好读运行时设置的那些指针位 |
+| C14 | 声明的 `shared` 数组字节总和 == `shared_size` | shared 内存预算；无隐藏的 shared 混叠 |
+| C15 | `uses_shuffle` ⇔ `subgroupShuffle` 使用 + `GL_KHR_shader_subgroup_shuffle` require | warp↔subgroup 映射下的**lane 身份** |
+
+### RV 镜像：rvmeta 规则 R01–R12
+
+RV 旁车不是“换了字段名的 GPU 旁车”：记录区的思路相同，但载荷是一份由交叉
+编译器编译的 freestanding C99 翻译单元，入口点则是从后端 ELF 解析出的块
+函数。因此它的契约是独立的枚举，由独立的全函数检查，并在两端设闸。
+
+| 规则 | 规范语句（节选；全文在 `rvmeta_contract_rules[]`） | 保住什么 |
+|---|---|---|
+| R01 | magic/version/`header_bytes`，`1 <= kernel_count <= RVK_MAX_KERNELS`，所有记录都在缓冲内，`c_offset == header_bytes + kernel_count * sizeof(rvk_kernel_record)`，`c_bytes > 0`，`total_bytes == c_offset + c_bytes` | 产物身份与帧定界 |
+| R02 | 内嵌 C TU 不含 NUL 字节，以 kudacc（`rv_c`）prologue 标记开头并包含 `kudacc_rv_rt.h` | 交叉编译器收到的 TU 正是生产者发出的 TU |
+| R03 | 每个名字在 `RVK_NAME_MAX` 内 NUL 结尾、非空、唯一，且仅含标识符字符 | 基于名字的入口符号查找是单射 |
+| R04 | 参数按 ordinal 序；kind ∈ {POINTER, SCALAR}；WRITABLE 仅限指针；指针 8 B、标量 ≥ 1 B；`offset == 累计末端按 min(size,16) 对齐`；`param_total == align4(end)`；`nparams <= RVK_MAX_PARAMS` | **实参对应**——libkuda 的 `pack_params` 与记录算出同一个窗口 |
+| R05 | 旁车阶段每条记录的 `entry_offset == 0` | 后端 ELF 符号表是入口偏移的唯一权威 |
+| R06 | 低位标志 ⊆ `RVK_FLAG_*`（0x7f）；高 16 位 SoA 字节非零 ⇒ COMPACT_SOA；GRID_STRIDE / LINEAR_1D / SPLIT_RED 至多置一 | 发射切分策略与共享布局决策无歧义 |
+| R07 | 未置 USES_SMEM 的记录必有 `shared_size == 0` | 不存在超出记录预算的隐式共享内存使用 |
+| R08 | C TU 为每条记录恰好定义一个 `void __kuda_rv_entry_<name>(`，且入口定义总数等于 `kernel_count` | 名到代码的对应：每条记录恰好解析到一个已编译块函数 |
+| R09 | 每个入口体内，每条记录的参数都出现为与记录一致的 `_pb + <offset>, <size>` 解包 | 代码恰好在记录的窗口位置读取每个实参 |
+| R10 | `RVMETA_FLAG_STRICT_FP32` ⇒ TU 不包含 SpacemiT IME2 量化激活头 | 声明的 FP32 精度契约与实际发出的降低一致 |
+| R11 | `RVK_FLAG_SPLIT_RED` ⇒ 入口体在 `_dim->grid[2]` 上同时测试相位标记 `0x80000001u` 与 `0x80000002u` | 发射侧驱动的两阶段归约协议确实存在 |
+| R12 | `RVK_FLAG_HAS_SHUFFLE` ⇒ 入口体含 shuffle 降低标记（`_shfl` 状态机字段、`kfe_rvv_warp` 辅助、`__riscv_v` 内在函数或 `vfred` 归约） | warp shuffle 语义被降低，而非被静默丢弃 |
+
+RV 的义务是镜像 GPU 的义务，而不是照抄：R04/R09 在两侧（记录*与*发出的
+解包）钉住窗口，R05 刻意把入口偏移的权威交给后端 ELF 符号表而不是信任旁车，
+R08/R09 钉住名到代码与窗口到代码的一致性，R10/R11/R12 让精度、分阶段归约与
+shuffle 的降低成为*声明过*的事实，而不是静默发生的事。后端无法履行的规则
+同样是拒绝，而不是近似。
+
+保持性命题以 RV 实例化原样成立：*L_rv* = kfe + `rv_*.c` 产出 C TU + rvmeta
+记录，*C_rv* = R01 ∧ … ∧ R12，*B_rv* = 忠实执行编译后的块函数的 C99/RVV
+语义（交叉编译器 + K3/QEMU 运行时属 TCB），*R_rv* = libkuda 的 RV 打包器
+严格按 R04 打包窗口、launcher 按 R05/R08 从后端 ELF 解析入口并按 R11 驱动
+两阶段协议。于是 obs( Exec_rv( L_rv(K), a, G, B ) ) = obs( ⟦K⟧(a, G, B) )
+（模同一组声明的放宽 *E*：FP 重结合/FMA；IME2 量化激活路径被 R10 的
+strict-FP32 声明排除在外）。C 交叉编译器还额外判定了结构契约管不到的部分：
+发出的 TU 的完整 C 作用域/类型正确性——两道闸门互补，`check-ops` 同时
+检验两者。
+
+### 保持性论证（半形式化）
+
+**设定。** 记 ⟦K⟧ 为受支持子集（§31.2）内 kernel 的源语义：它是
+（实参元组 *a*、grid *G*、block *B*）的函数，可观察量 *O* 是
+（可达下标处的缓冲内容、标量结果、终止性）的元组。记 *L* 为降级
+（kfe + `glsl.c`），产出 GLSL 文本 + 记录 *m*。记 *C* = C01 ∧ … ∧ C15，
+由检查器判定。
+
+其余义务全部点名，不藏：
+
+- **B_t（后端义务）。** 忠实执行 GLSL ES 3.10 body（编译器/驱动属 TCB）；
+  §31.5 的 `gridDim`/`blockDim` 重写是*保值*的：nv 降为
+  `load_num_workgroups` / `load_workgroup_size`；Adreno 折叠成常量**且**
+  launcher 重排 dispatch，使总 invocation 数与每个 invocation 的下标不变
+  （乘积相等，§31.5）；V3D 的 launcher 把记录的几何装进保留 uniform。
+- **R（运行时义务，libkuda）。** `kuda_pack_params` 严格按 C04 打包窗口
+  （同一套 ordinal/size/offset 算术）；指针 *j* 绑到 binding *j*；标量上传
+  到 `p<ordinal>`；`u_null_mask` 第 *j* 位 ⇔ 指针 *j* 为 NULL；dispatch
+  grid 等于 launch grid。
+- **E（声明的放宽集，§31.9）。** FP 重结合/FMA、`expf`→`exp2`、
+  64→32 位收窄域、warp↔subgroup lane 双射。这是*唯一*允许的偏差，
+  每条都有明确的适用域。
+
+**命题。** 对每个受支持的 kernel *K*、实参 *a* 与几何 (*G*, *B*)：若
+*L(K)* 通过 *C*（两端 fail-closed 强制）、后端满足 *B_t*、运行时满足 *R*，则
+
+> obs( Exec_t( L(K), a, G, B ) ) = obs( ⟦K⟧(a, G, B) )  （模 *E*）。
+
+**证明梗概——按可观察量划分。** GLSL body 是源 body 的*逐语句直译*，
+模去记录在案的重写（该关系另行钉死：`test_codegen` 的字面断言、
+`check-scope` 的 `file:line` 拒绝、以及下面的真机对拍）。在此前提下，
+*O* 的每个坐标由一个规则族保住，因为每个族恰好固定了直译引入的那些
+自由变量的解释：
+
+1. *实参对应*（C03、C04、C11 + R）：第 *i* 个源实参可从窗口按记录偏移
+   还原，`p<ordinal>` 命名单射——body 里每次参数读取都指称正确的实参值。
+2. *缓冲对应*（C05、C06、C10 + R）：指针 ordinal *j* ↔ 稠密 binding *j*
+   ↔ 声明的元素类型，std430 步长 = `elem_size`——缓冲下标表达式与源指针
+   算术指称同一批内存单元（在声明的 extent 内）。
+3. *线程下标空间*（C07–C09 + B_t）：`blockIdx`/`threadIdx` 降为 GLSL
+   invocation ID，`gridDim`/`blockDim` 重写逐目标保值——对 dispatch
+   (*G*, *B*)，每个 builtin 求值出与 CUDA 相同的元组。
+4. *null 测试*（C12、C13 + R）：`p == 0` ⇔ 掩码位 ⇔ 运行时指针空性；
+   掩码域检查禁止读取运行时从不设置的位。
+5. *shared 内存*（C14）：声明数组之和等于记录预算，无超预算 shared 混叠；
+   `barrier()` 承载 `__syncthreads` 义务（执行模型属 TCB）。
+6. *lane 身份*（C15 + E）：shuffle 降为硬件 subgroup 操作，lane 双射、
+   宽度 ≤ 32——即声明的 warp↔subgroup 放宽。
+7. *帧定界*（C01–C03）：后端解析的字节正是生产者检查过的字节——两道闸门
+   封死进程边界。
+
+可观察量是这些坐标的元组；每个坐标都被保住，故元组被保住（模 *E*）。∎（梗概）
+
+**这不是什么。** 检查器判定的是*记录在案*的契约，不是源→GLSL 直译关系
+本身；GLSL 编译器/驱动与执行模型仍在 TCB 内。RV 路径不在本检查器范围内——
+它有自有枚举 R01–R12、自有检查器、两端闸门、变异套件与独立校验器（见上），
+因为它把关的载荷是块函数 ABI 下的 C 翻译单元而不是 GLSL 文本；两份契约是
+按 ABI 分开的，而不是有一侧更弱。这里没有任何机械化——论证的力量来自规则
+可枚举、在代码中强制、且每条都有活的反例。
+
+### 经验佐证（回执）
+
+- **主机（GPU 契约）**：`test_contract`——15 条规则全部拒绝各自的定向变异，
+  覆盖完整，截断/翻转健壮；`verify_kmeta` 对 58-kernel ops TU：CONFORMING；
+  `check-ops` 用旁车复核每个出货镜像（`verify_multi` / `verify_q8b` /
+  `verify_v3d`）。
+- **主机（RV 契约）**：`test_rv_contract`——真实 `rv_c` 旁车合规，12 条规则
+  全部拒绝各自的定向反例，覆盖完整，截断 + 2000 次单字节变异全部存活；
+  `verify_rvmeta` 对 ops TU：CONFORMING（58 kernels，12 rules）。`make test`
+  跑两套套件、`make check-ops` 跑两个独立校验器，因此这套纪律检验的是生产
+  产物，而不只是夹具。
+- **主机（完整流水线，2026-12-17）**：`make check-ops` 在**全部四个目标**
+  上通过——kmeta CONFORMING（58 kernels，15 rules）、rvmeta CONFORMING
+  （60 kernels，12 rules）、cubin 57 kernels 全部校验、q8b 58 kernels 全部
+  校验、v3d 39 kernels 全部校验，RV 一路用 Homebrew LLVM（`KUDACC_RV_CC` /
+  `KUDACC_RV_LD`）交叉编译 + 链接出 `ops_all.rvk`（135424 B）。这次运行暴露
+  并修复了一个潜伏的驱动器 bug：GLSL pass 通过**就地改写**共享 kfe AST 来
+  提升 device 调用，导致 `--target all` 下 RV 流水线消费到被改写的树、发出
+  带未声明结果临时变量的 C（`gelu`、`q*_row`）。驱动器现在在 GPU 目标先跑
+  时为 RV 流水线重新解析一棵干净的 AST；随后重建的 raspi5 出货镜像仍与已
+  部署基线逐位一致（md5 `3884187b…`），证明该修复对 GPU 中性。随后合入
+  PR #26，以更干净的结构取代了该重解析——RV 始终以定义 `KUDACC_RV` 的
+  独立预处理 + 解析产出自己的 TU（这也把 V3D 可移植 workaround 孪生核挡在
+  RV 旁车之外，现为 58 kernels）——合并树上 `make test` + `check-ops`
+  复跑全绿，raspi5 镜像仍逐位一致。
+- **GA10B（sm_87）**：对 `nvcc -O0` 差分逐位一致（§31.2）。
+- **raspi5 真机（192.168.0.15，2026-12-17）**：经闸门流水线重建的
+  `ops.v3d` 与已部署基线**逐位一致**（165436 B，md5 `3884187b…`）——
+  闸门放行真实 TU 且一个字节都没改；`kuda_vec_add` 61 项全 OK
+  （`RASPI5 V3D KUDA vec_add PASS`，vec_add ≈ 9.6 GB/s）；
+  `llm --selftest` 14 个模型族 **504 PASS / 0 FAIL**；设备日志干净
+  （无 V3D fault/timeout）。
+- **QEMU RVV**：`ops.rvfatbin` 自测 0 FAIL（§31.7 流程）。
 
 ---
 

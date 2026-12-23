@@ -4,6 +4,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <signal.h>
 #include <ewoksys/kernel_tic.h>
 #include <ewoksys/ipc.h>
 #include <ewoksys/proc.h>
@@ -15,6 +16,7 @@
 #include "xinput.h"
 #include "xpace.h"
 #include "xwin_cmd.h"
+#include "xtheme.h"
 
 /*serializes every access to the server state (x_t, window list, event
   pools, cursor): IPC_MULTI_TASK serves the requests on concurrent kernel
@@ -216,6 +218,17 @@ int xserver_dev_cntl(vdevice_t* dev, int from_pid, int cmd, proto_t* in, proto_t
     (void)dev;
     x_t* x = (x_t*)p;
 
+    /* Client event polling is on every animated frame; the event pools have
+       their own lock, so answer it without waiting for compositing to drop
+       x_server_lock. */
+    if(cmd == X_DCNTL_GET_EVT) {
+        x_get_event(from_pid, ret);
+        return 0;
+    }
+    if(cmd == X_DCNTL_GET_EVT_NODE) {
+        x_get_event_node(from_pid, ret);
+        return 0;
+    }
     x_server_lock_enter();
     if(cmd == DEV_CNTL_REFRESH) {
         x_dirty(x, -1);
@@ -240,6 +253,14 @@ int xserver_dev_cntl(vdevice_t* dev, int from_pid, int cmd, proto_t* in, proto_t
     else if(cmd == X_DCNTL_SET_XWM) {
         x_release_canvases(x, 0, NULL, -1);
         x->xwm_retained_decorations = proto_read_int(in) != 0;
+        /*the WM registers with its own name: its theme pack is keyed by that
+          name, not the x "theme". Same name (respawn) keeps the live state;
+          a different name loads that WM's pack. NULL from an old peer keeps
+          whatever boot/SET_CONF loaded.*/
+        const char* name = proto_read_str(in);
+        if(name != NULL && name[0] != 0 &&
+                strcmp(name, x->config.xwm_theme_name) != 0)
+            xserver_load_xwm_theme(x, name);
         x->xwm_pid = from_pid;
         x->xwm_uuid = proc_get_uuid(from_pid);
         x->xwm_changed = true;
@@ -261,12 +282,6 @@ int xserver_dev_cntl(vdevice_t* dev, int from_pid, int cmd, proto_t* in, proto_t
         handle_input(x, from_pid, &ev);
         if(discrete && x->config.multi_task && x->config.fps_async)
             input_published();
-    }
-    else if(cmd == X_DCNTL_GET_EVT) {
-        x_get_event(from_pid, ret);
-    }
-    else if(cmd == X_DCNTL_GET_EVT_NODE) {
-        x_get_event_node(from_pid, ret);
     }
     else if(cmd == X_DCNTL_DOCK_TILES) {
         x_motion_tiles(x, from_pid, in);
@@ -312,6 +327,12 @@ int xserver_dev_cntl(vdevice_t* dev, int from_pid, int cmd, proto_t* in, proto_t
     }
     else if(cmd == X_DCNTL_LOAD_XWM_THEME) {
         x_dev_load_xwm_theme(x, in, ret);
+    }
+    else if(cmd == X_DCNTL_GET_CONF) {
+        x_dev_get_conf(x, ret);
+    }
+    else if(cmd == X_DCNTL_SET_CONF) {
+        x_dev_set_conf(x, in, ret);
     }
     else if(cmd == X_DCNTL_SET_TOP) {
         const char* name = proto_read_str(in);
@@ -386,6 +407,43 @@ int xserver_step(vdevice_t* dev, void* p) {
     uint64_t start=x_now_us();
     if(!pace.retries) step++;
 
+    /*pending xwm switch staged by X_DCNTL_SET_CONF (setup X pane): kill the
+      old WM and spawn the new one here in the clean main context, the same
+      rule as the mounted hook - never fork inside a hijacked IPC handler.
+      Snapshot under the lock, then kill/fork outside it so the syscalls
+      never stall input delivery. The new WM registers via X_DCNTL_SET_XWM,
+      which revalidates every window's geometry on its own.*/
+    if(x->xwm_spawn_pending) {
+        char fname[FS_FULL_NAME_MAX];
+        int old_pid = -1;
+        x_server_lock_enter();
+        x->xwm_spawn_pending = false;
+        memset(fname, 0, sizeof(fname));
+        strncpy(fname, x->config.xwm_fname, FS_FULL_NAME_MAX-1);
+        if(check_xwm(x))
+            old_pid = x->xwm_pid;
+        x->xwm_pid = -1;
+        x->xwm_uuid = 0;
+        x->xwm_changed = false;
+        x_dirty(x, -1);
+        x_server_lock_leave();
+
+        if(old_pid > 0)
+            kill(old_pid, SIGKILL);
+        if(fname[0] != 0) {
+            int pid = fork();
+            if(pid < 0) {
+                slog("xserverd: cannot fork xwm %s\n", fname);
+            }
+            else if(pid == 0) {
+                proc_detach();
+                if(proc_exec(fname) != 0)
+                    slog("xserverd: exec %s failed\n", fname);
+                exit(-1);
+            }
+        }
+    }
+
     /*physical-keyboard probe: while a real USB/BT keyboard is attached the
       on-screen XIM must not be shown, and when it goes away the XIM comes
       back so touch input is available again. Edge-triggered on the
@@ -459,6 +517,43 @@ int xserver_step(vdevice_t* dev, void* p) {
         if(x->xwm_changed) {
             if(check_xwm(x)) {
                 x->xwm_changed = false;
+                /*a different WM brings different titleH/frameW/shadow: run
+                  the same REFRESH the theme-apply path runs, so every outer
+                  rect and canvas matches the new WM's metrics instead of
+                  keeping the old WM's layout (ring drawn at stale rects).*/
+                xwin_t* w = x->win_head;
+                while(w != NULL) {
+                    xwin_t* next = w->next;
+                    if(w->xinfo != NULL && !win_decoration_less(w)) {
+                        grect_t wsr_pre = w->xinfo->wsr;
+                        grect_t winr_pre = w->xinfo->winr;
+                        if(xwin_apply_geometry(x, w, X_UPDATE_REFRESH,
+                                    &wsr_pre, &winr_pre, w->xinfo->state) == 0) {
+                            w->xinfo->update_theme = true;
+                            xevent_t ev;
+                            ev.type = XEVT_WIN;
+                            ev.value.window.event = XEVT_WIN_REPAINT;
+                            x_push_event(x, w, &ev);
+                        }
+                    }
+                    w = next;
+                }
+                /*a replaced WM must redraw every decoration ring. An opaque
+                  frame (need_repaint_frame false) is never re-marked dirty by
+                  the desktop repaint below, so without this the ring keeps
+                  whatever the old WM left - including the zeroed ring from a
+                  DRAW_FRAME skipped while the old WM was down, which the
+                  opaque blit_win_part composites as a solid black border.
+                  Force a full ring redraw per decorated window; the new WM is
+                  live here in the step context, so DRAW_FRAME answers.*/
+                w = x->win_head;
+                while(w != NULL) {
+                    if(w->xinfo != NULL && !win_decoration_less(w)) {
+                        w->frame_dirty = true;
+                        w->frame_full = true;
+                    }
+                    w = w->next;
+                }
                 x_dirty(x, -1);
             }
         }

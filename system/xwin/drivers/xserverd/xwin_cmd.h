@@ -35,6 +35,12 @@ int x_dev_load_xwm_theme(x_t* x, proto_t* in, proto_t* out);
 int x_dev_get_xwm_theme(x_t* x, proto_t* in, proto_t* out);
 int x_dev_set_xwm_theme(x_t* x, proto_t* in, proto_t* out);
 
+/*setup X pane: read / persist the x.json server config (the session user
+  cannot write /etc/x/x.json, so the server does it). Theme and xwm apply
+  live; hidpi / hidpi_scale / logo / fps_async on the next restart.*/
+int x_dev_get_conf(x_t* x, proto_t* out);
+int x_dev_set_conf(x_t* x, proto_t* in, proto_t* out);
+
 /*desktop space queries*/
 int x_get_desktop_space(x_t* x, proto_t* in, proto_t* out);
 int x_set_desktop_space(x_t* x, proto_t* in, proto_t* out);
@@ -42,5 +48,12 @@ int x_set_desktop_space(x_t* x, proto_t* in, proto_t* out);
 /*refetch window geometry from xwm and rebuild the frame buffer when
   winr went stale (xwm restart/theme change fallback)*/
 void xwin_revalidate_geometry(x_t* x, xwin_t* win);
+
+/*the UPDATE_INFO geometry/canvas refresh core: recomputes wsr/winr against
+  the current xwm theme, rebuilds canvases when sizes moved, refetches frame
+  areas and marks the ring dirty. Returns 0 when the window was refreshed.
+  Callers push XEVT_WIN_REPAINT + update_theme afterwards so clients remap.*/
+int xwin_apply_geometry(x_t* x, xwin_t* win, uint8_t type,
+        const grect_t* wsr_pre, const grect_t* winr_pre, uint32_t old_state);
 
 #endif

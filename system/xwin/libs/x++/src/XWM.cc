@@ -237,9 +237,22 @@ static void draw_bg_effect(graph_t* desktop_g, graph_t* frame_g, graph_t* ws_g, 
 	((XWM*)p)->__drawBGEffect(desktop_g, frame_g, ws_g, info, top);
 }
 
+/*Pressed-half of the button/title feedback: while the pointer holds the
+  region down, swap to the sunken face of the theme colour so it reads as
+  pushed in; the release redraws with the normal raised face again.*/
+static void press_feedback(xwm_t* xwm, uint32_t press, uint32_t* fg, uint32_t* bg) {
+	if(xwm->pressed != press)
+		return;
+	uint32_t dark, bright;
+	graph_get_3d_color(*bg, &dark, &bright);
+	*bg = dark;
+	*fg = bright;
+}
+
 void XWM::drawTitle(graph_t* desktop_g, graph_t* g, xinfo_t* info, grect_t* r, bool top) {
 	uint32_t fg, bg;
 	getColor(&fg, &bg, top);
+	press_feedback(&xwm, XWM_PRESS_TITLE, &fg, &bg);
 	graph_fill_rect(g, r->x, r->y, r->w, xwm.theme.titleH, bg);//title box
 	graph_rect(g, r->x, r->y, r->w, xwm.theme.titleH, fg);//title box
 }
@@ -252,6 +265,7 @@ void XWM::drawMin(graph_t* g, xinfo_t* info, grect_t* r, bool top) {
 	(void)info;
 	uint32_t fg, bg;
 	getColor(&fg, &bg, top);
+	press_feedback(&xwm, XWM_PRESS_MIN, &fg, &bg);
 
 	graph_fill_rect(g, r->x, r->y, r->w, r->h, bg);
 	graph_rect(g, r->x+4, r->y+r->h-8, r->w-8, 4, fg);
@@ -265,6 +279,7 @@ void XWM::drawMax(graph_t* g, xinfo_t* info, grect_t* r, bool top) {
 	(void)info;
 	uint32_t fg, bg;
 	getColor(&fg, &bg, top);
+	press_feedback(&xwm, XWM_PRESS_MAX, &fg, &bg);
 
 	graph_fill_rect(g, r->x, r->y, r->w, r->h, bg);
 	graph_rect(g, r->x+4, r->y+4, r->w-12, r->h-12, fg);
@@ -279,6 +294,7 @@ void XWM::drawClose(graph_t* g, xinfo_t* info, grect_t* r, bool top) {
 	(void)info;
 	uint32_t fg, bg;
 	getColor(&fg, &bg, top);
+	press_feedback(&xwm, XWM_PRESS_CLOSE, &fg, &bg);
 
 	graph_fill_rect(g, r->x, r->y, r->w, r->h, bg);
 	graph_rect(g, r->x+4, r->y+4, r->w-8, r->h-8, fg);
@@ -527,6 +543,13 @@ void XWM::updateTheme(bool loadFromX) {
 		PF->clear(&out);
 	}
 
+	/*the title text size follows the title band instead of a fixed
+	  font_size config: every WM draws and measures its title with
+	  theme.fontSize, so 2/3 of the band height keeps the same proportion
+	  at any Title height setting. titleH is already HiDPI-scaled by the
+	  theme loader, so the text scales with the density too.*/
+	xwm.theme.fontSize = xwm.theme.titleH * 2 / 3;
+
 	if(font != NULL) {
 		font_free(font);
 		font = NULL;
@@ -540,7 +563,19 @@ void XWM::updateTheme(bool loadFromX) {
 	}
 	if(xwm.theme.patternName[0] != 0 && strcmp(xwm.theme.patternName, "none") != 0) {
 		char fname[FS_FULL_NAME_MAX+1] = {0};
-		x_get_theme_fname(X_THEME_ROOT, "xwm", xwm.theme.patternName, fname, FS_FULL_NAME_MAX);
+		/*resolve from the cached theme name: x_get_theme_fname would call
+		  GET_THEME back into xserverd, deadlocking when this runs inside
+		  the SET_THEME handler (the server waits on that handler).
+		  An absolute patternName (setup's file dialog) is used as-is,
+		  exactly like x_get_theme_fname does.*/
+		if(xwm.theme.patternName[0] == '/')
+			strncpy(fname, xwm.theme.patternName, FS_FULL_NAME_MAX);
+		else if(xwm.theme_name[0] != 0)
+			snprintf(fname, FS_FULL_NAME_MAX, "%s/%s/%s",
+					X_XWM_THEME_ROOT, xwm.theme_name, xwm.theme.patternName);
+		else
+			snprintf(fname, FS_FULL_NAME_MAX, "%s/%s",
+					X_XWM_THEME_ROOT, xwm.theme.patternName);
 		graph_t* img = graph_image_new_bg(fname, xwm.theme.desktopBGColor);
 		if(img == NULL || img->buffer == NULL) {
 			if(img != NULL) graph_free(img);
@@ -557,25 +592,154 @@ void XWM::updateTheme(bool loadFromX) {
 	}
 }
 
-void XWM::loadTheme(const char* name) {
-	int xserv_pid = dev_get_pid("/dev/x");
-	if(xserv_pid < 0 || name == NULL || name[0] == 0) {
+/*-------per-user theme config.----------
+  The setup app saves appearance settings under $HOME/.setup (x/theme.json
+  for the system theme, xwm/theme.json for the WM theme, same schema as the
+  system theme files). xwm runs as the logged-in user, so it can read the
+  user's home even when xserverd (sys/root) cannot - that is why the
+  user-directory-first lookup lives here: right after the system theme is
+  loaded, any saved user config is overlaid onto BOTH the server's x theme
+  and its xwm theme, so the settings survive into every new session.*/
+
+static void setup_conf_fname(const char* sub, char* fname, uint32_t len) {
+	const char* home = getenv("HOME");
+	char homeBuf[FS_FULL_NAME_MAX];
+	if(home == NULL || home[0] == 0) {
+		const char* user = getenv("USER");
+		if(user == NULL || user[0] == 0)
+			user = "root";
+		snprintf(homeBuf, sizeof(homeBuf), "/home/%s", user);
+		home = homeBuf;
+	}
+	snprintf(fname, len, "%s/.setup/%s", home, sub);
+}
+
+/*only fields the user file actually declares are overridden; anything
+  missing keeps the system theme's value*/
+static void conf_overlay_int(json_var_t* conf, const char* key, uint32_t* field, bool hidpi) {
+	if(json_var_find_var(conf, key) == NULL)
+		return;
+	int v = json_get_int(conf, key);
+	*field = hidpi ? (uint32_t)x_hidpi_size(v) : (uint32_t)v;
+}
+
+static void conf_overlay_str(json_var_t* conf, const char* key, char* field, uint32_t len) {
+	if(json_var_find_var(conf, key) == NULL)
+		return;
+	const char* v = json_get_str(conf, key);
+	memset(field, 0, len);
+	strncpy(field, v, len-1);
+}
+
+static void load_user_x_theme(int xserv_pid, x_theme_t* theme) {
+	char fname[FS_FULL_NAME_MAX];
+	setup_conf_fname("x/theme.json", fname, FS_FULL_NAME_MAX);
+	json_var_t* conf = json_parse_file(fname);
+	if(conf == NULL)
+		return;
+
+	conf_overlay_str(conf, "font", theme->fontName, FONT_NAME_MAX);
+	conf_overlay_int(conf, "font_size", &theme->fontSize, true);
+	conf_overlay_int(conf, "fg_color", &theme->fgColor, false);
+	conf_overlay_int(conf, "bg_color", &theme->bgColor, false);
+	conf_overlay_int(conf, "doc_fg_color", &theme->docFGColor, false);
+	conf_overlay_int(conf, "doc_bg_color", &theme->docBGColor, false);
+	conf_overlay_int(conf, "fg_disable_color", &theme->fgDisableColor, false);
+	conf_overlay_int(conf, "bg_disable_color", &theme->bgDisableColor, false);
+	conf_overlay_int(conf, "select_color", &theme->selectColor, false);
+	conf_overlay_int(conf, "select_bg_color", &theme->selectBGColor, false);
+	conf_overlay_int(conf, "title_color", &theme->titleColor, false);
+	conf_overlay_int(conf, "title_bg_color", &theme->titleBGColor, false);
+	if(json_var_find_var(conf, "no_window_bg") != NULL)
+		theme->noWindowBG = json_get_int(conf, "no_window_bg") != 0;
+	json_var_unref(conf);
+
+	theme->uuid++;
+	proto_t in;
+	PF->init(&in)->add(&in, theme, sizeof(x_theme_t));
+	dev_cntl_by_pid(xserv_pid, X_DCNTL_SET_THEME, &in, NULL);
+	PF->clear(&in);
+}
+
+static void load_user_xwm_theme(int xserv_pid) {
+	char fname[FS_FULL_NAME_MAX];
+	setup_conf_fname("xwm/theme.json", fname, FS_FULL_NAME_MAX);
+	json_var_t* conf = json_parse_file(fname);
+	if(conf == NULL)
+		return;
+
+	xwm_theme_t theme;
+	proto_t out;
+	PF->init(&out);
+	if(dev_cntl_by_pid(xserv_pid, X_DCNTL_GET_XWM_THEME, NULL, &out) != 0) {
+		PF->clear(&out);
+		json_var_unref(conf);
 		return;
 	}
+	proto_read_to(&out, &theme, sizeof(xwm_theme_t));
+	PF->clear(&out);
+
+	conf_overlay_str(conf, "font", theme.fontName, FONT_NAME_MAX);
+	conf_overlay_str(conf, "pattern", theme.patternName, THEME_NAME_MAX);
+	conf_overlay_int(conf, "pattern_mode", &theme.desktopPatternMode, false);
+	conf_overlay_int(conf, "frame_fg_color", &theme.frameFGColor, false);
+	conf_overlay_int(conf, "frame_bg_color", &theme.frameBGColor, false);
+	conf_overlay_int(conf, "desktop_fg_color", &theme.desktopFGColor, false);
+	conf_overlay_int(conf, "desktop_bg_color", &theme.desktopBGColor, false);
+	conf_overlay_int(conf, "frame_width", &theme.frameW, true);
+	conf_overlay_int(conf, "shadow", &theme.shadow, true);
+	conf_overlay_int(conf, "round", &theme.round, true);
+	conf_overlay_int(conf, "title_h", &theme.titleH, true);
+	conf_overlay_int(conf, "bg_effect", &theme.bgEffect, false);
+	if(json_var_find_var(conf, "frame_alpha") != NULL)
+		theme.frameAlpha = json_get_int(conf, "frame_alpha") != 0;
+	else if(json_var_find_var(conf, "alpha") != NULL)
+		theme.frameAlpha = json_get_int(conf, "alpha") != 0;
+	conf_overlay_int(conf, "frame_blur", &theme.frameBlur, false);
+	conf_overlay_int(conf, "ws_blur", &theme.wsBlur, false);
+	json_var_unref(conf);
 
 	proto_t in;
-	PF->init(&in)->adds(&in, name);
-	
-	if(dev_cntl_by_pid(xserv_pid, X_DCNTL_LOAD_THEME, &in, NULL) != 0) {
-		PF->clear(&in);
+	PF->init(&in)->add(&in, &theme, sizeof(xwm_theme_t));
+	dev_cntl_by_pid(xserv_pid, X_DCNTL_SET_XWM_THEME, &in, NULL);
+	PF->clear(&in);
+}
+
+void XWM::loadTheme(const char* own_name) {
+	int xserv_pid = dev_get_pid("/dev/x");
+	if(xserv_pid < 0) {
 		return;
 	}
 
-	if(dev_cntl_by_pid(xserv_pid, X_DCNTL_LOAD_XWM_THEME, &in, NULL) != 0) {
-		PF->clear(&in);
+	/*x_get_theme refreshes the local hidpi cache; the x server theme itself
+	  is independent of the WM theme, which follows the WM's own name.*/
+	x_theme_t cur;
+	if(x_get_theme(&cur) != 0) {
 		return;
-	}	
-	PF->clear(&in);
+	}
+
+	/*the WM theme is keyed by the WM's own name (executable basename), not
+	  the x "theme" key: it seeds theme_name for handler-context file lookups
+	  (pattern) and the SET_XWM registration. A GET_THEME callback from inside
+	  the SET_THEME handler would deadlock against xserverd, which waits on
+	  that handler's reply; SET_THEME keeps the name fresh afterwards.*/
+	memset(xwm.theme_name, 0, THEME_NAME_MAX);
+	if(own_name != NULL && own_name[0] != 0) {
+		const char* base = strrchr(own_name, '/');
+		strncpy(xwm.theme_name, base != NULL ? base+1 : own_name, THEME_NAME_MAX-1);
+	}
+	else
+		strncpy(xwm.theme_name, cur.name, THEME_NAME_MAX-1);
+
+	/*the server loads the WM theme at boot and keeps it as live state;
+	  run()'s updateTheme(true) adopts it. Triggering LOAD_XWM_THEME here
+	  would re-read theme.json and wipe live tweaks (setup's wallpaper
+	  pick, sliders) on every WM switch/restart.*/
+
+	/*user config wins over the system theme for the x server theme and the
+	  WM theme alike, overlay scales sizes exactly the way the server does.*/
+	load_user_x_theme(xserv_pid, &cur);
+	load_user_xwm_theme(xserv_pid);
 
 	onLoadTheme();
 }

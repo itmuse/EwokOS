@@ -8,6 +8,7 @@
 #include <ewoksys/shm.h>
 #include <ewoksys/proc.h>
 #include <ewoksys/vdevice.h>
+#include <ewoksys/klog.h>
 #include <graph/graph.h>
 #include <x/xcntl.h>
 #include <x/xwm.h>
@@ -230,6 +231,7 @@ static void draw_frame(xwm_t* xwm, proto_t* in) {
     info.corners_only = (proto_read_int(in) != 0);
     memset(&xwm->draw.frame, 0, sizeof(xwm->draw.frame));
     proto_read_to(in, &xwm->draw.frame, sizeof(xwm->draw.frame));
+    xwm->pressed = xwm->draw.frame.pressed;
     xwm->draw.backdrop_id = shm_id;
     xwm->draw.serial++;
     if(xwm->draw.serial == 0)
@@ -457,6 +459,10 @@ static void get_min_size(xwm_t* xwm, proto_t* in, proto_t* out) {
 
 static void set_theme(xwm_t* xwm, proto_t* in, proto_t* out) {
     proto_read_to(in, &xwm->theme, sizeof(xwm_theme_t));
+    /*theme_name stays the WM's own name (seeded by loadTheme): the xwm
+      theme is keyed by it and must not follow the x server theme. File
+      lookups in handler context resolve from it without a GET_THEME call
+      back into xserverd, which is blocked waiting on this handler.*/
     if(xwm->update_theme != NULL)
         xwm->update_theme(false, xwm->data);
 }
@@ -513,11 +519,19 @@ static void handle(int from_pid, int cmd, proto_t* in, proto_t* out, void* p) {
 
 void xwm_run(xwm_t* xwm) {
     mapping_release(-1);
-    ipc_serv_run(handle, NULL, xwm, IPC_NON_BLOCK);
+    /* setup refused: xserverd could never reach this process, so do not
+       register it as the window manager and idle - return and let it exit */
+    if(ipc_serv_run(handle, NULL, xwm, IPC_NON_BLOCK) != 0) {
+        slog("xwm: ipc setup refused, no window manager\n");
+        return;
+    }
 
     setenv("XWM", "true");
     proto_t in;
     PF->init(&in)->addi(&in, xwm->retained_decorations ? 1 : 0);
+    /*register with the WM's own name so the server keys its theme pack by
+      it (seeded by XWM::loadTheme from the executable basename)*/
+    PF->adds(&in, xwm->theme_name);
     dev_cntl("/dev/x", X_DCNTL_SET_XWM, &in, NULL);
     PF->clear(&in);
 

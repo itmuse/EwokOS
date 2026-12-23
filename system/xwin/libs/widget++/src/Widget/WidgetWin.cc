@@ -9,6 +9,7 @@ WidgetWin::WidgetWin() {
 	timerFPS = 16;
 	timerSteps = 0;
 	lastTimerTick = 0;
+	lastCanvasId = -1;
 	widgetRegWin(this);
 
 	RootWidget* r = new RootWidget();
@@ -25,6 +26,14 @@ WidgetWin::~WidgetWin() {
 void WidgetWin::onRepaint(graph_t* g) {
 	if(root == NULL || g == NULL)
 		return;
+	if(g->shm_id != lastCanvasId) {
+		/*a server rebuild handed us a freshly cleared canvas: every dirty
+		  flag was consumed by the frame drawn into the previous buffer, and
+		  a maximize/restore that leaves the workspace size unchanged marks
+		  nothing dirty (resizeTo early-returns). Force a full redraw.*/
+		root->markFull();
+		lastCanvasId = g->shm_id;
+	}
 	if(xwin->xinfo != NULL && xwin->xinfo->update_theme)
 		root->markFull();
 	if(theme.getFont() == NULL)
@@ -47,14 +56,14 @@ void WidgetWin::onRepaint(graph_t* g) {
 	}
 	root->repaint(g, &theme);
 	/*hand the damage just rendered to libx so the compositor can shrink its
-	 * recomposite to the band; anything but a clean partial rect claims the
-	 * whole frame (full redraws, non-partial apps) */
-	if(root->isPartialRepaint() && root->hasDamage() && !root->isDmgFull())
+	 * recomposite to the band; full mode records the union of updated widget
+	 * rects as well, anything but a clean partial rect (full redraws, canvas
+	 * swaps, alpha wipes) claims the whole frame */
+	if(root->hasDamage() && !root->isDmgFull())
 		xwin_set_damage(xwin, &root->getDamage());
 	else
 		xwin_set_damage(xwin, NULL);
-	if(root->isPartialRepaint())
-		root->clearDamage();
+	root->clearDamage();
 }
 
 void WidgetWin::onShow(void) {

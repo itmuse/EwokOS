@@ -85,6 +85,11 @@ typedef struct st_xwin {
 	re-cut the rounded corners (see prepare_win_content's corners_only). Reset
 	together with frame_dirty at the end of draw_win.*/
 	bool frame_full;
+	/*frame region (FRAME_R_* + 1, 0 = none) the pointer is currently holding
+	  down on this window's decoration: buttons and title render a pressed
+	  look while it is set, and the release clears it. Stored biased by one
+	  because FRAME_R_TITLE is 0 and xwin_t starts zeroed.*/
+	int8_t frame_pressed;
 	/*the title currently baked into the decoration ring of frame_g. A client
 	  rewrites xinfo->title in place and only asks for a plain repaint, so a
 	  title change reaches the server as content-only damage (frame_dirty with
@@ -222,6 +227,10 @@ typedef struct {
 	uint32_t bg_proc_priority;
 
 	graph_t* logo;
+	char logo_fname[FS_FULL_NAME_MAX]; //x.json "logo": path kept for the setup X pane / restart
+	char theme_name[THEME_NAME_MAX]; //x.json "theme": theme pack loaded at startup
+	char xwm_fname[FS_FULL_NAME_MAX]; //x.json "xwm": window manager spawned at startup, empty for none
+	char xwm_theme_name[THEME_NAME_MAX]; //name of the WM whose theme pack is loaded (its own name, not the x theme)
 	x_theme_t theme;
 	xwm_theme_t xwm_theme;
 
@@ -305,6 +314,10 @@ typedef struct {
 	uint32_t xwm_uuid;
 	bool xwm_changed; //a new xwm registered: window geometry must be revalidated
 	bool xwm_retained_decorations;
+	/*setup asked for a different xwm (X_DCNTL_SET_CONF): the handler only
+	  stages config.xwm_fname and raises this flag; xserver_step does the
+	  kill + fork in the clean main context, never inside an IPC handler*/
+	bool xwm_spawn_pending;
 
 	bool show_cursor;
 	cursor_t cursor;

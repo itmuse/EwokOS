@@ -51,7 +51,7 @@ EwokOS 是一个真实存在的、可运行的微内核操作系统，**完全�
    │
 第 5 部分  ewokos 系列（库生态总览 → libc → 常用库 → 扩展库 → dlopen）
    │
-第 6 部分  GPU 与计算（主流平台 GPU 支持 → KUDA CUDA 兼容层 → KUDA 上的 PyTorch → KUDA 上的 vLLM 服务 → 全自研 kudacc 编译器 → KUDA graph）
+第 6 部分  GPU 与计算（主流平台 GPU 支持 → KUDA CUDA 兼容层 → KUDA 上的 PyTorch → KUDA 上的 vLLM 服务 → vLLM 子集上的 SGLang RadixAttention 服务 → 全自研 kudacc 编译器 → KUDA graph）
 ```
 
 ## 章节目录
@@ -76,6 +76,7 @@ EwokOS 是一个真实存在的、可运行的微内核操作系统，**完全�
 | [08 系统调用](08-syscall.zh.md) | 系统调用的意义、`svc #0`、分发、与中断的异同 | `kernel/kernel/src/svc.c` |
 | [09 IPC 进程间通信](09-ipc.zh.md) | IPC 实现方法、数据交换效率、同步 RPC、通信即服务 | `kernel/kernel/src/ipc.c` |
 | [21 Capability 权限机制](21-capability.zh.md) | 能力票据、cnode、内核检查点、mint/grant 委派、`/etc/cap.json` 声明式策略 | `kernel/kernel/src/cap.c`、`system/basic/sys/init/cap_policy.c` |
+| [33 RCU-lite 与大内核锁](33-rcu.zh.md) | 微内核为什么保留 BKL（Amdahl 视角、哪里会咬人）；进程回收的 RCU-lite 宽限期、任务表 acquire/release 发布、解锁 SMP 页压缩的加速会合 | `kernel/kernel/src/rcu.c`、`kernel/kernel/src/proc.c`、`kernel/kernel/src/mm/kalloc.c` |
 
 ### 第 3 部分：用户态
 
@@ -113,15 +114,17 @@ EwokOS 是一个真实存在的、可运行的微内核操作系统，**完全�
 [13](13-graphics.zh.md) 的图形栈在这里继续深入：同一套用户态栈如何驱动四个
 真实 GPU 家族，一个 CUDA 兼容的计算层如何在手机级 GPU 上跑 LLM 推理，
 一个 PyTorch 兼容的 torch 子集如何把框架级推理带到同一层上，一个
-全自研编译器如何把一份 CUDA 源码变成两个 GPU 家族的二进制，以及
-CUDA 兼容的 graph 如何以一次门铃编排整批发射。
+vLLM 兼容的服务子集与一个 SGLang 兼容的 RadixAttention 层如何把推理
+变成 batching 的 HTTP 服务，一个全自研编译器如何把一份 CUDA 源码变成
+两个 GPU 家族的二进制，以及 CUDA 兼容的 graph 如何以一次门铃编排整批发射。
 
 | 章节 | 内容 | 对应源码 |
 |------|------|----------|
 | [27 主流平台的 GPU 支持](27-gpu.zh.md) | 一套守护进程/IPC 形态驱动 VideoCore IV/VI/VII、Adreno 690 与 GA10B；零拷贝、粘性诚实 CPU 回退、缓存纪律；每机器着色器编译器与 `PGL_G3D`；各平台板级验证现状 | `system/gui/drivers/g2dd/`、`hardwares/*/system/libs/{videocore,adreno,ga10b,*compiler}` |
 | [28 KUDA：CUDA 兼容的计算层](28-kuda.zh.md) | `ku*`/`KU_*` driver API 子集（M0）；核心/BSP 分层与链接契约；模块/发射走查；内置 CPU 模拟器；Adreno 690 `ops.q8b` 后端的延迟批处理与 LLM 算子集；GA10B、SpacemiT K3 RVV 与 raspi5 VideoCore VII（`ops.v3d`）的 BSP 路径；实测 decode 吞吐 | `projects/kuda/libs/kuda/`、`hardwares/{qcom/8gen3,nvidia/orin.nano,spacemit/k3,raspi5}/system/libs/kuda/` |
 | [29 KUDA 上的 PyTorch：推理优先的 torch 子集](29-pytorch.zh.md) | **重大节点**：`torch`/`torch.nn` 推理面（libtorch.a C 核心 + 静态 `_torch` builtin + 纯 Python 包）在 CPython 3.12 移植上经 KUDA dispatch；host-master tensor、npz save/load、仅权重 Q4_K/Q6_K dtype、与上游的偏差；构建运行与 83 断言 C 自测 + 23 用例 guest 套件 | `projects/PyTorch/`、`projects/python/3.12/` |
-| [30 KUDA 上的 vLLM：vLLM 兼容的推理服务子集](30-vllm.zh.md) | **重大节点**：vLLM 服务面（`LLM`/`SamplingParams` 离线 API、带 paged KV 块 + CoW + 前缀缓存的 continuous-batching 引擎、GGUF/HF/npz 加载、带 SSE 的 OpenAI 兼容 HTTP 服务器）以纯 Python 构建在 torch 子集之上；构建运行与 59 用例宿主/guest 套件 + 13 项 OpenAI 协议检查 | `projects/vLLM/` |
+| [30 KUDA 上的 vLLM：vLLM 兼容的推理服务子集](30-vllm.zh.md) | **重大节点**：vLLM 服务面（`LLM`/`SamplingParams` 离线 API、带 paged KV 块 + CoW + 前缀缓存的 continuous-batching 引擎、GGUF/HF/npz 加载、带 SSE 的 OpenAI 兼容 HTTP 服务器）以纯 Python 构建在 torch 子集之上；构建运行与 67 用例宿主/guest 套件 + 13 项 OpenAI 协议检查 | `projects/vLLM/` |
+| [34 vLLM 子集上的 SGLang：EwokOS 上的 RadixAttention 服务](34-sglang.zh.md) | **重大节点**：SGLang 服务面（RadixAttention 页粒度基数树 KV 前缀缓存：lock 引用 + LRU 驱逐 + 去重；带 chunked prefill 与 retract 抢占的缓存感知 LPM 调度器；报告 `cached_tokens` 的 `sglang.Engine` 离线 API；`python3 -m sglang.launch_server` 原生 `/generate` + OpenAI 路由与 SSE）以纯 Python 导入 vLLM 子集 —— 没有任何自己的 C 模块；构建运行与 39 用例宿主/guest 套件 + 16 项 HTTP 协议检查，guest 服务器经 QEMU hostfwd 以宿主→guest 方式验证 | `projects/SGLang/` |
 | [31 kudacc：全自研的跨平台 CUDA 编译器](31-kudacc.zh.md) | **开发中，GA10B 与 raspi5 已板级验证**：一份 CUDA 源码 → sm_87 cubin + Adreno 690 `ops.q8b` + V3D 7.1 `ops.v3d` + RV64/RVV rvk，经自研前端（`kfe`）→ GLSL ES 3.10 + `kmeta` 旁车（RV 分支改发 RVV C）→ 逐目标后端 → `kfatbin`；统一编译架构、所有目标共用一套参数 ABI、无需升级格式的 gridDim/blockDim、“全自研”的诚实含义；构建测试、GA10B 板级验证的算子逐位对拍（LLM 约 19 tok/s）、raspi5 板级验证的 39-kernel `ops.v3d`（selftest 0 FAIL / 504 PASS，q6k 212 字节 pad 重排后解码约 15.5 tok/s）、QEMU 与 K3 板上验证的 RV 路径，以及 kcaps 能力声明／失败即整体失败的覆盖设计 | `projects/kudacc/`、`projects/kuda/libs/kuda/src/kfatbin.h` |
 | [32 KUDA Graph：CUDA 兼容的发射编排](32-kuda-graph.zh.md) | M0 之上的 CUDA graph 面：`CUgraph`/`CUgraphExec`/`CUgraphNode` 对象模型、带参数快照与拒环的显式建图、唯一发射入口上的流捕获与 event fork/join、实例化预构建 GA10B QMD 模板实现一次门铃的批次回放、各 BSP 的有序回放路径（K3、8gen3、A210 TORQ、raspi5 V3D）、无 graph 路径后端的诚实 `NOT_SUPPORTED` 降级；宿主 + sanitizer + 8gen3 板载验证，raspi5 graph 回放已板级验证（`RASPI5_V3D_GRAPH_OK`） | `projects/kuda/libs/kuda/src/graph.c`、`hardwares/nvidia/orin.nano/system/libs/{kuda,ga10b}/` |
 
@@ -131,6 +134,7 @@ CUDA 兼容的 graph 如何以一次门铃编排整批发射。
 |------|------|
 | [99 术语表·专业名词速查](99-glossary.zh.md) | 全部缩写与专业名词：英文全称、含义、首次出现章节 |
 | [Q8B 手把手：构建、SD 卡、启动测试与预期结果](../../docs/benchmark/q8b-kuda-step-by-step.zh.md) | 在平台目录内手工构建、MBR SD 布局（EFI 分区 + ext3 system 分区）、带预期串口输出的启动测试、三模型实测数字、UEFI DDR 频率设置，排查集中在最后一章 | `hardwares/qcom/8gen3/` |
+| [MTT E300 手把手：构建、启动介质、驱动测试与预期结果](../../docs/benchmark/e300-step-by-step.zh.md) | SMP 内核、用户态与 16 MiB ext3 initramfs 打包；启动介质（U-Boot TFTP 启动包）安装及已保存装载地址；串口登录与 12 核 PSCI 预期；eMMC/NVMe/GEM/I2C/QSPI/GPIO/xHCI/风扇测试命令与实测吞吐；当前硬件边界与问题排查 | `hardwares/mthreads/mtt.e300/` |
 
 ## 硬件要求
 

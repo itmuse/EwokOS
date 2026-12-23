@@ -228,7 +228,7 @@ void pageAction(const char* action) {
         return;
     }
     bool ok=true;
-    if (cmd=="manage") ok=launch("/apps/xwifi/xwifi");
+    if (cmd=="manage") ok=launch("/apps/setup/setup");
     else if (cmd=="monitor") ok=launch("/apps/xprocs/xprocs");
     else if (cmd!="refresh") {
         ok=command(cmd);

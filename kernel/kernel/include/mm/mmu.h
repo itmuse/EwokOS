@@ -16,7 +16,14 @@
 #define KERNEL_IMAGE_END              ALIGN_UP((ewokos_addr_t)_kernel_end, PAGE_SIZE)
 
 #define KERNEL_VSYSCALL_INFO_BASE     KERNEL_IMAGE_END
-#define KERNEL_VSYSCALL_INFO_SIZE     (ALIGN_UP(sizeof(vsyscall_info_t), PAGE_SIZE))
+/* VA window reserved at the ABI ceiling (4096 = MAX_TASK_NUM in
+   <kernel/kernel.h>; kernel.h defines it below its own #include of this
+   header, and object-like macros expand at use sites, so the size macro
+   below still sees the define). Only max_task_num entries are backed/mapped
+   at boot - kernel.c unmaps the tail after load_kernel_config(). VA
+   reservation is free; the window keeps its ceiling size so
+   KERNEL_PAGE_DIR_BASE stays stable. */
+#define KERNEL_VSYSCALL_INFO_SIZE     (ALIGN_UP(sizeof(vsyscall_info_t) + MAX_TASK_NUM*sizeof(proc_base_info_t), PAGE_SIZE))
 #define KERNEL_VSYSCALL_INFO_END      (KERNEL_VSYSCALL_INFO_BASE+KERNEL_VSYSCALL_INFO_SIZE)
 
 #define KERNEL_PAGE_DIR_BASE          ALIGN_UP(KERNEL_VSYSCALL_INFO_END, PAGE_DIR_SIZE)
@@ -168,7 +175,7 @@
 #define SHM_MAX_SIZE                  CONTIG_PHY_RANGE_DEFAULT
 #define SHM_BASE                      (USER_STACK_BOTTOM - SHM_MAX_SIZE)
 
-#define KMALLOC_VM_SIZE               (64*MB)
+#define KMALLOC_VM_SIZE               (512*MB)
 #define KMALLOC_VM_BASE               (SHM_BASE - KMALLOC_VM_SIZE)
 
 /* Anonymous user-mapping window: the backing store for SYS_MMAP_ANON and where
@@ -262,11 +269,13 @@ int32_t page_move(ewokos_addr_t phy_from, ewokos_addr_t phy_to);
  * size is rounded up to PAGE_SIZE, phy_base up to a page boundary, and the
  * returned physical address is page-aligned. When no free run exists, movable
  * user pages inside the range are compacted via page_move (same contract as
- * dma_alloc: caller holds the kernel lock with pages quiescent). Returns the
+ * dma_alloc: caller holds the kernel lock with pages quiescent). may_yield
+ * forwards to kalloc_contig_compact: pass 0 when a secondary spinlock is held
+ * across the call (the compaction must not drop the BKL then). Returns the
  * physical base of the run, or 0 on failure. Release with kfree_contig().
  */
 ewokos_addr_t mm_alloc_contig(uint32_t size, ewokos_addr_t phy_base,
-	ewokos_addr_t phy_size);
+	ewokos_addr_t phy_size, int may_yield);
 
 /* Rewrite the memory attribute of the kernel direct-map alias P2V(paddr) of
  * one physical page (address/permissions preserved). Arch hook: aarch64

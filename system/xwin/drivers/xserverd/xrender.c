@@ -8,6 +8,7 @@
 #include "xrender.h"
 #include "xwin.h"
 #include "xmotion.h"
+#include "xinput.h" //FRAME_R_* pressed-region ids
 
 static bool top_proc(x_t* x, xwin_t* win) {
     if(x->win_focus == NULL)
@@ -292,8 +293,15 @@ static void prepare_win_content(x_t* x, xwin_t* win, bool backdrop_stable,
     PF->addi(&in, corners_only ? 1 : 0);
     xwm_frame_meta_t meta = {
         win->backdrop_generation, src == win->backdrop, content_only,
-        {0, 0, 0, 0}, 0
+        {0, 0, 0, 0}, 0, XWM_PRESS_NONE
     };
+    switch(win->frame_pressed) {
+        case FRAME_R_TITLE+1: meta.pressed = XWM_PRESS_TITLE; break;
+        case FRAME_R_CLOSE+1: meta.pressed = XWM_PRESS_CLOSE; break;
+        case FRAME_R_MIN+1:   meta.pressed = XWM_PRESS_MIN;   break;
+        case FRAME_R_MAX+1:   meta.pressed = XWM_PRESS_MAX;   break;
+        default: break;
+    }
     if(band != NULL && content_only) {
         meta.damage = *band;
         meta.damage_valid = 1;
@@ -415,6 +423,27 @@ void draw_drag_frame(x_t* xp, uint32_t display_index) {
 
 /*blit the part of area that falls inside dmg: dmg and area are in frame
   coordinates, the result lands at win_x/win_y on the display*/
+/*the strips right of / below the workspace hold the opaque frame ring PLUS
+  the shadow; only the shadow part is translucent. The raw winr-minus-wsr
+  extent counts the ring too, which for a frameAlpha theme with shadow=0 is
+  the WHOLE strip: treating it as shadow would blend the opaque ring once at
+  placement and never repaint or restore it, so a lower window's repaint
+  wipes the ring and the window below shows through the overlap. Subtract the
+  ring (the left inset) so the ring stays in the opaque-copy set.*/
+static inline int32_t shadow_right(xwin_t* win) {
+    int32_t raw = win->xinfo->winr.w -
+            ((win->xinfo->wsr.x - win->xinfo->winr.x) + win->xinfo->wsr.w);
+    raw -= (win->xinfo->wsr.x - win->xinfo->winr.x);
+    return raw < 0 ? 0 : raw;
+}
+
+static inline int32_t shadow_bottom(xwin_t* win) {
+    int32_t raw = win->xinfo->winr.h -
+            ((win->xinfo->wsr.y - win->xinfo->winr.y) + win->xinfo->wsr.h);
+    raw -= (win->xinfo->wsr.x - win->xinfo->winr.x);
+    return raw < 0 ? 0 : raw;
+}
+
 static inline void blit_win_area(graph_t* g, graph_t* disp_g, int32_t win_x, int32_t win_y,
         const grect_t* dmg, const grect_t* area, bool alpha) {
     grect_t d = *dmg;
@@ -659,6 +688,27 @@ int draw_win(graph_t* disp_g, x_t* x, xwin_t* win, grect_t* out_dmg) {
         }
     }
 
+    /*opaque framed windows have no frost/backdrop dependency: while the
+      decoration ring is untouched (frame_dirty clear), no background effect
+      or ws blur mixes what is below into the picture, and the placement
+      matches the last composite (shadow_rect), the display outside the band
+      still holds the correct previous pixels, so the same shrink applies.
+      Without this every press/hover recomposited and flushed whole frame.*/
+    if(!band_ok && !win->xinfo->alpha && win->frame_g != NULL &&
+            !win->frame_dirty && !win->frame_full &&
+            !win_bg_effect_active(x, win) && !ws_blur_active(x, win) &&
+            win->xinfo->ws_damage_valid &&
+            win->shadow_valid &&
+            memcmp(&win->shadow_rect, &win->xinfo->winr, sizeof(grect_t)) == 0) {
+        grect_t ws_bounds = {0, 0, (int32_t)win->xinfo->wsr.w, (int32_t)win->xinfo->wsr.h};
+        band = win->xinfo->ws_damage;
+        if(grect_insect(&ws_bounds, &band)) {
+            band.x += win->xinfo->wsr.x - win->xinfo->winr.x;
+            band.y += win->xinfo->wsr.y - win->xinfo->winr.y;
+            band_ok = true;
+        }
+    }
+
     if(restored) {
         grect_t rr = win->backdrop_visible;
         if(band_ok) {
@@ -726,14 +776,8 @@ int draw_win(graph_t* disp_g, x_t* x, xwin_t* win, grect_t* out_dmg) {
             /*everything is opaque except the shadow, and the shadow only
               lives in the strips right of and below the workspace: copy the
               rest with a plain blit and blend just those strips*/
-            int32_t s_right = win->xinfo->winr.w -
-                    ((win->xinfo->wsr.x - win->xinfo->winr.x) + win->xinfo->wsr.w);
-            int32_t s_bottom = win->xinfo->winr.h -
-                    ((win->xinfo->wsr.y - win->xinfo->winr.y) + win->xinfo->wsr.h);
-            if(s_right < 0)
-                s_right = 0;
-            if(s_bottom < 0)
-                s_bottom = 0;
+            int32_t s_right = shadow_right(win);
+            int32_t s_bottom = shadow_bottom(win);
 
             grect_t inner = {0, 0, g->w - s_right, g->h - s_bottom};
             grect_t right = {g->w - s_right, 0, s_right, g->h};
@@ -788,14 +832,8 @@ int draw_win(graph_t* disp_g, x_t* x, xwin_t* win, grect_t* out_dmg) {
                 int32_t wx = win->xinfo->winr.x;
                 int32_t wy = win->xinfo->winr.y;
                 int32_t round = (int32_t)x->config.xwm_theme.round;
-                int32_t s_right = win->xinfo->winr.w -
-                        ((win->xinfo->wsr.x - win->xinfo->winr.x) +
-                         win->xinfo->wsr.w);
-                int32_t s_bottom = win->xinfo->winr.h -
-                        ((win->xinfo->wsr.y - win->xinfo->winr.y) +
-                         win->xinfo->wsr.h);
-                if(s_right < 0) s_right = 0;
-                if(s_bottom < 0) s_bottom = 0;
+                int32_t s_right = shadow_right(win);
+                int32_t s_bottom = shadow_bottom(win);
 
                 /*the frame rect: winr without the shadow bands*/
                 int32_t fw = g->w - s_right;
@@ -915,12 +953,8 @@ void refresh_shadows_above(x_t* x, xwin_t* below, const grect_t* region) {
     }
     else {
         const grect_t* winr = &below->xinfo->winr;
-        int32_t s_right = winr->w -
-                ((below->xinfo->wsr.x - winr->x) + below->xinfo->wsr.w);
-        int32_t s_bottom = winr->h -
-                ((below->xinfo->wsr.y - winr->y) + below->xinfo->wsr.h);
-        if(s_right < 0) s_right = 0;
-        if(s_bottom < 0) s_bottom = 0;
+        int32_t s_right = shadow_right(below);
+        int32_t s_bottom = shadow_bottom(below);
         int32_t fw = winr->w - s_right;
         int32_t fh = winr->h - s_bottom;
         int32_t cr = 0;
@@ -1009,14 +1043,8 @@ void refresh_shadows_above(x_t* x, xwin_t* below, const grect_t* region) {
                 w = w->next;
                 continue;
             }
-            int32_t s_right = w->xinfo->winr.w -
-                    ((w->xinfo->wsr.x - w->xinfo->winr.x) + w->xinfo->wsr.w);
-            int32_t s_bottom = w->xinfo->winr.h -
-                    ((w->xinfo->wsr.y - w->xinfo->winr.y) + w->xinfo->wsr.h);
-            if(s_right < 0)
-                s_right = 0;
-            if(s_bottom < 0)
-                s_bottom = 0;
+            int32_t s_right = shadow_right(w);
+            int32_t s_bottom = shadow_bottom(w);
 
             bool has_bands = shadow > 0 && (s_right > 0 || s_bottom > 0);
             bool has_corners = frame_cuts_ws(x, w) && frame_alpha && round > 0;

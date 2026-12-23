@@ -134,7 +134,7 @@ Lines starting with `@` are special shell directives:
 | `@/bin/ipcserv <program> [mount point]` | start a program as a background service (can register with core) |
 | `@/bin/bgrun <command>` | run in the background |
 | `@set_stdio <device>` | switch the standard input/output device |
-| `@export VAR=value` | set an environment variable (e.g. `TZ` timezone, `XTHEME` theme) |
+| `@export VAR=value` | set an environment variable (e.g. `TZ` timezone) |
 | `@echo ...` | print |
 
 The full (graphical) system's script is at
@@ -148,6 +148,11 @@ progress bar once.
 > JSON config (e.g. `/etc/console.json`); boot orchestration uses `.rd`
 > scripts. All three follow "whoever uses it reads it" — there is no
 > central configuration manager.
+>
+> The kernel's task capacity is the single `max_task_num` knob (clamped to
+> 256–4096); it sizes the task table, the vsyscall `proc_info[]` window and
+> the userland pid/tid tables alike. The old `max_proc_num` /
+> `max_task_per_proc` pair is gone (Ch. 07).
 
 ## 11.3 Sessions and the Shell: How the Prompt Appears
 

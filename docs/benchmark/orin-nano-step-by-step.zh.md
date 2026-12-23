@@ -3,16 +3,25 @@
 > 语言: [English](orin-nano-step-by-step.md) | **中文**
 
 板：Jetson Orin Nano（6×Cortex-A78AE，GA10B / sm_87 / 8 SM），EwokOS。
-流程：**构建 → 启用 SD rootfs → 制作 SD 卡 → 上板启动 → 跑 LLM → 对照预期结果**。
+流程：**构建 → 确认外部 rootfs 策略 → 制作 SD 卡 → 上板启动 → 跑 LLM → 对照预期结果**。
 坑与诊断集中在第 9 章，主流程只写该做什么。
 
 - 机器目录是 `hardwares/nvidia/orin.nano`。**README、`autoboot.py` 与 `docs/*.md` 里写的
   `machines/nvidia/orin.nano` 在当前树里不存在**（子模块已改名），照抄会报路径错误。
-- 与 Q8B 那份的关键差别：Orin 的 GPU 核是 **nvcc 离线编的 cubin**（没有板上着色器编译器），
-  GPU 由常驻 **`gpud`** 独占；并且**当前树默认不启用 SD rootfs**，见第 3 章。
-  自研编译器 kudacc（wiki 31 章）已经启动、目标是去掉 nvcc 依赖，验证仍在进行中
-  （设备数值对拍未完成），所以本文仍用 nvcc 编译。
-- 本文按"先把 SD rootfs 启用起来再刷卡"的顺序写。**凡是当前树里没有上板验证过的步骤都标了
+- 与 Q8B 那份的关键差别：Orin 的 GPU 核离线编译为 **cubin**，GPU 由常驻 **`gpud`** 独占；
+  **当前树默认 `rootfs = sd`（外部持久 rootfs）**，SD rootfs 默认已启用；Orin NX 的
+  `rootfs = auto` 持久 rootfs 见第 3 章，同一张卡可从板载 SD 槽或 USB 读卡器启动。
+- 主流程仍使用 nvcc 编译的 cubin。自研编译器 kudacc（wiki 第 31 章）旨在去掉这一依赖，已在 GA10B、
+  raspi5 和 Adreno 690 上验证。GA10B 上 Llama、Qwen、Gemma 三个用例生成的千 token 正文均与 nvcc
+  逐字节一致，见 [§8.128 三模型对照](#orin-kudacc-nvcc)。[§8.132 的 nvcc 对照与 final3 单轮基准](#orin-kudacc-three-final)
+  列出三模型的预填充、解码耗时和完整正文哈希。[多列核优化（§8.130）](#orin-kudacc-prefill)后，
+  Gemma 和 Qwen 的 128 token 预填充耗时比 [§8.129 版本](#orin-kudacc-decode-abba)分别降低 13.20% 和 17.15%。
+  固定 nvcc 镜像的预填充仍更快。[§8.136 最终 86 核对照](#orin-kudacc-final86-nvcc)记录该版制品、
+  三模型正反交错结果及新旧 nvcc 的适用边界。[§8.137 完整重编检查点](#orin-kudacc-full-rebuild)
+  记录清理后 88/92 核的新对照与 MTP 能力边界。正文一致不代表全部算子已通过数值验证（见 §8.125）。
+- kllm（`projects/kllm`）已加入默认 `make projs` 构建；Orin 融合解码交付、最终产物哈希与三模型数据见
+  [§8.142](#orin-kllm-delivery)。
+- 本文按"先确认外部 rootfs 策略再刷卡"的顺序写。**凡是当前树里没有上板验证过的步骤都标了
   【待验证】**；已验证的部分在第 8 章逐项列出。
 
 ---
@@ -22,28 +31,58 @@
 | 项 | 要求 |
 |---|---|
 | 交叉工具链 | `brew install --cask gcc-aarch64-embedded`（提供 `aarch64-none-elf-*`）；`system/platform/aarch64/make.rule` 把 `AR/AS/CC/CXX/LD_BIN` 写死成这个前缀 |
-| 主机工具 | `python3`（`mkpefi.py` / `mklz4.py`）、`clang`/`clang++`（机器 `make.inc` 里 `PGL_G3D=yes` + `PGL_G3D_FRONTEND=yes`） |
-| cubin 构建环境 | **x86_64 Linux 主机上的 CUDA nvcc**（核是离线编的，不在板上编）：`$HOME/kuda-nvcc-full/nvidia/cu13/bin/nvcc` + `LD_LIBRARY_PATH=$HOME/amd64-libs/usr/lib/x86_64-linux-gnu`；仓库脚本 `projects/kuda/scripts/build_cubins.sh`。自研替代 kudacc 已启动、验证仍在进行中（wiki 31 章） |
-| GPU 固件 | `efi/Makefile` 的 `GPU_FW_DIR ?= /Users/tony/work/gpu-fw/ga10b` → 打进 initramfs 的 `/fs/nvidia/ga10b`。**这批 blob 不在 git 里**，缺了 initramfs 就没有 GPU 固件 |
+| 主机工具 | `python3`（`mkpefi.py` / `mklz4.py`）、`clang`/`clang++`（机器 `make.inc` 里 `PGL_G3D=yes` + `PGL_G3D_FRONTEND=yes`）、`e2fsprogs`（`mke2fs`）与 `e2tools`（`make sd` 用 `e2cp/e2mkdir`，校验用 `e2ls`） |
+| cubin 构建环境 | **x86_64 Linux 主机上的 CUDA nvcc**（核是离线编的，不在板上编）：使用 CUDA toolkit 的 `nvcc` 及对应 host 库；仓库脚本 `projects/kuda/scripts/build_cubins.sh`。自研替代 kudacc 已启动、验证仍在进行中（wiki 31 章） |
+| GPU 固件 | 通过 `GPU_FW_DIR` 指向 L4T BSP 的 `ga10b` 固件目录，打进 initramfs 的 `/fs/nvidia/ga10b`。**这批 blob 不在 git 里**，缺了 initramfs 就没有 GPU 固件 |
 | SD 卡 | microSD（板上是 **SDMMC1**）；容量要放得下 rootfs（+ 可选模型，三个模型合计 ~8.3GB） |
-| 串口 | **J14 debug UART，115200 8N1**，login `root`/`root` |
+| 串口 | 板载调试 UART，115200 8N1，login `root`/`root` |
 | 模型 | `llama.gguf`(807MB) / `model.gguf`(Qwen3-4B, 2.5GB) / `g4.gguf`(Gemma4-E4B, 4.98GB)；走 NFS 或直接拷进 system 分区 |
 
 ---
 
-## 2. 构建（都在机器目录内执行）
+## 2. 构建
+
+机器目录内先构建内核、带 GPU 加速的 xwin 用户态和引导包：
 
 ```bash
-export PATH="$PATH:$HOME/toolchain/arm-gnu-toolchain-14.3.rel1-darwin-arm64-aarch64-none-elf/bin"
-cd hardwares/nvidia/orin.nano
+export PATH="$PATH:<aarch64-none-elf-toolchain>/bin"
+cd hardwares/nvidia/orin.nano              # Orin NX 用 hardwares/nvidia/orin.nx
 
-make -C kernel HW=orin.nano ARCH=aarch64     # -> kernel/kernel.bin（SMP，6 核）
-make -C system x HW=orin.nano ARCH=aarch64   # 用户态；final 落到 system/build_aarch64/
-make -C efi                                  # -> efi/{BOOTAA64.EFI,kernel.bin,initramfs.img(+.lz4)}
+make -C kernel HW=orin.nano ARCH=aarch64     # -> kernel/kernel.bin（SMP，6/8 核）
+make -C system x HW=orin.nano ARCH=aarch64   # xwin 用户态 + GPU 加速守护；final 落到 system/build_aarch64/
+make -C efi SELF_ROOT=0                      # -> efi/{BOOTAA64.EFI,kernel.bin,initramfs.img(+.lz4)}
 ```
 
-- `system` 目标：`all = basic + usb`，`x` 含桌面；`final` 把 `system/build_aarch64/orin.nano/rootfs`
-  拷进 `system/build_aarch64`（`FINAL_DIR`）后**删除源目录**，`efi` 打包读的就是 `FINAL_DIR`。
+- `system` 目标：`all = basic + usb`，`x` 含 GPU 加速桌面（2D 走 VIC、3D 走 GA10B）；
+  `final` 把 `system/build_aarch64/orin.nano/rootfs` 拷进 `FINAL_DIR` 后**删除源目录**，
+  `sd`/`efi` 打包读 `FINAL_DIR`。`make gui` 的 profile 默认不启动 `g2dd`，GPU 加速与
+  3D 应用必须用 `x`。
+- `system` 构建会生成 `drivers/orin.nano/{gpud,g2dd,ga10bd}`；`GPU_FW_DIR` 必须指向 L4T
+  `ga10b` 固件目录，固件会装入 rootfs 的 `/fs/nvidia/ga10b`（缺失时 GPU/3D 路径退回 CPU）。
+
+构建 **3D 应用**需要额外编 `projects/opengl`、`projects/imgui` 和目标应用，再执行一次
+`final` 合并到 `FINAL_DIR`，最后才能生成包含应用的 rootfs 镜像。`projects/make.inc` 会按
+`HW` 自动加载机器的 `system/make.inc`，因此直接执行 `make -C projects/... HW=orin.nano` 即
+默认启用 `PGL_G3D`，无需手动 export。以下在**仓库根目录**执行（Orin NX 把 `orin.nano` 换成
+`orin.nx`）：
+
+```bash
+make -C projects/opengl HW=orin.nano ARCH=aarch64
+make -C projects/imgui HW=orin.nano ARCH=aarch64
+make -C projects/3dapps/opengl/ocean HW=orin.nano ARCH=aarch64
+make -C hardwares/nvidia/orin.nano/system final HW=orin.nano ARCH=aarch64
+make -C hardwares/nvidia/orin.nano/system sd HW=orin.nano ARCH=aarch64
+```
+
+`ocean` 只是示例；推荐通过机器环境构建全部 3D 示例（3dapps 及其 opengl/vulkan/imgui
+依赖）并自动 `final`：
+
+```bash
+make -C hardwares/nvidia/orin.nano/system projs 3dapps HW=orin.nano ARCH=aarch64
+make -C hardwares/nvidia/orin.nano/system sd HW=orin.nano ARCH=aarch64
+```
+
+只跑 `make -C system x` 不会编入 `/apps/opengl` 下的 3D 应用。
 - **UP/SMP 都只产出 `kernel.bin`**：`config.mk` 两个分支的 `KERNEL_VARIANT` 都是空，
   `make.rule` 的 objcopy 写死 `kernel.bin`；`kernel_up.bin` 只是磁盘上的陈旧手工件
   （`autoboot.py:127-129` 也记了这点）。要测 UP 就 `make -C kernel SMP=no` 之后**立刻**把
@@ -54,67 +93,63 @@ make -C efi                                  # -> efi/{BOOTAA64.EFI,kernel.bin,i
 - **GPU 核镜像 ops.cubin**（用 nvcc 离线编译，见 1 章）：
 
 ```bash
-export LD_LIBRARY_PATH=$HOME/amd64-libs/usr/lib/x86_64-linux-gnu
-REPO=$HOME/work/ewokos/projects/kuda
-$HOME/kuda-nvcc-full/nvidia/cu13/bin/nvcc -arch=sm_87 -cubin \
+REPO=projects/kuda
+nvcc -arch=sm_87 -cubin \
   -o $REPO/cubin/ops.cubin $REPO/scripts/ops_all.cu
 ```
 
   `ops_all.cu` 是给 nvcc 的聚合 TU（`nvcc -cubin` 只吃单文件）。核数上限
-  `KUDA_MAX_KERNELS 64`（`projects/kuda/libs/kuda/src/internal.h:30`）与
-  `KUBIN_MAX_KERNELS 64`（`cubin.h:21`），超了 `kuModuleLoad` 直接失败。
+  `KUDA_MAX_KERNELS 128`（`projects/kuda/libs/kuda/src/internal.h`）与
+  `KUBIN_MAX_KERNELS 128`（`cubin.h:21`），超了 `kuModuleLoad` 直接失败。
   `efi` 从 `projects/kuda/cubin` 把 cubin 打进 initramfs 的 `/fs/kuda`。
 - **cubin 必须用当前 `ops_all.cu` 重编。** 旧镜像会静默丢掉多 x prefill 核
   （`q4k_gemvc8r` / `q4k_gemvc6r`），引擎 prefill 回落单列——24 token 散文场景实测 186 ms vs
-  76 ms，而 decode 不受影响。用 `cuobjdump -res-usage` 验：64 个函数即 `KUDA_MAX_KERNELS`
-  上限，且不能有 `_Z…` 修饰名。系统构建会把它装成 `/models/ops.cubin`。
+  76 ms，而 decode 不受影响。用 `cuobjdump -res-usage` 验：函数数不得超过 `KUDA_MAX_KERNELS`
+  的 128 核上限，且不能有 `_Z…` 修饰名。系统构建会把它装成 `/models/ops.cubin`。
 - **llm**：`make -C projects/llm HW=orin.nano ARCH=aarch64`（头文件顺序 gguf → tok → engine → bin）。
-  因为 `final` 会搬走并删掉 `rootfs`，**打包前先确认 `system/build_aarch64/bin/llm` 是自己那份**
-  （按 size/mtime 认），别急着重编。
+  构建产物进入 `system/build_aarch64/orin.nano/rootfs/bin/llm`；编完还需执行
+  `make -C hardwares/nvidia/orin.nano/system final` 和 `system sd` 才会进入 rootfs 镜像。
+  打包前确认 `hardwares/nvidia/orin.nano/system/build_aarch64/bin/llm` 是自己那份（按 size/mtime 认）。
+- **kllm**：已加入默认 `projects/Makefile` 的 `DIRS`，`make -C hardwares/nvidia/orin.nano/system projs`
+  会默认构建并安装 `rootfs/bin/kllm` 与 `rootfs/models/kllm_ops.cubin`，无需单独选项目；
+  `make -C hardwares/nvidia/orin.nano/system projs kllm` 只构建 kllm，直接构建为
+  `make -C projects/kllm HW=orin.nano ARCH=aarch64`，cubin 用
+  `sh projects/kllm/scripts/build_cubins.sh`（nvcc sm_87）生成。Makefile 对不支持的非 KUDA
+  HW 目标自动跳过，不影响默认全项目构建。
 - **共享 `system/basic/**/aarch64/*.o` 不是 per-HW**：别的机器构建会覆盖（曾导致 init.o 被污染、
   启动卡在 `init: /sbin/sdfsd [ok]` 之后）。判据是看 `.d` 文件里的 `build_aarch64/<HW>/include`
   路径，并在打包前 `strings` 一下 staged 的 `sbin/init`。
 
 ---
 
-## 3. 启用 SD rootfs（Orin 特有；当前树默认不做）
+## 3. 外部 rootfs 策略与 SD / USB 启动路径
 
-当前树有**三重锁定**，照默认构建出来的镜像不会 switchroot：
+当前树默认已经启用外部持久 rootfs，不需要再手动解除旧文档里的“三重锁定”：
 
-1. 机器源 `system/etc/basic/kernel/kernel.conf` 写着 `rootfs = self`，注释明说
-   "no persistent-disk driver is packed yet, so switchroot never runs"；
-2. `efi/Makefile:26` 的 `SELF_ROOT ?= 1` 会在打包时把 staged 的 kernel.conf **再改写回**
-   `rootfs = self`（`:215-218` 的 sed + grep 校验）；
-3. 镜像里**没有 `/etc/init.rd`**——`system/etc/` 只有 `basic/ gui/ xwin/ init.ramfs.rd`，
-   而 boot RAMFS profile 的注释写着 "the image ships no /etc/init.rd"；switchroot 之后
-   init 只跑 `/etc/init.rd`，没有它就没有持久化 profile。
+- 机器源 `system/etc/basic/kernel/kernel.conf`：`rootfs = sd`（默认从外部持久介质启动；
+  Orin NX 的 system 构建用 `ROOTFS_POLICY ?= auto` 覆写为 `rootfs = auto`，按启动介质
+  优先尝试 SD/USB 后端）。
+- `efi/Makefile`：`SELF_ROOT ?= 0`，默认把 staged 的 kernel.conf 原样打进 initramfs；
+  只有 `SELF_ROOT=1` 才改写为 `rootfs = self`（RAMFS 自启动测试、不 switchroot）。
+- 持久化 profile 已在树里：`system/etc/{basic,gui,xwin}/init.rd`，由对应的
+  `make basic|gui|x` 拷进 `system/build_aarch64/etc/init.rd`（`make x` 是完整 xwin 桌面）。
+- `sbin/sdfsd` 已在 `efi/Makefile` 的 boot-essential 清单里；SD 后端实现是
+  `system/libs/bsp/src/bsp_sd.c`（`bsp_sd_init()` / `bsp_sd_init_physical()`）+
+  `bsp_sdmmc.c`（Tegra234 **SDMMC1**，标准 SDHCI + Tegra vendor 寄存器，polled PIO，
+  25MHz、不做 UHS/1.8V tuning，自述 hardware-unverified）。boot RAMFS profile 已启动一次性
+  `sdprobe`。
+- boot RAMFS profile 中的 `usbhostd` 以 `--no-msc-mount` 启动：USB rootfs 探测期间不启动
+  FAT32 automount，避免与 `sdfsd` 争共享 MSC 传输；`init.c` 在 **非 USB root**（SD/NVMe/self）
+  switchroot 后发送 `USBMSC_CMD_AUTOMOUNT=1` 重新启用 U 盘自动挂载。因此 SD rootfs 路径不受影响。
 
-要启用，按顺序做这四件事：
+USB / SD 持久 rootfs（同一张卡）：
 
-1. **改策略**：机器源 `system/etc/basic/kernel/kernel.conf` → `rootfs = auto`（或 `sd`）。
-2. **别让打包改回去**：`make -C efi SELF_ROOT=0`（跳过 `:215-218` 那段 sed）。
-3. **给 rootfs 一个持久化 profile**：在 `system/build_aarch64/etc/init.rd` 放一份，最小可用是
-   串口控制台 + GPU 服务：
-
-   ```
-   @/bin/ipcserv /drivers/orin.nano/uartd   /dev/tty0
-   @/bin/ipcserv /drivers/timerd
-   @/bin/ipcserv /drivers/piped             /dev/pipe0
-   @/bin/ipcserv /drivers/ramfsd            /tmp
-   @/bin/ipcserv /drivers/nulld             /dev/null
-   @/bin/ipcserv /sbin/sessiond
-   @/bin/bgrun /bin/session -r -t /dev/tty0
-   @/bin/ipcserv /drivers/orin.nano/gpud    /dev/gpu
-   ```
-
-   【待验证】RAMFS 阶段已经起过的 `net`/`netd`/`fand`/`usbhostd`/`hid_*` 在 switchroot 之后是否
-   还可用、还是必须在持久化 profile 里重起一遍，没有上板验证过。
-4. **确认 SD 后端在镜像里**：`sbin/sdfsd` 已经在 `efi/Makefile` 的清单里（`:46` 预检、`:225-227`
-   拷贝），SD 后端实现是 `system/libs/bsp/src/bsp_sd.c`（`bsp_sd_init()` / `bsp_sd_init_physical()`）
-   + `bsp_sdmmc.c`（Tegra234 **SDMMC1**，标准 SDHCI + Tegra vendor 寄存器，polled PIO，
-   25MHz、不做 UHS/1.8V tuning，注释写"足够跑 rootfs"，但**自述 hardware-unverified**）。
-   上板前可以先用 boot RAMFS profile 里已经有的 `@/drivers/orin.nano/sdprobe`（一次性：跑 SD init
-   序列并 dump sector 0，结果走 klog 打串口）确认控制器与卡能被认出来。
+- `make -C hardwares/nvidia/orin.nx/system x`（需要 3D 应用时按第 2 章构建并 `final`）+
+  `make -C .../system sd` 生成 `root_aarch64.img`（512MB ext3），
+  `make -C .../efi SELF_ROOT=0` 生成 `rootfs=auto` 的 initramfs。
+- rootfs 写入最后一个 MBR 分区，ESP 放置 loader、内核与 initramfs，UEFI 选择本地可移动
+  设备启动；串口判据见第 5 章。
+- 使用能在 USB2 根口路径上稳定枚举的 USB rootfs 介质。
 
 ---
 
@@ -152,7 +187,10 @@ sudo cp efi/initramfs.img  /mnt/efi/orin/INITRAMFS.IMG
 sync; sudo umount /dev/sda1
 ```
 
-loader 的**本地**候选（`efi/main.c:786-810`）按顺序是：
+若使用压缩版 `efi/initramfs.img.lz4`，复制为 `/mnt/efi/orin/INITRAMFS.IMG.LZ4`
+（loader 先试 `.LZ4`，再试 `INITRAMFS.IMG`；两者不要同时放）。
+
+loader 的**本地**候选（`efi/main.c` 的 `sfs_lz4_name()` / `path_name()`）按顺序是：
 
 - 内核：`\orin\KERNEL.BIN` → `\KERNEL.BIN` → `\EFI\BOOT\KERNEL.BIN`
 - ramfs：`\orin\INITRAMFS.IMG` → `\INITRAMFS.IMG` → `\EFI\BOOT\INITRAMFS.IMG`
@@ -166,13 +204,21 @@ README 的部署段（`README.md:121-131`）也是这个布局，并注明"loade
 ```bash
 sudo mkfs.ext3 -b 4096 -I 128 /dev/sda2
 sudo mount /dev/sda2 /mnt/system
+# 持久 rootfs 必须带这些空挂载目录（staged 树只有文件；make sd 会自动建）
+for d in boot dev tmp mnt proc sys home home/root home/misa; do
+  sudo mkdir -p /mnt/system/$d
+done
+sudo chmod 0777 /mnt/system/tmp /mnt/system/mnt
 sudo cp -rf system/build_aarch64/* /mnt/system/
 
 # 可选：离线模型
 sudo mkdir -p /mnt/system/models
-sudo cp $HOME/work/nfs-orin/{llama,model,g4}.gguf /mnt/system/models/
+sudo cp <models-dir>/{llama,model,g4}.gguf /mnt/system/models/
 sync; sudo umount /dev/sda2
 ```
+
+也可直接生成完整镜像：`make -C system x && make -C system sd`（`ROOTFS_MB` 默认 512，
+含上述空目录），然后把 `root_aarch64.img` `dd` 到 `/dev/sda2`。
 
 - ext3 必须 `-b 4096 -I 128`（256 字节 inode 会让 ext3 库出错）；`mke2fs` 那条 2038 警告属预期。
 - **rootfs 必须是最后一个起始 LBA 非零的 MBR 分区**：选择规则在共享库
@@ -188,11 +234,14 @@ sudo fdisk -l /dev/sda | tail -6
 sudo mount -o ro /dev/sda1 /mnt/efi; sudo mount -o ro /dev/sda2 /mnt/system
 sudo find /mnt/efi -type f | sort
 sudo mount -o loop,ro /mnt/efi/orin/INITRAMFS.IMG /mnt/img
-sudo grep -n '^rootfs' /mnt/img/etc/kernel/kernel.conf    # 必须是 auto（或 sd），不是 self
+sudo grep -n '^rootfs' /mnt/img/etc/kernel/kernel.conf    # sd/usb 等外部策略，不是 self
 e2ls -l /mnt/img:/sbin | grep -E 'sdfsd|switchroot'      # SD 后端要在
-e2ls -l /mnt/img:/drivers/orin.nano | grep -E 'gpud|sdprobe'
+e2ls -l /mnt/img:/drivers/orin.nano | grep -E 'gpud|ga10bd|sdprobe'
 sudo umount /mnt/img
 sudo head -3 /mnt/system/etc/init.rd                      # 持久化 profile 要在
+ls /mnt/system/drivers/orin.nano/{gpud,g2dd,ga10bd}      # GPU 加速守护要在
+ls /mnt/system/fs/nvidia/ga10b | head                    # GA10B 固件要在
+ls /mnt/system/apps/opengl/ocean                         # 3D 应用（按第 2 章构建）要在
 sudo sha256sum /mnt/efi/EFI/BOOT/BOOTAA64.EFI /mnt/efi/orin/{KERNEL.BIN,INITRAMFS.IMG}
 sudo umount /mnt/efi /mnt/system
 ```
@@ -220,10 +269,14 @@ kernel: init kernel event      ... [OK]
 kernel: loading init ... [ok]
 kernel: start cores ... 0 1 2 3 4 5
 
-init: rootfs selected=sd bootnet=0
+init: rootfs selected=<sd|usb> bootnet=0
 switchroot: bootfs pid=12 /boot
 [/dev/tty0] login:
 ```
+
+USB 持久 rootfs 会先出现 `[uefi] boot source=usb`、`usbhostd: msc claimed dev=...`、
+`sdfsd: usb rootfs partition lba=...` 与 `init: rootfs selected=usb bootnet=0`；SD rootfs
+对应 `selected=sd`。
 
 ### 5.2 判定
 
@@ -231,16 +284,18 @@ switchroot: bootfs pid=12 /boot
 |---|---|
 | `orin: gic boot-core=0 gicr=6/6` | GIC 亲和性完整；不满会打 `WARNING gicr affinity match incomplete`（MPIDR 表不匹配） |
 | 每个从核都有 `orin: PSCI CPU_ON core N … ok` | SMP 正常；缺哪个就是那个核起不来 |
-| `init: rootfs selected=sd bootnet=0` | SD rootfs 挂载成功（第 3 章没做对时这里会是 self / 没有这行） |
+| `init: rootfs selected=sd bootnet=0`（或 USB rootfs 的 `selected=usb`） | 外部 rootfs 挂载成功；只有所有后端失败时才会落到 rescue console |
 | `[/dev/tty0] login:` **只出现一次并等待输入** | 启动完成，串口输入可用 |
 | `gpud: resident GA10B service at /dev/gpu (bring-up on first open)` | GPU 服务常驻就绪 |
+| `orin g2d: VIC 2D path available` / `orin g3d: GA10B bring-up OK` | xwin profile 已启用 VIC 2D 与 GA10B 3D；缺 GPU 固件或未用 `x` profile 时回退 CPU |
 
-当前树**默认**（不做第 3 章）的行为是：boot RAMFS profile 跑完 → init 走 self-root 路径落到
-串口 rescue console，`uartd`/`sessiond`/`session` 只起一次，`root`/`root` 登录 J14 UART。
+当前树**默认** `rootfs = sd` / `SELF_ROOT = 0`：boot RAMFS profile 跑完后 init 选择外部 rootfs
+并 switchroot；没有可用持久 rootfs（或显式 `SELF_ROOT=1`）时才回退到 boot RAMFS 的串口 rescue
+console，`root`/`root` 登录调试串口。
 
 ---
 
-## 6. 跑 LLM
+## 6. 跑 3D 与 LLM 测试
 
 ### 6.1 GPU 服务
 
@@ -250,43 +305,133 @@ switchroot: bootfs pid=12 /boot
 日志：`gpud: client pid N opened (idx …)` / `released (idx …)` / `died, reclaiming session`。
 `devcmd /dev/gpu` 支持 `stat`、`pipeline on|off`、`memclk on|off`、`prof on|off|reset|dump`。
 
-### 6.2 模型来源
+### 6.2 3D 测试
+
+按第 2 章构建 3D 应用并执行 `final`/`sd` 后，rootfs 包含 `/apps/opengl/ocean/ocean` 等应用。
+启动到 xwin 桌面后，在 xterm（或板端 shell）中运行：
+
+```sh
+cd /apps/opengl/ocean
+./ocean fpslog
+```
+
+- 可选参数：`scale2`（1/2 分辨率渲染）、`nohud`（关闭 HUD）、`check`（冻结时间并打印固定
+  frame hash）、`fpsfile:<path>`（FPS 写入文件）。
+- 其他 3D 示例（按第 2 章构建全部 `3dapps` 后可用）：
+  `/apps/opengl/colorglass/colorglass fpslog`、
+  `/apps/opengl/teapot/teapot /tmp/teapot_fps 800 600`。
+- 判定：窗口 HUD 显示 `Renderer: GPU`，画面持续渲染；`fpslog` 每秒打印 `ocean: fps=N`；
+  串口/启动日志包含 `orin g2d: VIC 2D path available`、`gpud: client pid ... opened`、
+  `ga10b: pgl tile rasterizer ready`、`orin g3d: GA10B bring-up OK`。
+- 若 HUD 显示 `Renderer: CPU` 或日志为 `GA10B bring-up DECLINED`：检查 rootfs 是否含
+  `/fs/nvidia/ga10b` 固件、`/etc/init.rd` 是否为 xwin profile（`VIC2D_ENABLE=1`、
+  `GA10B_ENABLE=1`）、`/dev/g2d` 与 `/dev/gpu` 是否存在。
+- 加速边界：2D 由 VIC 承担大块 1:1 blit、90/180/270 旋转与 scan-out 推送，其余操作走 NEON；
+  3D 由 GA10B portablegl 编译路径承担可映射到预编译内核的三角形/RGBA8 程序，不支持的
+  shader/模式回落 CPU。
+
+完整 3D 应用实测结果（除注明外均为 3840x2160）：
+
+| 应用 | 实测结果 | 加速路径 |
+|---|---|---|
+| `opengl/ocean` | 20-22 FPS | GPU compute，符合 18-23 FPS 基线 |
+| `opengl/cube` | 317-341 FPS @640x480 | GPU，处于 234-401 FPS 基线范围 |
+| `opengl/teapot` | 112 FPS @640x480，64 FPS @800x600 | GPU |
+| `opengl/colorglass` | 23-24 FPS | GPU |
+| `opengl/macgl` | 26-28 FPS | GPU（`Renderer: GPU`） |
+| `opengl/grass` | 2 FPS | GPU shader；全屏重计算 |
+| `opengl/pixar` | 1 FPS | GPU shader；全屏重计算 |
+| `opengl/tuner` | 3-4.6 FPS | GPU（`Renderer: GPU`）；ray-march 重计算 |
+| `opengl/imgui_demo` | 117 FPS @640x480 | 正常运行 |
+| `opengl/3ddemo` | 520-585 FPS @640x480 | GPU（`interp_vs=0`），全部绘制在设备上 |
+| `opengl/matrix` | 60.9 FPS @4K | GPU（`gpu_draws=608`，`interp_vs=0`） |
+| `opengl/Fireworks` | 49.4 FPS @4K | GPU（`gpu_draws=514`，`interp_vs=0`） |
+| `opengl/bricks` | 229 FPS @608x400，18.8 FPS @4K | GPU compute；砖块命中表打包进 16x16 RGBA8 纹理 |
+| `opengl/rainwin` | 6 FPS @4K | GPU compute；冷启动编译约 3 s（`ga10b: MAP`，text 364592 字节） |
+| `vulkan/vkinfo` | 通过 | 识别到 EwokOS GPU (V3D)、Vulkan 1.3.0 |
+| `vulkan/vktest` | 90/90 API 检查通过，GPU compute PASS | GPU saxpy/matmul/math 约 0.14 ms/dispatch，CPU 约 84 ms |
+| `vulkan/vkteapot`、`vktuner` | GPU | vkteapot 97-191 FPS；vktuner 1.8-2.3 FPS @4K（`renderer=GPU`） |
+| `vulkan/vkfonts`、`vkmatrix`、`vkolddisp` | GPU | vkfonts/vkolddisp GPU 内核；vkmatrix 通过 compute 探测（GPU rain + HUD） |
+
+`EWOK_VULKAN_CPU=1` 仍可强制回退 CPU Vulkan 后端。
+
+### 6.3 模型来源
 
 - **NFS**（`nfsfsd` 二进制已打进 initramfs，但**没有任何 profile 起它**，要手工起）：
 
   ```sh
-  /bin/ipcserv /drivers/nfsfsd /mnt/nfs 192.168.8.1:/Users/tony/work/nfs-orin
+  /bin/ipcserv /drivers/nfsfsd /mnt/nfs <host-ip>:/path/to/nfs-orin
   cd /mnt/nfs
   ```
 
 - **卡上离线**：`/models/*.gguf`（第 4.2 步拷进去的）以及 `/models/ops.cubin`（系统构建安装）。
 
-### 6.3 命令
+### 6.4 LLM 测试
+
+1. 构建并写入 rootfs（在仓库根目录执行；Orin NX 将 `orin.nano` 换成 `orin.nx`）：
+
+```sh
+make -C projects/llm HW=orin.nano ARCH=aarch64
+make -C hardwares/nvidia/orin.nano/system final HW=orin.nano ARCH=aarch64
+make -C hardwares/nvidia/orin.nano/system sd HW=orin.nano ARCH=aarch64
+```
+
+2. 板端检查文件与 GPU 后端：
+
+```sh
+ls -l /bin/llm /models/ops.cubin /models/llama.gguf
+/bin/llm --selftest /models/ops.cubin
+```
+
+`--selftest` 应输出 `selftest: N passed, 0 failed`；`--gen` 启动时应看到
+`llm: device 0: Orin Nano (GA10B)`（缺 GPU 固件或 cubin 不匹配时会退回 KUDA CPU/sim）。
+
+3. 运行单轮生成（模型放在 `/models`，或按 6.3 挂 NFS）：
 
 ```sh
 export LLM_PB=8            # prefill 批大小，默认 8
 export LLM_Q4F=2           # 只对 Gemma
-/bin/llm --gen /mnt/nfs/llama.gguf --cubin /models/ops.cubin \
+/bin/llm --gen /models/llama.gguf --cubin /models/ops.cubin \
   --ctx 512 --ignore-eos --tokens 96 \
   --prompt "Explain in one paragraph why the sky appears blue during the day."
 ```
 
+- 正常输出：生成文本 + `[N prompt tok, M gen tok, prefill ... ms, decode ... ms (... tok/s), finish=...]`；
+  串口日志出现 `gpud: client pid ... opened`。
+- 性能/自检：`/bin/llm --bench /models/model.gguf --cubin /models/ops.cubin --ctx 2048 --pp 128 --tg 16`
+  输出 prefill/decode tok/s；交互模式 `/bin/llm /models/llama.gguf --cubin /models/ops.cubin --ctx 2048`
+  用 `exit`/`quit` 退出。
 - cubin 由系统构建装进 rootfs 的 `/models/ops.cubin`（取自 `projects/kuda/cubin`）；
   引导镜像自己那份仍在 `/fs/kuda`。
 - **板端 shell 没有 `unset`**，而且 `export X=`（空串）会让引擎 `atoi("")==0` → 静默把配置改错；
-  每轮必须**显式**设成目标值。
-- 其它旋钮：`LLM_MX`（0=强制回落单列）、`LLM_MXCHECK=1`（板上核自检）、
-  `KUDA_GEMV_WARPS`（上限已放宽到 2048，实测 2048 无益，默认 1024）。
-- 交互模式：`/bin/llm /mnt/nfs/llama.gguf --cubin /models/ops.cubin --ctx 2048`
-  （`ctx` 必须 ≥ prompt + `--tokens`，交互默认 `--tokens 512`）。
-- 发长命令前（若走 Pico 串口桥）：`pico_gpio {"action":"set","tx_delay_us":20000}`，再用
-  `echo READY_MARKER` 确认完整回显；**截断是静默的**，板端只会报 `not found`。
+  每轮必须**显式**设成目标值。其他旋钮：`LLM_MX`（0=强制回落单列）、
+  `LLM_MXCHECK=1`（板上核自检）、`KUDA_GEMV_WARPS`（默认 1024）。
+- 发送长命令前先确认串口链路能完整回显；截断时板端只会报 `not found`。
 
 ---
 
 ## 7. 预期结果
 
-本板在批量多 x prefill GEMM 之后的实测，按每 token 归一。
+### 7.0 最终三模型基准与带宽上限
+
+使用最终 `llm` 与 nvcc `ops.cubin`，在本板运行
+`--bench <model> --cubin <cubin> --ctx 2048 --pp 128 --tg 16` 的实测结果：
+
+| 模型 | pp128 tok/s | tg15 tok/s | 每 token 有效权重 | 有效 decode 带宽 | 占 102.4 GB/s roofline |
+|---|---:|---:|---:|---:|---:|
+| Llama-3.2-1B | 282.27 | 101.93 | 0.745 GiB | 81.5 GB/s | 79.6% |
+| Qwen3-4B | 90.68 | 30.65 | 2.320 GiB | 76.4 GB/s | 74.6% |
+| Gemma-4-E4B | 64.91 | 23.06 | 2.816 GiB | 69.7 GB/s | 68.1% |
+
+- `tg15` 为短上下文 decode 结果；同一最终产物在 1000-token 长上下文下的结果约为
+  99.2 / 29.5 / 21.5 tok/s，无性能回退。
+- 有效权重包含全部 transformer 权重与绑定的输出投影；Gemma 的 1.8 GiB 逐层 embedding 表
+  只按每 token 读取一行（7392 B）计入，不按整表计算。
+- decode 明显受带宽限制但未达到 roofline：实测有效带宽为 102.4 GB/s HBM roofline 的
+  68-80%（约 97 GB/s 单核实测上限的 72-84%）。Llama 最接近，Qwen 与 Gemma 仍有较大差距，
+  主要来自 attention、norm/PLE 与 kernel launch 开销。
+
+下面按场景统计的表为早期多 x prefill 基线，保留用于场景定义；当前最终基准以 §7.0 为准。
 
 | 模型 | 场景 | prompt tok | prefill tok/s | decode tok/s |
 |---|---|---|---|---|
@@ -406,16 +551,15 @@ gemv q6k 64、add/mul/silu 64、attention 64、rope 56、emb row 24、lm_head 1�
 
 ## 8. 产物、备份与验证状态
 
-| 项 | 状态 | 依据 |
+| 项 | 状态 | 说明 |
 |---|---|---|
-| 构建链（kernel / system / efi / cubin / llm） | ✅ 已验证 | README 构建段 + `build_cubins.sh`；README 自述"Verified (build-only, no Orin hardware attached)"（`README.md:144-176`） |
-| loader 本地路径候选 | ✅ 源码确认 | `efi/main.c:786-810`；README 部署段一致 |
-| SD 后端存在且打进 initramfs | ✅ 源码确认 | `efi/Makefile:46,225`（`sbin/sdfsd`）、`bsp_sd.c` + `bsp_sdmmc.c` |
-| SD 控制器能被认出 | ⏳ 待验证 | `sdprobe` 一行已在 boot RAMFS profile；`bsp_sdmmc.c` 自述 hardware-unverified |
-| **SD rootfs 启用 + switchroot** | ⏳ **待验证** | 需按第 3 章改 4 处；当前树默认 `rootfs = self` 且无 `/etc/init.rd` |
-| 持久化 profile（`/etc/init.rd`） | ⏳ 待验证 | 树里没有，需自备（第 3 章给了最小版） |
-| GPU 服务与 cubin 跑通 | ✅ 历史上板验证 | `gpud` 日志与第 7 章的实测数据（PXE 时代） |
-| SD 上的三模型速度 | ⏳ 未测 | 第 7 章数字来自 PXE/NFS 路径；SD 上未复测 |
+| 构建链（kernel / system / efi / cubin / llm） | ✅ 已交付 | 按第 1–2 章构建 |
+| loader 本地路径候选 | ✅ 已交付 | `efi/main.c` 的 `sfs_lz4_name()` / `path_name()` |
+| SD 后端 | ✅ 已交付 | `sbin/sdfsd` 已打进 initramfs，后端为 `bsp_sd.c` + `bsp_sdmmc.c` |
+| 外部 rootfs 启用 + switchroot | ✅ 已交付 | 默认 `rootfs = sd` / `SELF_ROOT = 0`；Orin NX 构建默认 `rootfs = auto`（SD 槽 / USB 读卡器均可启动） |
+| 持久化 profile（`/etc/init.rd`） | ✅ 已交付 | `system/etc/{basic,gui,xwin}/init.rd` 由 `make basic|gui|x` 拷入 rootfs |
+| GPU 服务与 cubin | ✅ 已交付 | `gpud` 常驻，cubin 从 `/models/ops.cubin` 加载 |
+| 三模型基准 | ✅ 已记录 | 见第 7 章 |
 
 备份与产物：重编前先整目录备份 `hardwares/nvidia/orin.nano/{kernel,system,efi}` 的构建输出；
 GPU 固件在 `GPU_FW_DIR`（**不在 git**），cubin 在 `projects/kuda/cubin`（仓库里有已提交件，
@@ -1092,7 +1236,7 @@ stall 降了 33%。H1 产物 md5 `ae4c45a93b1abe46d3bb3aa787b33acb`，opseq 同�
 （74 字符 `ls` 可用、90/118/140 字符 llm 命令报 `'<整条命令>' not found`，
 整机复位也救不回来）。**真因是复位后只挂了 /nvme、没挂 /mnt**，
 `/mnt/bin/llm` 不存在，而 EwokOS shell 对找不到的可执行文件会把**整条命令**
-加引号回显。补挂 `/bin/ipcserv /drivers/nfsfsd /mnt 192.168.8.1:/` 后同一条
+加引号回显。补挂 `/bin/ipcserv /drivers/nfsfsd /mnt <host-ip>:/` 后同一条
 140 字符命令立即正常执行。**判据：先 `ls /mnt/bin/llm` 确认文件在，再判串口。**
 （板上也没有 `ln`，`ln -s` 静默失败；`cp` 大文件会长时间占住前台。）
 
@@ -1354,9 +1498,9 @@ q4k `gprs=64`）。折叠与批量两套实现均已从树中移除，不留死�
 + NIR intrinsic + IMMA 编码与 fragment 布局。融合核（`gemv_an.cu` 等）
 没有 `KUDACC_PORTABLE` 分支，绕不过去。
 
-#### 8.2.13 参考 ~/work/nvcc 得到的 IMMA 完整编码规格（已用 nvcc 实际产物逐位验证）
+#### 8.2.13 参考 CUDA 语料得到的 IMMA 完整编码规格（已用 nvcc 实际产物逐位验证）
 
-`~/work/nvcc` 是 PTX/SASS 对齐研究语料（`impl/ptxalign.py`、`ref/sass-spec`、
+一份 PTX/SASS 对齐研究语料包含 `impl/ptxalign.py`、`ref/sass-spec`、
 `ref/cicc-ir`、`docs/nvidia/parallel-thread-execution`）。本轮从中取到并**用
 nvcc 自己的 `ops.cubin` 逐位核对**了 IMMA 规格，把"需要 IMMA"从模糊阻塞项
 变成可实施的编码任务。
@@ -1492,20 +1636,14 @@ nvcc 用 delay=8/yld=1）；⑤去掉 `-DKUDACC_PORTABLE` 注入
 关键实验：**用 nvcc 编译同一份 portable 标量算法**（`-DKUDACC_PORTABLE`），
 与 kudacc 的产物对比——算法完全相同，只差编译器。
 
-**工具链落地（此前以为不可用，实测可用）**：`~/work/nvcc/ref/cuda-root-13.5-sbsa`
-是一套**完整的 CUDA 13.5.37 sbsa 工具链**（nvcc/cudafe++/ptxas/nvlink/nvvm/include/crt），
-在 OrbStack debian VM（aarch64）里**原生可执行**：
+**工具链**：使用一套可原生执行的 aarch64 CUDA 13.5.37 sbsa 工具链
+（nvcc/cudafe++/ptxas/nvlink/nvvm/include/crt）：
 
 ```
-orb -m debian bash -c '/mnt/mac/Users/tony/work/nvcc/ref/cuda-root-13.5-sbsa/bin/nvcc \
-    -arch=sm_87 -cubin -DKUDACC_PORTABLE -o <out> projects/kuda/scripts/ops_all.cu'
+nvcc -arch=sm_87 -cubin -DKUDACC_PORTABLE -o <out> projects/kuda/scripts/ops_all.cu
 ```
 
-VM 初始**没有任何宿主编译器**，nvcc 报 `Failed to preprocess host compiler properties`；
-它按 **C++** 探测宿主编译器，所以 `gcc` 不够、必须 `g++`
-（`sudo apt-get install -y --no-install-recommends gcc g++ libc6-dev`，VM 内 sudo 免密）。
-`projects/kuda/scripts/build_cubins.sh` 里写的 `~/kuda-nvcc-full/...` 路径**在当前 VM 中不存在**，
-不要照抄；用语料里的 cuda-root 即可。
+nvcc 按 **C++** 探测宿主编译器，因此环境中需要可用的 `g++` 与 C 开发头文件。
 
 **同算法、同源码的静态对比（q4k_gemv，实测）**：
 
@@ -1945,7 +2083,7 @@ kudacc 4 条 STS 与 4 条 LDS **全部 guard=7**，nvcc 同位置是带谓词�
 block=64、grid=1、`in[i]=1.0f`，只做 `sm_block_reduce` 的等价流程，
 最后 `out[tid]=red[0]`。**正确值应为 64.0（0x42800000）全部 64 个元素。**
 
-nvcc 对照档用 VM 内 CUDA 13.5 sbsa nvcc `-arch=sm_87 -cubin` 现编。上板实测：
+nvcc 对照档用 aarch64 参考环境中的 CUDA 13.5 sbsa nvcc `-arch=sm_87 -cubin` 现编。上板实测：
 
 ```
 A(nvcc): 42800000 42800000 42800000 42800000 42800000 42800000 42800000 42800000
@@ -2095,7 +2233,7 @@ bool straight_exit =
 - **IMMA 探针改用预留窗口后仍 bit-exact**：`mma_test OK (bit-exact)`，
   产物 md5 `fcd060b10861df6e5d9822d5d8b55ec3`（窗口从 max_reg 之上改为低位预留，故 md5 变化）。
   编码器单测仍 8/8。
-- **nvcc 对照的 IMMA 条数**（VM 内 CUDA 13.5 `-arch=sm_87 -cubin`，不带 PORTABLE）：
+- **nvcc 对照的 IMMA 条数**（aarch64 参考环境中的 CUDA 13.5 `-arch=sm_87 -cubin`，不带 PORTABLE）：
   `q4k_gemv` 8 条、`q4k_gemv3` 8 条、`q4k_gemvr` 8 条、`q4k_gemv3r` 8 条、
   `q4k_gemv2r` 16、`q4k_gemvc3r` 24、`q4k_gemvc6r` 48、`q4k_gemvc7r` 56、`q4k_gemvc8r` 64。
   **kudacc 的 `q4k_gemv3` 同为 8 条，条数对齐**；`q4k_gemv` 为 0 条（GLSL 里有 8 次调用但被 NIR 优化掉），待查。
@@ -2288,7 +2426,7 @@ q6k 从 5 核 234 IMMA 升到 **9 核 270 IMMA**（base q6k_gemv 等 4 核补齐
 
 **逐核 IMMA 条数与 nvcc 完整产物对照（宿主静态实测）**
 
-用 VM 内 CUDA 13.5 `-arch=sm_87 -cubin` 现编 `ops_all.cu` 作参考：
+用 aarch64 参考环境中的 CUDA 13.5 `-arch=sm_87 -cubin` 现编 `ops_all.cu` 作参考：
 
 | | 核数 | IMMA 总数 |
 |---|---|---|
@@ -2940,7 +3078,7 @@ lowering** 问题；acc 只是让它表现为错值而非挂死。
 现有 SEL 三元快路径只覆盖单 phi 的三目，覆盖不到 helper 的多语句分支；
 本轮的 P6 谓词化 store 只挡 store、不挡执行，也不足以消除这些 BSSY。
 复现件已就位：`projects/kuda/tests/opseq/accprobe.cu` + opseq 的 `accprobe` 模式，
-产物 `/Users/tony/work/nfs-llm-test/kudacc/accprobe_{nv,kd}.cubin`，
+产物 `<artifacts-dir>/accprobe_{nv,kd}.cubin`，
 跑法 `opseq /mnt/kudacc/accprobe_kd.cubin accprobe`（单模块，无需 A/B 双件）。
 改一版只需重编探针 cubin（秒级），不必重编 71 核全量产物。
 
@@ -3460,7 +3598,7 @@ SSBO 提升只是让 rope_an 核走得更深从而暴露这个既有缺陷。已
 修复后 SSBO=12/16 均得 sidecar 81。另查明前端必须**同时抬三个上限**：
 链接期检查用 `Program[Stage].MaxShaderStorageBlocks` 与 `MaxCombinedShaderStorageBlocks`，
 只改 MaxShaderStorageBufferBindings 无效；已在 profile 入口三者同抬，交付配置 74→78 发射。
-**后续已落地**：用 VM 内 sbsa nvcc 13.5.37 以同一份源码 + 交付宏重编参考档
+**后续已落地**：用 aarch64 参考环境中的 sbsa nvcc 13.5.37 以同一份源码 + 交付宏重编参考档
 `ops_nvten.cubin`（85 核，含 4 个 rope_an），并给 opseq 补了 4 个 A/B 用例
 （`rope_an_case`，注意 W2 在 q4q6k 变体里是 3360 B/块而非 2304）。实测这 4 核
 **不是布局错而是有界 ULP 残差**：maxULP≤128、maxrel≤1.17e-05、nbig(>1e-5)≤1，
@@ -3768,7 +3906,7 @@ q4q6k_gemv3r_rope 118 vs 78、q6k_gemv3r 128 vs 74；**q4k_ffn_an 距 3 blocks
 源码层拆趟已证无效（编译器会重新一起提前发射），故**必须在后端调度/分配层做**。
 
 **P5 整数 SSBO 原子操作已落地并真机逐位验收（2026-12-15）**。此前 ATOMG 发射但板端
-写不落地，被登记为 `decline:atomics`。查 `~/work/nvcc/ref/sass-spec/sm_87_instructions.txt`
+写不落地，被登记为 `decline:atomics`。查语料的 `ref/sass-spec/sm_87_instructions.txt`
 的 ENCODING 段发现 `nv_sass.c nv_atomg` 有**三处位域错值**：① opcode 写 0x9A8，
 规范 `ATOMG = 0b1110101000` 应为 **0x3A8**；② 把 .E 写进 [76:77]，而 **[73:77] 是 sz
 字段**（U32=0），.E 只在 bit72；③ 把 addr64 写进 bit91，而 **bit91 属 opcode 最高位**，
@@ -7029,6 +7167,7 @@ opseq 87 OK / 6 既有 FAIL / 7 SKIP、`dialog text same`、q6k 静态 stall 703
 | 静态指令数 | 标量回退短路，-43..-60% | 中性 |
 | 寄存器数 | 多种变体（见上） | 中性 |
 | 发射几何 | warp 上限 128/64/32、block 192/256/512 | 只随总 warp 数走 |
+| 提高 warp 上限 | KUDA_GEMV_WARPS 512 / 1024 | 52.65/48.73 与 52.55/48.67——中性 |
 | scoreboard drain | 去掉 store/LDS drain | 零个核变化 |
 
 每 lane 字节相同、shared 封顶处 occupancy 相同、发射次数相同。
@@ -7438,6 +7577,1442 @@ CUDA 里对指针做三元运算，留下的地址就是 SEL，而 `off_align_bi
 或运行期 SSBO 基址选择；在算子源码里把循环三份化会超出
 `q4q6k_gemv3r_rope` 的 16384 条汇编器上限。
 
+### 8.114 产物差距复核与分层优化方向（2026-12-16，修订）
+
+**本轮只做静态分析，没有重新上板。** `c8c09f97` 记录的 repeat 55.34 → 58.10 tok/s
+是历史实测；nvcc 98.44 来自另一轮，不能据此宣称当前配对差距为 1.69×。
+固定产物对如下，避免把旧的 ops-check 产物混入：
+
+| 产物 | 字节数 | MD5 |
+|---|---:|---|
+| `/tmp/kudacc_v3.cubin` | 2489680 | `cdc714aa2ff7f3f167b8623914fd928e` |
+| `.tmp-sass/nvcc_v3.cubin` | 2001056 | `11bd83147af6e9a863dae791ac7dbbce` |
+
+两侧分别有 83 / 87 个核，必须比较共同的 83 个核：148628 / 108304 条静态指令，
+即 **1.372×**，不是混用核集合得到的 1.30×。静态数包含冷分支，不能代替动态执行成本。
+寄存器声明按驱动实际读取的 `.text` 节 `sh_info` 核对，与 `EIATTR_REGCOUNT` 一致。
+
+| 核 | kudacc 指令 | nvcc 指令 | kudacc 声明 GPR | nvcc 声明 GPR |
+|---|---:|---:|---:|---:|
+| `q4k_ffn_an` | 1400 | 1528 | 88 | 60 |
+| `q4k_gemvr` | 1119 | 1216 | 96 | 60 |
+| `q6k_gemvr` | 1480 | 1240 | 112 | 80 |
+| `q4k_gemv3r_rope_an` | 3694 | 3208 | 112 | 52 |
+| `q4k_gemv` | 1446 | 1544 | 104 | 51 |
+| `q4k_gemv3` | 2926 | 2856 | 120 | 57 |
+| `q4k_gemvc8r` | 5465 | 2496 | 144 | 105 |
+
+**撤回旧版的活跃集与单一根因结论。** `.tmp-sass/live.py` 把 load 目的寄存器误当地址基址，
+漏算 IMMA 隐式寄存器组、store 的首个源和谓词写入语义；分支目标是指令索引，地址表却用字节地址。
+因此 37 对 47 等活跃峰值、1.65× 分配浪费和“十三次尝试都攻错活跃集”均无效。
+物理寄存器跨多次定义的首末出现位置，也不能作为单个值的活跃区间。脚本已停用。
+
+以下代码事实仍成立，但不自动说明收益：
+
+- 地址缓存对在 `assign_registers` 之后从 `max_reg` 顶部分配；当前 FFN 的八槽为 R64–R79。
+  IMMA 的 R60 目的操作数隐含 R60–R63，不能把 R60 当成分配器带的终点。
+  地址对参与统一分配值得研究，但尚未证明能省掉全部 16 个寄存器。
+- `llm.c:3114–3118` 在 `warps=128` 时发射 grid=8、block=512；较小 FF 可以选择 block=256，
+  并非所有尺寸都最多八块。对于八块的形状，不能把单 SM 的 1→2 块资源上限当成全 GPU 占用率翻倍。
+- `ga10b_model.c:28,47–48` 的 48 KiB 是默认每块限制，模型的每 SM 上限是 164 KiB，
+  且文件明确标为尚未硬件确认。不能继续用 48 KiB/SM 排除其他核的占用率差。
+  `q6k_gemvr` 两侧 shared 是 41480 / 41488 B，也不是逐字节相同。
+- `llm.c:2828` 的 `an_ok()` 要求 `!prof_on`，`launch1d()` 还在 profile 下逐核同步；
+  **`--prof` 会改变融合路径，不仅改变计时开销**，不能据旧 profile 给生产融合核排权重。
+
+**其他优化方向与前置约束：**
+
+1. **指令语义与依赖先补齐。** `nv_backend.c:4614–4620` 的 IMMA 最多枚举十个源寄存器，
+   而 `4670` 的数组只有八项；非零 C 路径存在越界风险，当前零 C 的 FFN 不触发这一上限。
+   `nv_sass.c:1190–1195` 重排仅检查 RAW/WAR，缺少 GPR 与谓词的 WAW；最终 scoreboard 的
+   宽结果跟踪也只覆盖至两个寄存器。它们是正确性前置问题，不是已证实的性能归因。
+2. **I2FP 指令选择。** FFN 两侧都是 13 个整数转 float，kudacc 发 I2F，nvcc 发 I2FP；
+   `nv_backend.c:969–974` 一律走 `ct_mio()`。先单独验证 S32/U32→F32 的 RN 语义、边界值与
+   GA10B 依赖延迟，再比较热循环时间；不能直接照搬 nvcc 的单条 delay 字段。
+3. **IMMA 等待区间填充。** 当前每条 IMMA 后固定五条 delay=15 的 NOP，连同本条 delay=7
+   提供 82 周期间隔；IMMA 与 NOP 又是局部调度边界。先保持已验证的依赖间隔，把独立计算或
+   独立 IMMA 放入空隙，再研究末次使用 A 与 D 的组内合并；不要直接缩短延迟。
+   `nv_schedule_runs` 的 96 是整段准入上限，不是滑动窗口，简单改这个数字并非完整调度方案。
+4. **只消除纯谓词用途的布尔掩码。** FFN 的 SEL 为 46 / 2，其中 kudacc 有 24 条物化 0/~0。
+   `emit_icmp()` 无条件物化，尽管后续条件可能复用谓词。仅对同块、全部消费者为条件且谓词未被
+   覆盖的值考虑省略；不能重复已失败的全局掩码删除，整数运算消费者必须保留。
+5. **prefill 的 full-tile 特化。** `q4k_gemv.cu:719–746` 的 `j/(ns*8)`、`e/ns`、
+   `e/(ns*16)` 位于 tensor 路径。把完整 SEG 块与尾块的循环分开，使完整块除数成为常量，
+   尾块保留通用语义；纯值 `bcsel` 的双求值不能作为快慢路径隔离。
+   当前 c8r 的 292 条 I2F 中有 272 条位于标准 block=256 跳过的标量分支，不能按全核差值预估收益。
+6. **运行时资源策略单独验证。** `qmd.c:166–175` 的 shared carveout target 仅按 warp 上限估算
+   驻留块数，未考虑寄存器和 grid；可能请求超过实际并发所需的 shared，影响 L1 分配。
+   先核实真实拓扑及硬件行为，再测试寄存器感知的策略，不能把模型上限当成实测。
+
+**整体顺序：** 可信生产路径计时和完整机器操作数语义 → 正确性修复 → 独立的 I2FP/谓词/full-tile
+实验 → 保守的 IMMA 等待填充 → 地址对与 IMMA 组的统一分配 → 按模型和阶段调整 launch/carveout。
+共同基础应是渐进引入的机器指令元数据，覆盖隐式组、谓词、内存副作用及 RAW/WAR/WAW，
+供分配、重排和 scoreboard 共用，而不是重写整条编译链或继续增加互不一致的二进制猜测。
+
+每次只改一个变量，同源同宏构建并固定产物；保持生产融合和队列行为，分开测 decode 与 prefill。
+沿用已校准的 kernel clock 做局部定位，不重做被宿主开销淹没的 launch 循环计时。
+验收包含独立参考数值、非确定性检查、opseq 原有失败身份不变、dialog/长跑及同期交替 A/B 的
+无 `--prof` 端到端结果。静态少指令、少寄存器或少 NOP 都不是保留改动的充分理由；本轮不承诺加速比。
+
+### 8.115 依赖模型与 I2FP 的板端 A/B（2026-12-16）
+
+**方法。** 各臂同源同宏（`KUDACC_TENSOR=1 KUDACC_DIV_SHFL=1`，tensor 核名单），基线臂重编后与既有基准产物
+md5 逐字节相同（`cdc714aa…`）。每次测量前先长复位、重新挂 `/nvme` 与 `/mnt`、
+**热换到 `/mnt/bin/gpud`**、板端回读 md5 校验后才运行；tok/s 每轮反转臂顺序以抵消漂移，不加 `--prof`。
+
+| 臂 | 内容 |
+|---|---|
+| `BASE` | 已提交后端（= 既有基准产物） |
+| `P0` | 统一操作数解码器 `nv_insn_sets`（重排/重定时/scoreboard 共用） |
+| `P1` | 只做加法：IMMA 源容量、IMMA 与 `.128` 目的宽度、重排补 WAW |
+| `NEW1` | P1 + I2FP |
+
+**统一操作数模型被证伪。** `P0` 的 opseq 从 88 OK / 5 FAIL 掉到 **82 OK / 11 FAIL**，新增 6 个失败全在行核家族
+（`q4k_row`、`q4k_row_k512`、`q4k_row_s32`、`q4k_row_s63`、`q4k_row_s10`、`q6k_row`，均为
+`B(kudacc) FAILS host reference`）。按名字过滤只跑行核做定向二分，四个变体各回退一处收窄：
+
+| 变体 | 回退的那一处 | 行核结果 |
+|---|---|---|
+| `VA` | 谓词源读取恢复为所有操作码 | 2 OK / 6 FAIL |
+| `VB` | ALU 空操作数槽恢复为按 form 读取 | 2 OK / 6 FAIL |
+| `VC` | 内存/控制类指令恢复读通用槽位 | **8 OK / 0 FAIL** |
+| `VD` | 加载目的宽度恢复为保守的 `dst+1` | 未取到报告（日志轮转） |
+
+即**硬件确实会读内存/控制类指令的通用槽位**，“空槽编码为 0 ＝ 硬件不读”的假设不成立；
+谓词读取、ALU 空槽、加载目的宽度三处收窄对行核无影响，但那属于未验证的收窄，一并放弃。
+
+**落地的是 P1。** 与基线相比只有 884 条指令字不同（行核分别 3 条与 0 条），等待位净增 783、仅减少 94，
+每个核的寄存器声明不变。验证：opseq 88 OK / 5 FAIL / 7 SKIP，失败与跳过的**身份**与基线逐项相同
+（5 FAIL：`idx_scores`、`q4k_gemv3r_rope_an` 与 `_2560`、`q4q6k_gemv3r_rope_an` 与 `_2560`）；dialog 6 轮两遍
+`text same`。
+
+**吞吐（同口径，三轮，每次复位；引导镜像已含新 gpud，无需手工热换）。**
+
+| 臂 | 三轮 tok/s | 均值 | 范围 |
+|---|---|---:|---|
+| nvcc 参考（`11bd8314…`） | 97.37 / 97.28 / 97.38 | **97.34** | 97.28–97.38 |
+| `BASE` | 59.72 / 59.55 / 59.55 | 59.61 | 59.55–59.72 |
+| `P1` | 59.71 / 59.65 / 59.60 | 59.65 | 59.60–59.71 |
+| `NEW1` | 60.04 / 60.05 / 60.04 | **60.04** | 60.04–60.05 |
+
+- **nvcc / kudacc = 1.63×**；`BASE` 59.61 与历史交付档 59.55 吻合，口径已对齐。
+- `P1` 相对 `BASE` **+0.08%**，中性，符合“只做加法”的预期。
+- `NEW1` 相对 `P1` **+0.65%**，三轮区间**完全不重叠**（`P1` 最高 59.71 < `NEW1` 最低 60.04）。
+
+**I2FP 结论修正。** 早先在旧 gpud 下测得的中性/负值全部作废；在正确配置下 I2FP 是可复现的小幅正收益
+（**三轮 +0.65%，区间不重叠**；两轮热换口径曾测到 +0.96%，以三轮为准）。编码器与 nvcc 产物中 11 个寄存器源
+I2FP 原始字逐位一致，后端对 GPR 源改发 I2FP（无屏障、整数管道；立即数/cbuf 源仍走 I2F）。
+**已收入工作区**，并在换驱动后重新过闸：opseq 88 OK / 5 FAIL / 7 SKIP（失败与跳过身份与基线一致）、
+dialog `text same`，板端回读 md5 `5524316e…`。
+
+**测量纪律（本轮最重要的教训）：复位后自启的 gpud 是旧版。**
+
+| gpud | 大小 | 日期 | md5 | QMD 打印 | 同一 nvcc 产物吞吐 |
+|---|---:|---|---|---|---:|
+| rootfs `/drivers/orin.nano/gpud`（复位后自启） | 263,192 | 12-14 | `9b04aa9e…` | 无门限，一次 32 tok 运行 58 行 | 71.39 |
+| NFS `/mnt/bin/gpud` | 267,624 | 12-15 | `14abc082…` | 有采样门限，同一运行 8 行 | **95.30** |
+
+旧 gpud 没有 QMD 打印门限，串口洪水拖慢每次发射；热换（`killall gpud` 后 `/bin/ipcserv /mnt/bin/gpud /dev/gpu`）
+后同一产物同一用例从 71.39 回到 95.30。已逐项排除的其它嫌疑：产物 md5、模型（`Llama-3.2-1B-Instruct`、
+147 tensors、0.74 GiB）、用例参数（ctx 512+tokens 32 与 ctx 2048+tokens 64 读数一致）、`--ignore-eos`、
+冷/热启动（同一电源周期连续三次 71.75 / 72.06 / 69.83）、电源模式与降频（GPUSYS/GPC0 均 1.02 GHz 且今天全天一致，
+CPU 45.4°C / GPU 47.6°C / SOC ~45°C，thermtrip 105°C）、引擎二进制（12-14 的 `llm_old` 测同一产物得 70.96，
+与当前引擎 71.39 一致）。**任何用旧 gpud 测得的吞吐都不能与历史数据互比。**
+
+**引导镜像已更新（2026-12-16）。** 用 `debugfs` 把 `/drivers/orin.nano/gpud` 换成 12-15 版本后重新打包
+（`OLZ4` 容器，解包→改→`mklz4.py` 压缩，往返校验逐字节一致），同时替换启动介质根级与 `orin/` 子目录两份
+`INITRAMFS.IMG.LZ4`（网络启动实际服务的是根级那份），旧镜像保留备份。
+完整复位后板端 `md5sum /drivers/orin.nano/gpud` 为 `14abc082…`，此后每次复位自动起新版 gpud，
+基准脚本不再需要手工热换。构建树 `build_aarch64/drivers/orin.nano/gpud` 也已同步，避免重打镜像时回退。
+
+**方法论要点（都已在本轮踩到并修好）：**
+
+- 等待模式里的 `not found` 会匹配到引导固件打印（`MB1 BCT` / `vrmon`），必须限定到真正执行命令的步骤。
+- 板端模型实际名为 `/nvme/models/llama.gguf`，旧脚本里的 `Llama-3.2-1B-Instruct-Q4_K_M.gguf` 不存在，
+  会报 `cannot parse GGUF`。
+- opseq 报告若只保留末尾若干行，会丢掉 FAIL/SKIP 名单而无法比对**身份**；必须输出完整名单。
+- 串口缓存日志会轮转，报告窗口的字节偏移必须与等待循环一样夹紧，否则整段报告为空。
+
+### 8.116 按占比的逐核差距分解（2026-12-16，新 gpud 下重测）
+
+**口径。** 两侧各一次完整复位后跑同一用例（prompt Count、32 tok、ctx 512、ignore-eos、不带 `--prof`
+以保留融合路径），用 gpud 自身的时间戳统计（`devcmd /dev/gpu prof reset|on` → 运行 → `prof dump`），
+**成本按“最小时间 × 调用次数”**，不用 avg/total——后者把排队与串口等待摊进核里。两侧同为 3244 次发射、
+同样的 19 个核（没有单侧独有的核），时间戳错误 0。
+
+| 口径 | nvcc | kudacc | 比值 |
+|---|---:|---:|---:|
+| min × 调用次数合计 | 233.7 ms | 425.1 ms | **1.82×** |
+| 批次 span（queued ns） | 393.3 ms | 677.4 ms | 1.72× |
+| 端到端 decode | 97.34 tok/s | 59.61 tok/s | 1.63× |
+
+**差距集中度：前 1 个核占 41.6%，前 4 个占 73.3%，前 7 个占 92.1%，其余 12 个核合计只有 7.9%。**
+
+| 核 | 调用 | nv min us | kd min us | 倍数 | 差距 ms | 占比 |
+|---|---:|---:|---:|---:|---:|---:|
+| `q4k_ffn_an` | 512 | 208.9 | 364.5 | 1.75 | 79.7 | **41.6%** |
+| `q4k_gemv3r_rope_an` | 256 | 57.3 | 139.3 | 2.43 | 21.0 | 11.0% |
+| `q4q6k_gemv3r_rope_an` | 224 | 67.6 | 156.7 | 2.32 | 20.0 | 10.4% |
+| `q6k_gemvr` | 288 | 157.7 | 226.3 | 1.44 | 19.8 | 10.3% |
+| `attention_decode_gqa3` | 672 | 9.2 | 28.7 | 3.11 | 13.1 | 6.8% |
+| `q4k_gemvr` | 768 | 37.9 | 54.3 | 1.43 | 12.6 | 6.6% |
+| `q4k_gemvc8r` | 96 | 53.2 | 161.8 | 3.04 | 10.4 | 5.4% |
+| `q4k_gemv2r` | 96 | 25.6 | 74.8 | 2.92 | 4.7 | 2.5% |
+| `q4q6k_gemv3r_rope` | 32 | 62.5 | 152.6 | 2.44 | 2.9 | 1.5% |
+| `q6k_gemvc8r` | 16 | 74.8 | 238.6 | 3.19 | 2.6 | 1.4% |
+| `q6k_rowr` | 41 | 29.7 | 75.8 | 2.55 | 1.9 | 1.0% |
+| 其余 8 个核合计 | — | — | — | — | 2.8 | 1.5% |
+
+**不要按倍数挑目标。** 倍数最高的是 `q6k_gemvc8r` 3.19×、`attention_decode_gqa3` 3.11×、
+`q4k_gemvc8r` 3.04×，但三者合计只占 13.6%；占比最高的 `q4k_ffn_an` 倍数只有 1.75×，靠的是调用量
+（512 次 × 155.6 us 差）。
+
+**`q4k_ffn_an`（41.6%）的根因不是占用率，而是排布。** 两侧发射形状完全相同（grid 8 / block 512 /
+shared 16960，引擎同一段代码），而板端实测 `gr topology gpc=1 tpc=4 sm_total=8`——8 个 CTA 落在 8 个 SM 上，
+每 SM 恰好 1 块，nvcc 靠 60 寄存器能驻留 2 块的余量在这个形状下**用不上**。真正的差别在单块效率：
+kudacc 指令更少（1400 对 1528）但 stall 是 1.97×（7405 对 3762）；stall 差的 89% 来自 497 对
+“纯 delay=6、不走记分板”的 ALU 生产者→消费者背靠背（nvcc 仅 5 对），即 8 条独立反量化链只做了 2 路交错，
+而这些指令 79% 已落在调度器可动 run 内。带宽视角：每次调用搬 18.87 MB，kudacc 51.8 GB/s 对 nvcc 90.3 GB/s，
+板级天花板约 97 GB/s——仍在可达带宽一半左右，是延迟阴影没被覆盖，不是搬不动。
+
+**第二梯队是三个 rope/gemvr 核（31.7%）。** `q4k_gemv3r_rope_an` 与 `q4q6k_gemv3r_rope_an` 是 2.3~2.4×，
+且依赖链深度 kudacc 329 对 nvcc 164，属真 ILP 差而非单纯排布；`q6k_gemvr` 只有 1.44× 但调用多。
+
+**本轮优化点在这张表里的位置。** I2FP 只改 3444 条转换指令（占全库 2.3%），实测 +0.65%；
+P1 是正确性修复，吞吐中性。两者都没有触及占比 41.6% 的那一项。
+
+### 8.116 整数除法展开与魔数除法（2026-12-16）
+
+**规模。** `lower_int_div` 对每个非 2 的幂的 32 位除法/取模调 `divmod_seq`，展开成 32 次串行迭代，
+每步约 8 条 SASS（LOP3 取位、SHF、ISETP.GE、SEL×2、IADD3），即**每处约 256 条指令**。按 ISETP.GE
+计数（每步一条，是除法步的可靠代理）：交付档全库 3787 步 ≈ 30296 条，占 148628 条的 **20.4%**；
+nvcc 同口径只有 704 步。重灾区正是承载差距的核：`q4k_gemv3r_rope_an` 137 步（占该核 30%）、
+`q4q6k_gemv3r_rope_an` 160 步、`attention_decode_gqa3` 160 步、`q4q6k_gemv3r_rope` 224 步。
+这些除法的除数是运行期参数（`hd`、`cols/2`、`heads`、`G`），常量折叠不适用。
+
+**实现。** 魔数除法：`m = ceil(2^32 / y)`，`q0 = mulhi(x, m)`。因为 `m >= 2^32/y` 且
+`m < 2^32/y + 1`、而 `x < 2^32`，所以 `q0 ∈ {q, q+1}`，**一次条件修正即精确**：
+
+```
+q0 = mulhi(x, m);  r0 = x - q0*y;
+if (r0 >= y) { q0 -= 1; r0 += y; }      /* q0 偏大 1：r0 是回绕的负数，加回除数 */
+```
+
+魔数按**原始除数 def** 缓存并插在该 def 之后（外提），因此循环外的除数只付一次 32 步序列，
+每个使用点约 8 条指令。有符号除法先取绝对值再走同一条路径，符号修正保持原样。
+`umul_high` 由新增的 `nir_op_umul_high` 分支发射：IMAD.WIDE 写一对暂存寄存器，再把高半搬进目的寄存器。
+
+**两处边界必须单独处理**（都是独立验证抓出来的）：
+
+1. `y == 1` 是唯一魔数放不下 32 位的除数（`m` 回绕成 0），用 `m == 0` 选择兜底；
+2. `y > 2^31` 时回绕的负余数可能落回 `y` 以下，`r0 >= y` 检测不到——此时 `q` 只可能是 0 或 1，
+   直接用 `q = (x >= y)`、`r = x - q*y` 的平凡路径。
+
+修正后的算法在 32 位域内 **501136 组 (x, y) 零失配**（含全部小除数、2^31 两侧与随机大值）。
+过程中先写出的是余数方向写反（`r0 - y`）且缺 `y > 2^31` 路径的版本，独立验证显示 24.9% 的输入
+命中修正分支、其中大量余数错——opseq 没抓到，因为被测形状里这条分支很少触发。
+
+**实测（对照当前交付档 I2FP）。**
+
+| 指标 | I2FP | DIV3 | 变化 |
+|---|---:|---:|---:|
+| 全库指令 | 148628 | **134433** | **−9.6%** |
+| 除法步（ISETP.GE） | 3787 | 2509 | −33.7% |
+| 静态 stall 合计 | 789442 | 721043 | −8.7% |
+| `q4k_gemv3r_rope_an` 指令 / 关键路径 | 3694 / 155 | 3077 / 126 | −16.7% / −18.7% |
+| `attention_decode_gqa3` 指令 | 4409 | 3602 | −18.3% |
+
+闸门：opseq 88 OK / 5 FAIL / 7 SKIP（失败与跳过身份与基线一致）、dialog `text same`、
+板端回读 md5 `249fccd2…`。吞吐三轮交错、每次复位：
+
+| 臂 | 三轮 tok/s | 均值 |
+|---|---|---:|
+| nvcc 参考 | 97.46 / 97.77 / 97.43 | 97.55 |
+| `I2FP` | 60.16 / 60.17 / 60.16 | 60.16 |
+| `DIV3` | 60.50 / 60.51 / 60.44 | **60.48** |
+
+**DIV3 相对 I2FP +0.53%，三轮区间完全不重叠**（I2FP 最高 60.17 < DIV3 最低 60.44），
+对 nvcc 的差距 1.621× → 1.613×。
+
+**静态指标再次不是吞吐预测量**：指令少 9.6%、静态 stall 少 8.7%，端到端只换来 +0.53%——
+与 8.105 记录的“4.9× stall 差 → 1.15× 端到端”同一性质。收益仍为正且可复现，故保留；
+但不要用这次的指令/stall 降幅去外推其它削减类改动的收益。
+
+### 8.117 IMMA 等待窗口填充与死指令清除：两次证伪（2026-12-16）
+
+**窗口填充。** IMMA 后面跟的 NOP 填充用 delay 字段承载 82 周期的结果延迟。把填充 NOP 换成独立指令
+（保持该 delay）、原位留一条带原 delay 的 NOP，时间线并不变；收益只能来自随后的第二次重定时——被
+提前的指令结果更早就绪，留下的 NOP 才可以缩短。实现上只移动无记分板、与窗口到原位之间任何指令都
+无依赖、且不碰 IMMA 四寄存器 D 窗口的指令，并把窗口槽位标记为不可缩短：重定时器里 IMMA 的
+`lat = 82` 分支写在 `cls >= 0` 内，而 IMMA 的 class 是 -1，那段是死代码，原本是靠"窗口里全是 NOP、
+class -1 不可缩短"才保住覆盖的。
+
+实测五个热点核共填了 166 个槽位（`q4k_ffn_an` 窗口 NOP 80→44、`q4q6k_gemv3r_rope_an` 85→29、
+`q6k_gemvr` 45→7），IMMA 覆盖不变（min-cover 84、short 0），静态 delay 降 0.5%–1.2%
+（`q4k_ffn_an` 7405→7341、`q4q6k_gemv3r_rope_an` 24946→24842）。闸门通过：opseq 88 OK / 5 FAIL /
+7 SKIP（身份与基线一致）、dialog `text same`。
+
+吞吐三轮交错、每次复位：
+
+| 臂 | 三轮 tok/s | 均值 |
+|---|---|---:|
+| `DIV3` | 60.62 / 60.44 / 60.52 | **60.53** |
+| `GAP2` | 58.58 / 58.50 / 58.64 | 58.57 |
+
+**−3.2%，区间完全不重叠**，而静态 delay 反而更少。已撤除。
+
+**死指令清除。** 降低层会留下结果无人读的指令（走了另一条路径的地址链、只当谓词用的掩码）。按保守的
+逆向活跃度（结尾、每条分支、每个屏障与标签处全部寄存器活跃；未建模的操作码一律当作全部活跃）在调度
+之前删除纯 ALU 死指令：全库 134433 → 130107 条（**−3.22%**），`attention_decode_gqa3` 3602→3232
+（−10.3%），热点核静态 delay 再降 0.5%–1.2%。
+
+闸门直接失败：opseq 在第一个实跑核 `argmax_f32` 上 `trapped addr=80000000` / `sem timeout`，
+dialog 同样在 `silu_mul` 之后 trap。按模型，`argmax_f32` 被删的三条（`MOV R4,1` 被后续 ULDC 覆盖、
+两条写 R7 被后续 MOV/SEL 覆盖）都是死指令，所以这不是一次简单的误删；要么活跃度模型（与调度器共用的
+`s2sets`）漏了某种读，要么删除后的下标重映射有问题——两者都没能在本次排查中定位。已撤除。
+
+**教训。** 这两项都是"静态指标变好、端到端变差或直接崩"，与 8.116 记录的"指令少 9.6%、静态 stall
+少 8.7% 只换来 +0.53%"同一性质。静态指令数与 stall 合计既不能预测吞吐，也不能论证正确性；正确性只有
+opseq + dialog 的身份级比对能担保。
+
+### 8.118 共享内存 carveout 按寄存器占用封顶（2026-12-16）
+
+**问题。** `kuda_qmd_set_smem` 用 `max_warps_per_sm / warps` 算目标 carveout，即按 SM 能容纳的 48 个 warp
+（6 个 256 线程块）预留共享内存。但寄存器早就把驻留数压低了：GA10B 每个 SM 65536 个 32 位寄存器，
+88–112 个/线程只够 65536/(regs×32) = 18–23 个 warp，即 2 个块。`q4k_ffn_an`（88 寄存器、约 17 KB 共享）
+的目标因此是 132 KB，而实际只需要 64 KB——多出来的 68 KB 从 L1 里扣掉了。
+
+**改法。** 在 `kernel_qmd` 里用寄存器上限封顶 warp 预算：
+
+```c
+uint32_t warps = GA10B_WARPS_PER_SM;
+uint32_t by_regs = k->reg_count ? GA10B_GPRS_PER_SM / (k->reg_count * 32u) : warps;
+if (by_regs < warps) warps = by_regs;
+```
+
+最小 carveout（容纳一个块）不变，只有目标值下降。
+
+**实测**（cubin 固定为 `DIV3`，只换 gpud；三轮交错、每次复位）：
+
+| 臂 | 三轮 tok/s | 均值 |
+|---|---|---:|
+| `BASE`（引导镜像里的 gpud） | 60.63 / 60.53 / 60.49 | 60.55 |
+| `CARVE`（NFS 上的新 gpud） | 60.65 / 60.86 / 60.68 | **60.73** |
+
+**+0.30%，区间不重叠**（BASE 最高 60.63 < CARVE 最低 60.65）。改动保留在源码里；板端引导镜像仍是旧
+gpud，刷新镜像后这个收益才在常规运行中生效。
+
+### 8.119 prefill 满瓦片特化（2026-12-16）
+
+**问题。** `t4_runT`（批量 prefill 的 q4k GEMV）每个瓦片循环里有三处按下标除以运行期 `ns`
+（`j / (ns*8)`、`e / ns`、`e / (ns*16)`），走的是魔数除法序列。但 `ns = min(nb - sb0, SEG)` 在除最后
+一个瓦片外的**所有**瓦片上都等于模板常量 `SEG`，所以把字面量交给循环体，这些除法就能直接折叠。
+
+**实现。** 用宏把循环体展开两次（`T4_TILE(SEG)` 与 `T4_TILE(ns)`）。先试的是把循环体抽成
+`__forceinline__` 辅助函数、共享数组按指针传入——后端直接拒绝编译（`vector store to non-float shared
+array`），共享内存的身份过不了参数。
+
+**效果。** `q4k_gemvc8r` 满瓦片副本的 ISETP 从 256 降到 89；代价是循环体复制一份，静态指令
+5339 → 11520。
+
+**实测**（dialog，pass 1 同一组提示，两轮顺序相反）：
+
+| 回合 | DIV3 prefill | TILE prefill |
+|---|---:|---:|
+| 0（ctx 15） | 62 / 62 | 63 / 63 |
+| 1（ctx 46） | 392 / 392 | 380 / 380 |
+| 2（ctx 75） | 355 / 355 | 343 / 343 |
+| 3（ctx 103） | 303 / 303 | 295 / 295 |
+| 4（ctx 134） | 401 / 401 | 389 / 389 |
+| 5（ctx 165） | 392 / 392 | 380 / 380 |
+
+**两轮顺序相反、差值逐回合完全相同**：有实质 prefill 的五个回合各省 12 ms（**−3.1%**），回合 0
+（提示只有 8 个新 token）不变；两轮 dialog 都是 `text same`。解码侧 60.93→60.92 … 59.26→59.18，
+约 **−0.05%**，符号一致但落在 A/B 的 ±0.3% 噪声内，且解码路径并不执行被改的核。改动保留。
+
+### 8.120 当前档的逐核差距归因与 ffn_an 结构对比（2026-12-16）
+
+**归因**（gpud 自身时间戳、`min × calls` 口径、当前 `DIV3` 对 nvcc，32 token）：
+
+| 核 | 调用数 | nvcc min us | kudacc min us | 比值 | 占差距 |
+|---|---:|---:|---:|---:|---:|
+| `q4k_ffn_an` | 512 | 208.9 | 360.4 | 1.73 | **42.0%** |
+| `q4k_gemv3r_rope_an` | 256 | 57.3 | 136.2 | 2.38 | 10.9% |
+| `q4q6k_gemv3r_rope_an` | 224 | 67.6 | 153.6 | 2.27 | 10.4% |
+| `q6k_gemvr` | 288 | 157.7 | 224.3 | 1.42 | 10.4% |
+| `q4k_gemvr` | 768 | 37.9 | 54.3 | 1.43 | 6.8% |
+| `attention_decode_gqa3` | 672 | 9.2 | 26.6 | 2.89 | 6.3% |
+| `q4k_gemvc8r` | 96 | 53.2 | 158.7 | 2.98 | 5.5% |
+
+合计 `min×calls`：nvcc 233.7 ms 对 kudacc 418.3 ms（1.790×；端到端是 1.606×，差值是每发射固定开销）。
+
+**ffn_an 不是因为指令多或链长而慢**（都取最大回边循环体）：
+
+| 指标 | kudacc | nvcc |
+|---|---:|---:|
+| 循环体指令 | 758 | 933 |
+| 关键路径（指令数） | 71 | 88 |
+| 最内层循环跨迭代关键环 | 12 周期 | 250–571 周期 |
+| IMMA | 16 | 16 |
+| 循环内 BAR | 0 | 2 |
+| **循环内 stall 合计** | **4388** | **2153** |
+
+唯一劣于 nvcc 的指标是 stall（2.04×），来源分解：NOP 填充 80×15 = 1200（27%）、IADD3 141×5.4 = 762
+（17%）、IMAD 97×5.4 = 520（12%）、LOP3 156×3.1 = 478（11%）。**每条指令的平均 delay 是 5.4（IADD3/IMAD）
+对 nvcc 的 1.6–2.1**——kudacc 的代码几乎每条指令后面都跟着消费者，nvcc 的调度里塞满了独立工作。
+
+寄存器 88–112 对 nvcc 52–80，但引擎对 ffn_an 的发射是 `launch1d(f, 4096, 512)` = 8 块 × 16 warp，
+两块编译器都是 16 warps/SM，寄存器差异在这里不改变驻留数。
+
+**模型推断（未实测）**：16 warp、4 调度器下，kudacc 的发射容量是 16×758/4 = 3032 周期，低于 stall 4388 →
+**stall 受限**；nvcc 是 16×933/4 = 3732 高于 2153 → **发射受限**。所以杠杆在 delay 密度或驻留 warp 数，
+不在指令数：要么把 ffn_an 的寄存器压到 ≤64（才有第二个 16-warp 块，32 warps/SM，容量 6064 > 4388），
+要么让调度器有独立工作可填——后者正是"86.6% 回边对无候选"与寄存器重命名那条已阻塞的线。
+
+**口径修正**：分支偏移是 dword 单位（`target_instr = instr + 1 + rel/4`）。此前按 `rel` 直接加的脚本
+把 ffn_an 误读成"只有一个 148 条指令的循环、跨迭代环 418 周期"，按正确口径它的两个 331 条内层循环
+跨迭代环只有 12 周期。
+
+### 8.121 差距的真正形状：紧邻依赖密度（2026-12-16）
+
+指令数、关键路径、跨迭代环、占用率都不是差距所在；**紧邻寄存器依赖密度**才是。整核口径
+（指令 i+1 读指令 i 写的寄存器）：
+
+| 核 | kudacc 紧邻 RAW | nvcc 紧邻 RAW |
+|---|---:|---:|
+| `q4k_ffn_an` | 587 / 1400（41.9%） | 166 / 1528（10.9%） |
+| `q6k_gemvr` | 714 / 1480（48.2%） | 189 / 1240（15.2%） |
+| `q4k_gemvr` | 479 / 1119（42.8%） | 164 / 1216（13.5%） |
+| `q4k_gemv3r_rope_an` | 1308 / 3077（42.5%） | 538 / 3208（16.8%） |
+
+**生产者到首个消费者的距离**更直观（`q4k_ffn_an`）：kudacc 587 个生产者距离为 1、109 为 2、113 为 3；
+nvcc 是 166 / 155 / 109 / 125 / 80 / 72——kudacc 的分布堆在距离 1（62%），nvcc 摊在 1–6（21%）。
+全库的 delay 字段分布同向：kudacc 55% 的指令 delay = 6（紧邻消费者），nvcc 60% 在 delay 1–2。
+
+**不是工作量差异**：`q4k_ffn_an` 循环里 kudacc 的 IADD3 + IMAD 是 238 条，nvcc 是 245 条；kudacc 循环体
+758 条、关键路径 71，nvcc 933 条、关键路径 88。**同样的地址算术，kudacc 串着排、nvcc 交错排。**
+
+典型链条（`q4k_ffn_an`，一次 SSBO 字节地址）：`IMAD R19=R15*R13 → IADD3 R20=R19+R18 → IMAD R19=R20*4
+→ IMAD R20=R22*16 → IADD3 R21=R19+R20 → LOP3 R20=R21&0xFC → IMAD.WIDE`，6 条、约 32 周期延迟，
+全程复用 R19–R21。紧邻依赖对里地址算术占 228 / 831（IMAD→IADD3 86、SHF→LOP3 62、IADD3→IMAD 53、
+IADD3→LOP3 27），其次是 PRMT→PRMT 40（量化打包）。
+
+**调度器为什么排不开**：`nv_schedule_runs` 对非 load 生产者用 6 条指令的惩罚窗，本应把消费者推开；
+但候选必须与"所有未排且下标更小的指令"无冲突，而地址链复用同一组 R19–R21，插进去的指令会撞上
+WAR/WAW，于是消费者只能紧跟生产者。可调度区间本身不是瓶颈（kudacc 中位 5、p90 37，nvcc 中位 2、
+p90 11——kudacc 的区间反而更长）。
+
+**与既有结论的张力**："花寄存器拆 WAR" 在 ffn_an 上实测无收益已回退。本轮数据说明方向是对的，
+但那次实验要么没把复用降在热点循环里，要么占用率损失抵消了收益——重新做之前应先量化
+"地址链临时寄存器不复用" 能把紧邻 RAW 降多少。
+
+### 8.122 量化：地址链临时寄存器不复用能把紧邻 RAW 降多少（2026-12-16，纯静态）
+
+**方法。** 取交付档 cubin 的每个可调度区间（class≥0、不含分支与标签，与 `nv_schedule_runs` 同口径），
+用同一个贪心 + 惩罚打分重排，只改冲突模型，然后做一次"只缩不长"的重定时（与 `nv_retime_straight`
+同形），量紧邻 RAW 与 stall 合计：
+
+- `full`：RAW + WAR + WAW（现状）
+- `addr`：只在**喂访存地址的那批寄存器**上丢弃 WAR/WAW（即假设它们被重命名、不再复用）
+- `none`：全部丢弃 WAR/WAW（寄存器无限的上界）
+
+**保真度。** `full` 重排在 `q4k_ffn_an` 上得到 545 对紧邻（交付档 587，stall −3.0%）——本模型没有
+真实调度器的三条额外约束（LSU 地址间距 8、谓词间距 4 槽、记分板重放），所以略偏乐观。
+
+| 核 | 交付档紧邻 RAW | `addr` | `none` | stall `addr` | stall `none` |
+|---|---:|---:|---:|---:|---:|
+| `q4k_ffn_an` | 587（41.9%） | 479（−18%） | 453（−23%） | **−8.0%** | −9.5% |
+| `q6k_gemvr` | 714（48.2%） | 596（−17%） | 575（−19%） | **−8.3%** | −9.7% |
+| `q4k_gemvr` | 479（42.8%） | 414（−14%） | 374（−22%） | −6.7% | −9.4% |
+| `q4k_gemv3r_rope_an` | 1308（42.5%） | 1224（−6%） | 1171（−10%） | −5.1% | −7.4% |
+| `q4q6k_gemv3r_rope_an` | 2059（45.3%） | 1824（−11%） | 1763（−14%） | −6.7% | −8.3% |
+| `attention_decode_gqa3` | 1436（39.9%） | 1330（−7%） | 1320（−8%） | −4.2% | −4.7% |
+| `q4k_gemvc8r` | 2847（53.3%） | 2694（−5%） | 2636（−7%） | −1.9% | −2.5% |
+
+**结论。** 地址链临时寄存器占可达收益的 55%–80%，但**天花板本身只有 stall 的 2%–10%**：即使寄存器
+无限，紧邻 RAW 的下限仍是 32%–50%，而 nvcc 是 11%–17%。8.121 里"42% 对 11%"的差距**大部分是真实
+RAW 链，重命名关不掉**。
+
+按占比折算：`q4k_ffn_an` 占差距 42%，stall −8.0% → 端到端上限约 **3%**。这条线不值得按"能消掉假依赖"
+的预期重做；而"把喂 load 的地址链整体提前"早已实测中性（maxLDGrun 2→16、静态 stall 7030→6717，
+吞吐 52.63/48.65 对 52.67/48.69）。
+
+**真正的剩余量在 lowering**：一次 SSBO 字节地址要 6 条串行指令（IMAD→IADD3→IMAD→IMAD→IADD3→LOP3），
+nvcc 的同类算术条数相近但被交错开——要降的是"每个地址的串行步数"和"这些步之间有没有别的独立工作"，
+不是寄存器复用。
+
+### 8.123 这 6 条能不能压：缺 LEA 编码器（2026-12-16，纯静态）
+
+**那 6 条的真实形态**（立即数是 32 位宽，`alu_src1_imm` 写 bits[32:64]，此前按 8 位读错过）：
+
+```
+650 IMAD      R19 = R15 * R13          寄存器×寄存器，LEA 折不了
+651 IADD3     R20 = R19 + R18
+652 IMAD      R19 = R20 * 2304         2304 = 9×256，不是 2 的幂，LEA 折不了
+653 IMAD      R20 = R22 * 16           16 = 2^4  ← 可折
+654 IADD3     R21 = R19 + R20                     ← 与 653 合并
+655 LOP3      R20 = R21 & 0xFFFFFFFC   对齐掩码
+656 IMAD.WIDE R70:R71 = R20 * c[bank] + (R4 << 2)  64 位地址
+657 IADD3     R20 = R21 + 128          高半进位
+```
+
+**GA10B 的 LEA（opcode 0x011）单条完成 `(a << k) + b`**：目的 bits[16:24]、src0 bits[24:32]、
+src1 bits[32:40]、src2 bits[64:72]、形态 bits[9:12]、移位量 bits[72:76]。nvcc 全库 **3352 条
+（占其 114696 条的 2.92%）**，形态分布 form 5 计 2281（**直接以常量 bank 作基址**）、form 1 计 770、
+form 4 计 249、form 6 计 52；**kudacc 一条都没有**——等价地址链被展开成两条。
+
+**kudacc 里可折的对**（生产者移位/乘数是 2 的幂、消费者是读它的 IADD3、该目的寄存器在下一个写之前
+没有别的读者）：全库 **2831 对（2.11%）**，其中 2739 是 `IMAD(a×2^k) → IADD3`、92 是 `SHF → IADD3`。
+2 的幂分布：4 计 1100、16 计 844、8 计 431、256 计 119、32 计 117、2 计 93、512 计 29、128 计 5。
+**折不了的大头**：1778 对 `IMAD → IADD3` 的乘数是寄存器（form 1），以及 ×2304 这类非 2 的幂步长。
+
+**静态效果**（把可折对替换成真实 LEA 字，再按需重排；紧邻 RAW 与重定时后的 stall）：
+
+| 核 | 指令 | 原地紧邻 RAW | 原地 stall | 折叠+重排紧邻 RAW | 折叠+重排 stall |
+|---|---:|---:|---:|---:|---:|
+| `q4k_ffn_an` | 1400→1351 | 587→538（−8.3%） | 5267→4986（−5.3%） | 494（−15.8%） | 4839（−8.1%） |
+| `q6k_gemvr` | 1480→1449 | 714→683（−4.3%） | 5912→5726（−3.1%） | 639（−10.5%） | 5572（−5.8%） |
+| `q4k_gemvr` | 1119→1089 | 479→448（−6.5%） | 4220→4049（−4.1%） | 422（−11.9%） | 3886（−7.9%） |
+| `q4k_gemv3r_rope_an` | 3077→3007 | 1308→1234（−5.7%） | 11423→10995（−3.7%） | 1161（−11.2%） | 10644（−6.8%） |
+| `attention_decode_gqa3` | 3602→3549 | 1436→1383（−3.7%） | 13118→12802（−2.4%） | 1290（−10.2%） | 12468（−5.0%） |
+| `q4k_gemvc8r` | 5339→5139 | 2847→2647（−7.0%） | 22976→21776（−5.2%） | 2608（−8.4%） | 21654（−5.8%） |
+
+**结论。** 这 6 条能压到 5（653+654 折成一条 LEA），全库少 2.1% 指令、紧邻 RAW 少 4%–8%（配重排
+8%–16%）、stall 少 2.4%–5.3%。这是**唯一一条同时降指令数与降紧邻 RAW 的 lowering 改动**——8.122 里
+"寄存器无限"的上界是 stall −7.4%…−9.7%，LEA 一项就拿到其中约一半，且它缩短的是真实链，与重命名
+（消假依赖）互补。
+
+**另一处同源差异**：nvcc 的 LEA 有 2281 条以常量 bank 作基址，即缓冲区基址取自 `c[bank][off]`；
+kudacc 把基址留在 GPR 里参与每条地址链——这既多占寄存器，也让基址进了依赖链。
+
+### 8.124 补 LEA 编码器与 IMAD+IADD3 折叠：编码器落地，折叠证伪（2026-12-16）
+
+**编码口径**（nvdisasm 反汇编 + 24 个 nvcc 参考字逐位对拍确认）
+
+- `LEA Rd, Ra, Rb, shift` = `(Ra << shift) + Rb`，opcode 9 位 `0x011`。
+- 目的 bits[16:24]、src0 bits[24:32]、src1 bits[32:40]、src2 bits[64:72]、形态 bits[9:12]。
+- **移位量在 bits[75:80)**（5 位），与其它 ALU 形态里 src2 的取负修饰位重叠，必须在 `encode_alu`
+  之后写；src2 恒 RZ（nvcc 只在 `.HI.X` 变体上填它）。
+- **bit 80 选 `.HI` 变体**：普通 `LEA` 恒 0，`LEA.HI` 恒 1。形态 4（立即数 src1）在这个 opcode 上
+  与 `.HI` 混用、nvcc 两侧都有，因此折叠只取形态 1。
+- 谓词字段（src bits[87:90]、目的 bits[81:84]）在 nvcc 自己的 LEA 上就取值不一（src 0/1/2/3/7、
+  目的 0/1/3/7），不构成编码契约，测试里屏蔽后要求其余位逐位一致。
+
+落地：`nv_sass.c` 的 `nv_lea`、`s2class` 把 `0x011` 归入 ALU 类、宿主模拟器的解码/反汇编/执行，
+以及 `tests/test_lea.c`（24 个参考字，0 失败）。
+
+**折叠过程中定位到的三处真 bug**
+
+1. 生产者的目的寄存器在消费者里多数位于 **src1**（3860 例）而非 src0（793 例）——第一版把 LEA 的
+   src1 指向了被删掉的寄存器。
+2. **bit 80**：原先把 IADD3 的字复制过来只改操作码，把 `.HI` 选择位一起带过去；改为用 `nv_lea`
+   从零构造。
+3. **消费者读取 pd 的那个槽位可能带修饰符**（31 例，in1 情形是取负）——合并后的指令没有地方放它，
+   加守卫后不再 trap。
+
+**活跃性判据**也不能直接用 `s2sets`：它把 BCLEAR 的屏障号、ULDC 的常量 bank 源当寄存器读写，
+会伪造定义/使用；改成逐指令精确判定（`lea_touch`，含 IMMA 窗口与 SHFL 的 delta），向后扫描还要
+越过读者继续找"支配它的写"才算安全。
+
+**结果：折叠不通过闸门，已撤除。** 最好一版 3677 处折叠，opseq **77 OK / 16 FAIL / 7 SKIP**——
+除既有 5 个失配外新增 11 个（`gqa2` 三档、`q4v_actual`、`q4k_ffn_an` 与六个 c8r 变体）；dialog
+`text same`。静态上折叠本身是对的：逐条核对 3752 处折叠的操作数、修饰位、守卫、谓词源、移位、
+src2、bit80 全部与预期一致（0 处不一致），静态收益 `q4k_ffn_an` 紧邻 RAW −7.2%、stall −4.2%。
+失败既不在编码也不在构造，仍未定位。
+
+**保留**：`nv_lea` 编码器、`s2class` 归类、模拟器支持与 `test_lea.c`。折叠 pass 与 `lea_touch`
+已删除，重编 md5 与折叠前基线一致。
+
+### 8.125 Orin Nano：紧凑参数与 SASS 调度的生产对照（2026-12-18）
+
+**Llama 性能基线 compact318**（Qwen 正确性修复见 §8.126）。同一台 GA10B、同一次启动，固定推理程序和 NVMe 上的 `llama.gguf`，关闭 profiling。
+用 `--gen /nvme/models/llama.gguf --prompt Count --ctx 2048 --temp 0 --tokens 1000 --ignore-eos`，
+只切换 `--cubin`。A 为 safe228，B 为 compact318，N 为 nvcc。两批按镜像顺序运行，单元格为 **decode ms / tok/s**。
+
+| 批次 | 第 1 次 | 第 2 次 | 第 3 次 | 第 4 次 | 第 5 次 |
+|---|---|---|---|---|---|
+| 1 | A 11080 / 90.16 | B 10955 / 91.19 | N 10743 / 92.99 | B 11056 / 90.36 | A 11083 / 90.14 |
+| 2 | B 11066 / 90.28 | A 11074 / 90.21 | N 10744 / 92.98 | A 11079 / 90.17 | B 10952 / 91.22 |
+
+| 版本 | 次数 | 平均 prefill ms | 平均 decode ms | 平均 tok/s | 原始 cubin MD5（未填充） |
+|---|---:|---:|---:|---:|---|
+| safe228 | 4 | 171 | 11079 | 90.1700 | `a90ad67398207be56537cf1afbca7a36` |
+| compact318 | 4 | 170 | 11007.25 | 90.7625 | `669f56eea0ba9ffee97cd1276a082c1b` |
+| nvcc | 2 | 140.5 | 10743.5 | 92.9850 | `210480756aea753cc0e0aff9219629ff` |
+
+B 两批均值分别为 90.775 和 90.750，均高于 A 的 90.150 和 90.190。合并后 B 吞吐 **+0.66%**，
+每千 token 少用 71.75 ms，达到 nvcc 的 **97.61%**，仍差 263.75 ms。B 的四次结果分布在约 90.3 和
+91.2 两档，不能用峰值代表稳定吞吐。这里只报告组合收益，未拆分各项贡献。
+
+- **寻址与发射**：`IMAD.WIDE.U32` 已读整个 64 位 CB0 加数，再加高半会把 4 GiB 以上的基址算错。
+  删除重复补加；仅对匹配的同址直连 `LDG.E` 用 6 拍，存储和原子路径保留 13 拍。独立移位前移时保留原等待。
+- **谓词与控制流**：按控制流活跃性删除死掩码，101 个区间用 P0/P2 直接供 `SEL` 读取，压缩后重定位跳转。
+  两条独立 `FSETP` 在第 0、6 拍发射，首个 `SEL` 不早于第 19 拍，真实谓词依赖仍有 13 拍。
+- **启动参数**：72 核使用 `param_base=0x40`、CB0 288 字节；按链接后的指针顺序重定位 3404 条宽乘加和
+  22 条 `MOV`，保留 `0x118..0x11f` 为零。另 11 核需要 NULL 绑定，保留基址 0 和 640 字节的完整槽区。
+- **静态与实测**：固定 Tensor 输入（MD5 `b7576b0fed4feec42a2cb09fea585ee7`）下，83 核指令数从
+  113865 降至 107536，编码 delay 总和从 612677 降至 570928（−6.81%）。这是静态计数，不是实测加速比。
+
+**正确性与制品身份**：宿主模拟器对 101 个区间的 206848 组输入逐位核对活跃出口和 P0，另测 48 个守卫用例。
+板端完整 opseq 为 **97 OK / 7 FAIL / 28 SKIP**，125 条诊断与基线相同，仍有 7 项既有失败。三个词表核逐位一致，
+六轮对话 `text same`。十次均为 11 个提示 token、1000 个生成 token、`finish=length`，正文均为 4250 字节，
+SHA-256 `ff87d6da59bb7158529f30aabe49af3441b10d70e6c4124bab158286bb78a37e`。
+逐次比对板端实际加载的 `.text` 长度和 FNV-1a 与宿主 ELF，`83×4 + 83×4 + 87×2 = 838` 条全部匹配。
+
+**复验口径**：`make -C projects/kudacc check-ops` 的 39 项覆盖检查和 kcaps 均通过；该默认构建验证的是
+63 个 NV 核。复现上表须另用 `kudacc-nv` 编译上述固定 Tensor 输入。正式源码重建的 83 核 cubin 为
+1796320 字节，与上机版逐字节一致。宿主另跑 `Makefile.host` 的 `control-flow`、`imma`、`ssbo` 目标。
+
+### 8.126 Orin Nano：Qwen3-4B 空指针修复（2026-12-18）
+
+compact318 在 Qwen3-4B 上连续生成 1000 个 `!`。前端用 `u_null_mask` 表示指针是否为空，但 NV 后端读到的始终是零。
+Qwen 需要先做 Q/K 归一化，融合 QKV 核收到 `cs=NULL` 时应跳过旋转；没有频率表时 `rope_qk` 应跳过除法。
+16 token 隔离实验中，只修一处都不能匹配 nvcc，两处一起修正才一致。**qmask319** 在编译器中按链接后的完整 64 位地址
+恢复掩码，无需修改推理程序或关闭融合。判空保留一个 SSBO 槽，最多支持 15 个指针；不判空仍支持 16 个。
+
+同一次启动，关闭 profiling，固定 `--prompt Count --ctx 2048 --temp 0 --tokens 1000 --ignore-eos`。仅切换 cubin，按表中顺序执行：
+
+| Qwen3-4B | prefill ms | decode ms | tok/s |
+|---|---:|---:|---:|
+| nvcc | 221 | 36747 | 27.19 |
+| qmask319 | 315 | 40015 | 24.97 |
+| qmask319 | 316 | 39704 | 25.16 |
+| nvcc | 222 | 36771 | 27.17 |
+
+四次正文均为 4260 字节，逐字节一致，SHA-256 `69f1052bcce73cd4e133f652b3f1c831d23d823201efcfb28b361bae745de97c`。
+平均吞吐 **25.065 vs 27.180 tok/s（92.22%）**。另用 Llama-3.2-1B 各跑一次，非空 `cs` 路径的 4250 字节正文也一致（91.27 vs 92.93 tok/s）。
+
+固定 §8.125 的 Tensor 输入重建得到 1797984 字节，MD5 `137070e49b200d26285b070394f6090e`，与上机版逐字节一致。
+仅 11 个判空核的 `.text` 改变。`make -C projects/kudacc test-nv-null` 的 8 个宿主用例全部通过，旧后端在双 NULL 时失败。
+另修复了图执行覆盖启动参数和 NULL 绑定的问题，11 核均通过宿主图模板测试；上述真机使用原驱动的批量提交路径，未验证新图执行代码。
+
+### 8.127 Orin Nano：Gemma-4-E4B-It 输出与加载（2026-12-18）
+
+**输出错误。** qmask319 与 nvcc 的首个采样差异出现在第 0 层 GELU，之前的 gate 仍相同。
+`tanhf` 在 `abs(x) >= 9.010914f` 时应取 1 再恢复符号。旧 `SEL` 把立即数放在不支持它的 `src0`，
+实际选中了 R0 中的绝对值。**tanh320** 交换源操作数并反转谓词，得到 `SEL R1, R1, 0x3f800000, !P0`。
+宿主饱和边界用例在旧后端失败、修复后通过；真机首批预填充的 66 个张量采样指纹均与 nvcc 一致。
+固定 §8.125 的 Tensor 输入，83 个核中仅 `gelu`、`gelu_mul` 和 `attention_decode_gqa_sc` 共 7 条指令改变。
+产物 1797984 字节，MD5 `4b731e9dfd033eab8cb5f7a5c624956a`。
+
+**重复加载。** `gemma-4-E4B-it-Q4_K_M.gguf` 的逐层词嵌入表（PLE）为 1848 MiB，现按实际 token
+从文件读取每行 7392 字节的原始 Q5_K，整批上传，仍由原 GPU 核解量化。仅改 PLE 后，有一轮主嵌入表
+从 `read ok` 到 `dev ok` 间隔 457.885 秒，随后自行完成推理。日志不足以判定具体哪个调用耗时。
+现在先为 360 MiB 的 Q4_K 主嵌入表申请完整设备缓冲，再按 4096 行一批读取、重排和上传。
+该表的宿主临时缓冲从 720 降到 11.25 MiB；逐字节比对整表重排结果一致。设备仍驻留 665 个张量，共 2.83 GiB。
+
+同一次启动，固定推理程序（MD5 `c8f098ce0a9195fd0fae2ffc878a1935`）及 §8.126 的参数，关闭 profiling，仅切换 cubin。
+加载时间取串口 `load token_embd.weight` 至 `dev ok token_embd.weight`，不计入 decode。
+
+| Gemma-4-E4B-It | 主嵌入加载 ms | prefill ms | decode ms | tok/s |
+|---|---:|---:|---:|---:|
+| nvcc | 661 | 411 | 58136 | 17.18 |
+| tanh320 | 660 | 522 | 85193 | 11.73 |
+| tanh320 | 658 | 522 | 85307 | 11.71 |
+| nvcc | 658 | 410 | 58148 | 17.18 |
+
+四轮均为 10 个提示 token、1000 个生成 token。3938 字节正文逐字节一致，SHA-256 `a249b4cbc9855495d4c75f30f5426308c43730ac5fdce5c6553e5f284c2fb1a3`。
+平均 **11.72 vs 17.18 tok/s（68.22%）**。`--ignore-eos` 会在自然结束后继续生成，两端均重复输出结束标记。
+
+<a id="orin-kudacc-nvcc"></a>
+
+### 8.128 Orin Nano：kudacc 与 nvcc 三模型真机对照（2026-12-18）
+
+固定 §8.127 的推理程序，关闭 profiling，使用 `--prompt Count --ctx 2048 --temp 0 --tokens 1000 --ignore-eos`。
+每个模型只切换 cubin：A 为 nvcc（87 核），B 为 kudacc tanh320（83 核）。Llama、Qwen 按 AB 各跑一对，
+Gemma 取 §8.127 的 ABBA 四轮。吞吐按 `999 / 解码秒数` 计算，重复测量取各轮 tok/s 的算术平均，不含加载和预填充。
+
+| 模型 | 顺序 | kudacc tok/s | nvcc tok/s | 相对 nvcc | 逐字节一致的正文字节数 |
+|---|---|---:|---:|---:|---:|
+| Llama-3.2-1B-Instruct | AB | 91.25 | 92.79 | 98.34% | 4250 |
+| Qwen3-4B-Instruct-2507 | AB | 25.02 | 27.18 | 92.05% | 4260 |
+| Gemma-4-E4B-It | ABBA | 11.72 | 17.18 | 68.22% | 3938 |
+
+八轮均以 `finish=length` 结束。剔除穿插的 GPU 驱动日志后，每个模型的正文均与 nvcc 逐字节一致。
+Gemma 的吞吐差距最大，平均每轮解码比 nvcc 多用 27.108 秒。
+
+分块上传仅用于 Gemma。Qwen 首轮主嵌入表从 `read ok` 到 `dev ok` 相隔 141.847 秒，随后自行恢复；
+该停顿发生在推理前，未计入吞吐，不能据此归因于编译器。Llama 两轮均在启动前预留并释放 215470080 字节连续物理内存。
+
+<a id="orin-kudacc-decode-abba"></a>
+
+### 8.129 Orin Nano：算子优化后的 Gemma 与 Qwen 解码对照（2026-12-19）
+
+**优化内容。** Gemma 的大头维注意力改用对齐向量加载，每次累加 8 行 V；Qwen 在头维 128 时使用四头一组的 GQA 路径。
+两个模型的 2560 列融合 RMSNorm 都缓存并复用输入。重排后的 Q4_K 路径由每个 warp 一次读入激活值，通过 shuffle 完成打包。
+GA10B 后端将独立加载和指数运算分组发射，并直接编码 shuffle 距离，修正了距离 3 的编码错误。
+`q4k_gemvr` 每线程寄存器从 80 降至 64，每块共享内存从 35072 降至 33920 字节。
+
+**测试方法。** 与 §8.128 的字母定义相反，本节 **A 为优化后的 kudacc，B 为固定的 nvcc 对照镜像**。
+每个模型在同一块板上按 A → B → B → A 运行，固定 §8.127 的推理程序（MD5 `c8f098ce0a9195fd0fae2ffc878a1935`）、
+`pipeline=1`、`prof=0` 及 `--prompt Count --ctx 2048 --temp 0 --tokens 1000 --ignore-eos`，只切换 cubin。
+比较的是两个实际部署的镜像，不是用两种编译器重新编译同一份优化后源码。本轮未重测 Llama。
+
+| 镜像 | 核数 | 字节数 | MD5 |
+|---|---:|---:|---|
+| A · kudacc（`KUDACC_DIV_SHFL=1 KUDACC_TENSOR=1`） | 83 | 1826912 | `56588020d35d2092bf7f61cbf16386f1` |
+| B · nvcc | 87 | 2098848 | `210480756aea753cc0e0aff9219629ff` |
+
+**复现 A 镜像。** 使用 `projects` 提交 `eb02e1a6` 和 `hardwares` 提交 `dbda0781`，在主仓根目录执行：
+
+```sh
+make -C projects/kudacc ewokos="$PWD" bin/kudacc bin/kudacc-nv
+KUDACC_DIV_SHFL=1 KUDACC_TENSOR=1 projects/kudacc/bin/kudacc -cubin \
+  --expect projects/kuda/scripts/ops_all.tensor.kernels \
+  -o orin-abba.cubin projects/kuda/scripts/ops_all.cu
+```
+
+在板端用 `llm` 的 `--cubin <板端目录>/orin-abba.cubin` 指定新镜像。B 使用上表 MD5 对应的固定对照，
+不是仓库预置的 `ops.cubin`。单独编译的 A 镜像与 Tensor 双 GPU 构建中的 NV 镜像逐字节一致。
+与 §8.128 的 tanh320 相比，83 个核中有 75 个的代码长度和指纹不变；变化的是 4 个 GQA、2 个融合 RMSNorm
+和 2 个重排 Q4_K 核。核名单中仍有 5 个核标有已知数值差异，正文一致不代表所有算子逐位一致。
+
+首个 token 由预填充生成，每轮实际解码 999 个 token。对每份镜像合并两轮用时计算
+`tok/s = 1998000 / (decode_ms_1 + decode_ms_2)`，领先幅度为 `100 × (B 解码总毫秒数 / A 解码总毫秒数 − 1)`，
+不对各轮显示的吞吐取平均。下文推理时间只含预填充与解码，不含启动和模型加载。
+
+**Gemma-4-E4B-It**（`gemma-4-E4B-it-Q4_K_M.gguf`，10 个提示 token）。解码 **17.93 对 17.19 tok/s（+4.33%）**。
+平均预填充仍较慢（485.5 对 410.5 ms），但平均推理时间从 58537 降至 56199.5 ms。
+
+| 轮次 | 镜像 | 预填充 ms | 解码 ms | 显示值 tok/s |
+|---|---|---:|---:|---:|
+| 1 | A · kudacc | 485 | 55687 | 17.94 |
+| 2 | B · nvcc | 410 | 58130 | 17.19 |
+| 3 | B · nvcc | 411 | 58123 | 17.19 |
+| 4 | A · kudacc | 486 | 55741 | 17.92 |
+
+剔除穿插的驱动日志后，四轮正文均为 3938 字节，逐字节一致，
+SHA-256 `a249b4cbc9855495d4c75f30f5426308c43730ac5fdce5c6553e5f284c2fb1a3`。
+
+**Qwen3-4B-Instruct-2507**（`qwen.gguf`，9 个提示 token）。解码 **27.55 对 27.18 tok/s（+1.34%）**。
+平均预填充仍较慢（310.5 对 221 ms），但平均推理时间从 36972.5 降至 36575 ms。
+
+| 轮次 | 镜像 | 预填充 ms | 解码 ms | 显示值 tok/s |
+|---|---|---:|---:|---:|
+| 1 | A · kudacc | 310 | 36262 | 27.55 |
+| 2 | B · nvcc | 221 | 36757 | 27.18 |
+| 3 | B · nvcc | 221 | 36746 | 27.19 |
+| 4 | A · kudacc | 311 | 36267 | 27.55 |
+
+剔除穿插的驱动日志后，四轮正文均为 4260 字节，逐字节一致，
+SHA-256 `69f1052bcce73cd4e133f652b3f1c831d23d823201efcfb28b361bae745de97c`。
+第 3 轮从第 20 秒到第 350 秒，加载日志一直停在 `read ok token_embd.weight`，随后自行恢复。
+停顿发生在预填充之前，不计入预填充或解码时间，本轮数据完整保留。
+
+八轮均以 `finish=length` 结束。对两个模型，kudacc 较慢一轮的解码用时也短于 nvcc 较快的一轮。
+
+<a id="orin-kudacc-prefill"></a>
+
+### 8.130 Orin Nano：Gemma 与 Qwen 多列预填充（2026-12-19）
+
+**保留算子改动，不改后端时序。** 相比同批重测的 §8.129 kudacc，128 token 预填充耗时在
+Gemma-4-E4B-It 上降低 **13.20%**，在 Qwen3-4B-Instruct-2507 上降低 **17.15%**。
+这两项耗时仍比固定 nvcc 镜像分别高 32.78% 和 47.73%。
+
+重排 Q4_K、Q6_K 的 2、3、6、7、8 列核改为每个 warp 一次读取 256 个激活，在寄存器中用 shuffle
+完成归约和打包，保留 int32 量化及浮点求和顺序。Q6_K 共享表改用基址加固定列偏移。
+八列 Q4_K 核每块共享内存从 35072 降到 33920 字节，八列 Q6_K 核从 41536 降到 37184 字节。
+P 相比 B 只有上述 10 个核的机器码变化，其余 73 个不变。
+
+| 镜像 | 核数 | 字节数 | MD5 |
+|---|---:|---:|---|
+| P · 本次保留的算子优化 | 83 | 1533152 | `3ea5401d426446eca5ce4a3e154fcef3` |
+| B · §8.129 的 kudacc | 83 | 1826912 | `56588020d35d2092bf7f61cbf16386f1` |
+| N · 固定 nvcc | 87 | 2098848 | `210480756aea753cc0e0aff9219629ff` |
+| X · P 加缩短 IMMA 等待的实验后端（未采用） | 83 | 1511648 | `27d5cffc369a660e94e41fa021d1a16e` |
+
+复现 P 时以 §8.129 的 `projects`（`eb02e1a6`，包括该版 GQA 和 Tensor 核名单）与 `hardwares`（`dbda0781`）为基线，
+只加入本节的 `q4k_gemv.cu` 和 `q6k_gemv.cu` 多列改动。沿用 §8.129 的构建命令，隔离重建的 cubin 与
+双 GPU 容器中的 NV 镜像均与上板产物逐字节相同。N 不是用新算子重新编译的镜像。
+
+**128 token 合成提示：每模型 X → P → B → N → N → B → P → X。** 同一程序运行
+`llm --bench <模型> --cubin <镜像> --ctx 2048 --pp 128 --tg 16`，输入为 token ID 100 至 227。
+只取 `pp128`，不计模型加载和后续 15 步解码。吞吐为 `128000 / 平均预填充毫秒数`，不与下面的短提示合并。
+
+| 模型 | 镜像 | 预填充 ms | 均值 ms | 预填充 tok/s |
+|---|---|---:|---:|---:|
+| Gemma | P | 2941.4 / 2942.7 | 2942.05 | 43.51 |
+| Gemma | B | 3390.5 / 3388.1 | 3389.30 | 37.77 |
+| Gemma | N | 2215.9 / 2215.6 | 2215.75 | 57.77 |
+| Gemma | X | 2975.7 / 2976.0 | 2975.85 | 43.01 |
+| Qwen | P | 2129.2 / 2127.9 | 2128.55 | 60.13 |
+| Qwen | B | 2570.0 / 2568.6 | 2569.30 | 49.82 |
+| Qwen | N | 1441.5 / 1440.2 | 1440.85 | 88.84 |
+| Qwen | X | 2159.8 / 2156.8 | 2158.30 | 59.31 |
+
+X 和 P 的算子源码相同，只有 X 缩短 GA10B 多列整数矩阵乘加（IMMA）的等待。
+虽然空操作指令减少，X 在两个模型的正、逆序测试中都慢于 P，平均耗时分别增加 1.15% 和 1.40%。
+
+**Count 短提示：每模型 P → B → N → N → B → P。** 固定 `llm`（MD5 `c8f098ce0a9195fd0fae2ffc878a1935`）、
+`pipeline=1`、`prof=0` 和 `--prompt Count --ctx 2048 --temp 0 --tokens 1000 --ignore-eos`。
+Gemma 和 Qwen 分别有 10 和 9 个提示 token。下表斜线两侧按运行先后排列，不含加载时间。
+首个生成 token 来自预填充，合并解码吞吐为 `1998000 / (decode_ms_1 + decode_ms_2)`。
+
+| 模型 | 镜像 | 预填充 ms | 均值 ms | 解码 ms | 解码 tok/s |
+|---|---|---:|---:|---:|---:|
+| Gemma | P | 459 / 458 | 458.5 | 55704 / 55846 | 17.91 |
+| Gemma | B | 485 / 485 | 485.0 | 55735 / 55750 | 17.92 |
+| Gemma | N | 411 / 413 | 412.0 | 58360 / 58244 | 17.13 |
+| Qwen | P | 282 / 282 | 282.0 | 36275 / 36283 | 27.54 |
+| Qwen | B | 310 / 310 | 310.0 | 36257 / 36257 | 27.55 |
+| Qwen | N | 221 / 221 | 221.0 | 36767 / 36765 | 27.17 |
+
+P 比 B 的短提示预填充耗时分别降低 **5.46% 和 9.03%**，但仍比 N 多用 46.5 和 61 ms。
+解码吞吐比 B 均低约 0.06%，比 N 分别高 **4.53% 和 1.34%**。百分比按未取整的吞吐计算。
+
+12 轮均以 `finish=length` 结束。剔除驱动日志后，各模型六轮正文均与 §8.129 逐字节一致：
+
+- Gemma：3938 字节，SHA-256 `a249b4cbc9855495d4c75f30f5426308c43730ac5fdce5c6553e5f284c2fb1a3`。
+- Qwen：4260 字节，SHA-256 `69f1052bcce73cd4e133f652b3f1c831d23d823201efcfb28b361bae745de97c`。
+
+**正确性范围。** 宿主对拍覆盖 80 组共 20203 个输出，与原模板逐位一致；另有 90 组标量回退测试通过。
+真机 P 与 N 的 26 项定向 `opseq` 对拍均逐位一致（0 失败、0 跳过），P 的 Llama 六轮对话返回 `text same`。
+这不是全量算子验证，§8.129 的已知数值差异仍需单独处理。
+
+<a id="orin-kudacc-final-opt"></a>
+
+### 8.131 Orin Nano：启动 trace 门控、Gemma 注意力与解码 warp 上限（2026-12-19）
+
+**改动。**
+1. `llm` 原本把前 20 次启动的 `llm: launch #N ...` 打到 115200 波特串口，约 900 字节、拖慢
+   预填充约 80 ms。现在改为 `LLM_TRACE=1` 才打印，默认关闭。
+2. Gemma 4 的 `hd=256` 注意力在 `plen <= 64` 时走按头分块的向量化路径，长上下文仍走既有
+   large-hd 路径；按头分块路径的输出累加按 8 展开，保持顺序浮点加法顺序。16-token Gemma
+   profile（`devcmd /dev/gpu prof`）中 `attention_decode_gqa` 总计/最小值从
+   56371/18432 us（1050 次调用）降到 45576/10240 us。256-token 解码旧/新为 19.90/19.86 tok/s，
+   长上下文吞吐不变。
+3. 解码 GEMV 启动上限改为 `gemv_warp_cap=512`（多列预填充保持 256）。同一可执行文件在 16-token
+   Gemma 上 A/B：`KUDA_GEMV_WARPS=256` 19.42 tok/s，512 为 20.25 tok/s（+4.3%）；Llama、Qwen
+   基本不变（93.5/93.7、29.26/29.25 tok/s）。实验性的 F32 `gemv` 加载展开没有收益，已回退。
+4. `ga10b_client_mem.c` 先用旧版 504 字节大小调用 `SYS_GET_SYS_INFO`（失败再走完整调用），
+   只读取包含 `sys_dma` 的前缀。这只兼容该调用，不保证新旧内核和 libc 可以混用。
+
+**从源码构建。** 使用本节对应的主仓版本及其子模块（`projects` `c3343100`、`hardwares` `9470118a`），
+在干净检出的仓库根目录执行。使用 Arm GNU Toolchain 15.3.Rel2；不要复用其他板型或旧 SDK 的对象文件。
+以下两种构建都使用同一份 cubin。运行时显式指定 `--cubin`，不要使用 rootfs 自带的默认镜像。
+
+```sh
+git submodule update --init projects hardwares
+R=$PWD
+make -C projects/kudacc ewokos="$R" bin/kudacc bin/kudacc-nv
+KUDACC_DIV_SHFL=1 KUDACC_TENSOR=1 projects/kudacc/bin/kudacc -cubin \
+  --expect projects/kuda/scripts/ops_all.tensor.kernels \
+  -o ops_final3.cubin projects/kuda/scripts/ops_all.cu
+```
+
+**新主线系统**（已交叉编译，未在旧板上混用）：上游 `be4c377e3` 更改了 `vsyscall_info_t` 布局，
+内核、libc 和用户态必须配套更新。程序在 `system/build_aarch64/orin.nano/rootfs/bin/llm`；其哈希不同于旧板实测版。
+
+```sh
+make -j6 -C hardwares/nvidia/orin.nano/system ewokos="$R" basic_sys
+make -C projects/llm ewokos="$R" HW=orin.nano ARCH=aarch64
+```
+
+**复现旧板 final3**（需要完整 Git 历史）：实测 SDK 使用 `679d335ac` 的系统接口、`391415ada` 的
+`vfs_write` 和 16 核上限。以下命令只在临时目录组装这一历史环境，不回退当前工作树。只取生成的
+`llm` 配合上述 cubin 在原测试系统上运行，不要用这套历史 SDK 替换新主线系统。
+
+```sh
+O=$(mktemp -d)
+mkdir "$O/projects" "$O/hardwares"
+git archive 679d335ac kernel system | tar -xf - -C "$O"
+git archive 391415ada system/basic/libc/libewoksys/ewoksys/src/vfs.c | tar -xf - -C "$O"
+git -C projects archive c3343100 make.inc kuda llm | tar -xf - -C "$O/projects"
+git -C hardwares archive 9470118a nvidia/orin.nano | tar -xf - -C "$O/hardwares"
+make -j6 -C "$O/hardwares/nvidia/orin.nano/system" ewokos="$O" \
+  CC='aarch64-none-elf-gcc -DMAX_CORE_NUM=16' basic_sys
+make -C "$O/projects/llm" ewokos="$O" HW=orin.nano ARCH=aarch64
+md5 "$O/system/build_aarch64/orin.nano/rootfs/bin/llm" ops_final3.cubin
+```
+
+**旧板实测产物（重编后逐字节一致）。** `llm` MD5 `c788efa24448a974d44f00f7bf2f8442`（733472 B）；kudacc cubin
+`ops_final3.cubin` MD5 `e437d237598623ea0e32bc01b91d2f6a`（1538912 B，83 个核）。命令：
+`llm --gen <model.gguf> --cubin ops_final3.cubin --prompt Count --ctx 2048 --temp 0
+--tokens 1000 --ignore-eos`。
+
+| 模型 | 提示 token | 预填充 ms | 解码 ms | 解码 tok/s | 输出字节 / SHA-256 |
+|---|---:|---:|---:|---:|---|
+| Llama-3.2-1B | 11 | 129 | 10888 | **91.75** | 4250 / `ff87d6da...78a37e` |
+| Qwen3-4B | 9 | 204 | 36252 | **27.56** | 4260 / `69f1052b...5de97c` |
+| Gemma-4-E4B | 10 | 467 | 53708 | **18.60** | 3938 / `a249b4cb...2fb1a3` |
+
+三个输出 SHA-256 与 §8.125/§8.130 完全一致。相对 §8.129/§8.130 的 P 基线，解码为
+91.75 对 90.76（Llama）、27.56 对 27.54（Qwen）、18.60 对 17.91（Gemma）tok/s；短提示预填充
+也更低（Llama 129 对 170 ms，Qwen 204 对 282 ms）。
+
+**验证。** 本次提交的 `test`、`test-nv-null`、`test-coverage`（36/36）和 `test-kcaps` 通过；
+双 GPU 构建通过 83 个 NV 核和 60 个 Adreno 核的装载格式校验，Adreno 镜像与 §8.130 逐字节一致。
+KUDA 宿主 ASan/UBSan 测试通过 46 项 API、185 项图执行检查。未做 RISC-V 链接验证。板端
+`opseq` 使用最终 cubin：**88 OK、5 个已知容差 FAIL、7 SKIP**。Gemma 256-token A/B：旧
+19.90 对最终 19.86 tok/s；Gemma 1000-token 输出哈希逐字节一致。
+
+<a id="orin-kudacc-three-final"></a>
+
+### 8.132 Orin Nano：三模型 kudacc / nvcc 对照与 final3 单轮基准（2026-12-19）
+
+**已有同程序对照：`Count` 生成 1000 个 token。** 每行比较同一轮实验中的两份镜像，差值为
+`(kudacc 吞吐 / nvcc 吞吐 − 1) × 100%`。三模型的生成正文均与各自的 nvcc 对照逐字节一致。
+
+| 模型 | kudacc 版本与数据来源 | kudacc 解码 tok/s | nvcc 解码 tok/s | 相对 nvcc | kudacc / nvcc 预填充 tok/s（128 token） |
+|---|---|---:|---:|---:|---:|
+| Llama-3.2-1B-Instruct | [tanh320 · §8.128](#orin-kudacc-nvcc) | 91.25 | 92.79 | −1.66% | — |
+| Qwen3-4B-Instruct-2507 | [P · §8.130](#orin-kudacc-prefill) | 27.54 | 27.17 | +1.34% | 60.13 / 88.84 |
+| Gemma-4-E4B-It | [P · §8.130](#orin-kudacc-prefill) | 17.91 | 17.13 | +4.53% | 43.51 / 57.77 |
+
+Llama 为单对测量；Qwen 和 Gemma 按每份镜像两轮解码总耗时计算，百分比在吞吐取整前计算。
+后两者的解码更快，但 128 token 预填充仍慢于 nvcc。`—` 表示该组没有对应数据。
+**以上不是 final3 的相对性能**：§8.131 更换了推理程序，不能用旧程序的 nvcc 结果计算 final3 的增益。
+
+**单轮基准。** 以下数据取自 §8.131 的三份 kudacc 原始日志（05:28–05:31），不是新一轮交错测试的均值。
+三次 `Count` 均以 `finish=length` 结束，加载的 83 个核的代码长度和 FNV 指纹与 K 一致。
+首个 token 来自预填充，解码吞吐按 999 步计算。合计为预填充加解码，不含模型加载。
+
+| 模型 | 提示 token | 预填充 ms | 解码 ms | 合计 ms | 解码 tok/s |
+|---|---:|---:|---:|---:|---:|
+| Llama-3.2-1B-Instruct | 11 | 129 | 10888 | 11017 | 91.75 |
+| Qwen3-4B-Instruct-2507 | 9 | 204 | 36252 | 36456 | 27.56 |
+| Gemma-4-E4B-It | 10 | 467 | 53708 | 54175 | 18.60 |
+
+| 1000 token 正文 | 字节数 | SHA-256 |
+|---|---:|---|
+| Llama | 4250 | `ff87d6da59bb7158529f30aabe49af3441b10d70e6c4124bab158286bb78a37e` |
+| Qwen | 4260 | `69f1052bcce73cd4e133f652b3f1c831d23d823201efcfb28b361bae745de97c` |
+| Gemma | 3938 | `a249b4cbc9855495d4c75f30f5426308c43730ac5fdce5c6553e5f284c2fb1a3` |
+
+**交错对照方法（待实测）。** 两组共用 §8.131 的推理程序，只切换 cubin。N 是固定的 nvcc 对照，未用 K 的新版算子重编，
+因此比较的是两份镜像，不单独衡量编译器后端。不要拿 §8.130 的旧程序耗时做分母。
+
+| 产物（板端路径） | 核数 | 字节数 | MD5 |
+|---|---:|---:|---|
+| `/mnt/bin/llm_final` | — | 733472 | `c788efa24448a974d44f00f7bf2f8442` |
+| K · kudacc `/mnt/kudacc/ab87dec17/final3.cubin` | 83 | 1538912 | `e437d237598623ea0e32bc01b91d2f6a` |
+| N · nvcc `/mnt/kudacc/ops_AB_NVNOW1217.cubin` | 87 | 2098848 | `210480756aea753cc0e0aff9219629ff` |
+
+`<model>` 分别替换为 `llama.gguf`、`qwen.gguf`、`gemma-4-E4B-it-Q4_K_M.gguf`，`<image>` 使用表中的完整路径。
+先测生成，再独立测预填充；每项、每模型按 **K → N → N → K** 运行，保持 `pipeline=1 prof=0`，关闭启动 trace。
+不要设置 `KUDA_GEMV_WARPS`：手动设置会同时覆盖解码和多列预填充上限，即使设为 512 也不同于默认的 512/256。
+
+```sh
+/mnt/bin/llm_final --gen /nvme/models/<model> --cubin <image> --prompt Count --ctx 2048 --temp 0 --tokens 1000 --ignore-eos
+/mnt/bin/llm_final --bench /nvme/models/<model> --cubin <image> --ctx 2048 --pp 128 --tg 16
+```
+
+### 8.133 Orin Nano：Gemma/Qwen 解码融合与 SM 均衡启动几何（2026-12-19）
+
+**目标.** 在不改变贪心输出的前提下，让三模型解码继续逼近 102.4 GB/s 内存带宽上限。所有改动
+都在常驻解码路径；预填充路径除共用 launch helper 外未改。
+
+**落地改动.**
+
+- **Qwen K=2560 单轮 AN 表.** `q4k_gemv3r_rope_an_2560` 与 `q4q6k_gemv3r_rope_an_2560`
+  将 super-block 分段特化为 `SEG=10`（K=2560 正好 10 个 super-block），去掉原先 SEG=8 带来的
+  第二轮外层建表/同步。
+- **独立 Q6 split-K 内核.** 新增 `q6k_gemvrs`，对打包 Q6_K 的 `groups` 144..256（Gemma/Qwen 的
+  N=2560 down 投影）做 grid.y=2 split-K；共享部分和只在它内部。AN 与 Q4/Q6 混合内核改用干净的
+  `t6_run_at_an`，把 split 代码从 AN 内核移出后其寄存器/占用率恢复（内联版本曾让 Llama 的
+  `q4q6k_gemv3r_rope_an` 慢约 0.19 ms/token）。
+- **512 线程 RMS+残差+缩放+归约.** `rms_add` / `rms_add_scale_norm` 增加 `cols=2560` 的
+  512 线程、每线程 5 元素展开路径（其余 4 的倍数走标量回退）；旧的 64 线程特化路径删除，单 token
+  解码时它只在一个 SM 上跑单 block，每次约 27 us。
+- **融合 per-head RMS norm + rope.** 新内核 `rms_rope_qk` 一次 launch 完成 query/key 的 per-head
+  RMS norm 与 NeoX rope，Qwen（`qk_norm`，含可选 freq scaling）和 Gemma（q/k 生成层）共用；
+  block 按 pair 数选择（hd512=256，hd256=128，hd128=64）。
+- **Gemma GELU FFN 与 PLE GELU 融合.** `q4k_ffn_an_2560` 用 `eps < 0` 选择 GELU，使 Gemma 稠密
+  gate/up + silu-mul/FFN norm 走融合 AN 内核；`gemv_f32_gelu` 将 Gemma `inp_gate` 的 F32 GEMV
+  与 PLE GELU 乘融合。F32 `gemv` 解码改用 128 线程 block、warp 上限 384。
+- **启动几何.** FFN AN 在 `ffg` 576..1024（Qwen 608、Gemma 640）用 160 warps / block320，其余
+  维持 192/256；纯 Q4 QKV AN warp 上限改为 192；Gemma 注意力在 hd256/512 短上下文用 512 线程
+  block-per-head（plen>64 保留 large-hd 路径，1000 token A/B 证明长上下文该路径更慢）；
+  `q6k_rowr` 改为按 K 个输出并行（K 线程，block64），不再每个 super-block 单线程。
+
+**解码速度（1000 token，prompt Count，ctx2048，temp 0，无 profile）.**
+
+| 模型 | 旧（§8.132/final3） | 新（final4） | 提升 | 输出 SHA-256 |
+|---|---:|---:|---:|---|
+| Llama-3.2-1B | 10888 ms / 91.75 tok/s | **10841 ms / 92.15 tok/s** | +0.4% | 4250 / `ff87d6da...78a37e` |
+| Qwen3-4B | 36252 ms / 27.56 tok/s | **35247 ms / 28.34 tok/s** | +2.8% | 4260 / `69f1052b...5de97c` |
+| Gemma-4-E4B | 53708 ms / 18.60 tok/s | **48430 ms / 20.63 tok/s** | **+10.9%** | 3938 / `a249b4cb...2fb1a3` |
+
+短上下文（32 token，ctx512）重复测量：Llama ~95.6 tok/s，Qwen ~31.5 tok/s，Gemma ~22.4 tok/s。
+三模型 1000 token 输出 SHA-256 均与参照完全一致（去除 CLI 计时行后的解码文本字节）；Gemma 与
+Qwen 的长输出哈希在最终 cubin 重建后已复核。
+
+**制品.** `llm` MD5 `cefecde118f1a16ef31b7b63dda4ef52`（733696 B）；cubin
+`ops_final4.cubin` MD5 `90a6b56bfe0b89430663d2b3a643705f`（1607368 B；内核账本新增
+`q6k_gemvrs`、`rms_rope_qk`、`gemv_f32_gelu`）。板上 `opseq_pool1218` 对 nvcc 参照：
+**97 OK / 7 FAIL / 28 SKIP**，7 个失败身份与既有记录相同（`idx_scores`、四个 AN fp-residual
+用例、`gqa3_llama`、`gqa3_llama_w8`）；宿主 `test`、`test-nv-null`、`test-coverage` 39/39 与
+`test-kcaps` 全通过。
+
+**撤回/否决的实验.** Gemma 全上下文 block-per-head 路径只有 17.9 tok/s（撤回）；hd256 注意力
+输出拆两个 position 组更慢（19.0 tok/s，已回退到单组向量化循环）；Q6 split 放宽到 Llama 的
+groups=128 会回退（收紧到 groups>=144）；q4k_gemv block640 慢于 512/320。
+
+### 8.134 Orin Nano：GQA3 占用率与长上下文注意力输出拆分（2026-12-19）
+
+**改动.** `attention_decode_gqa3` 在 NV 上改用 10240 个 float 共享内存（40 KB；QC 目标保持
+8192 以通过 Adreno shader 编译），使 Qwen hd128/G4 每个 KV head 可启动 19 warps（608 线程）而非
+15；Llama hd64 保持原来的 16-warp 上限。Gemma hd256 注意力使用 768 线程 block（24 warps），
+大上下文 hd 路径把输出累加按连续位置切成 `blockDim/hd` 份，保持完整 8 路 `gqa_v8` 展开并在
+shared 中合并部分和。三模型 1000-token 参照哈希仍全部一致。
+
+**长上下文解码（1000 token，Count，ctx2048，temp 0）.**
+
+| 模型 | final3 | final4 | final5 | 相对 final3 | SHA-256 |
+|---|---:|---:|---:|---:|---|
+| Llama-3.2-1B | 91.75 tok/s | 92.15 | 91.4–92.2 | 基本持平 | `ff87d6da...` |
+| Qwen3-4B | 27.56 tok/s | 28.34 | **29.40 tok/s** | +6.7% | `69f1052b...` |
+| Gemma-4-E4B | 18.60 tok/s | 20.63 | **21.00 tok/s** | +12.9% | `a249b4cb...` |
+
+短上下文 32 token 解码保持 Llama ~95.6、Qwen ~31.4、Gemma ~22.4 tok/s。
+
+**制品.** `llm_final5` MD5 `05be7e73ba28cbcf191307146b6a5d5a`（733696 B）；
+`ops_final5.cubin` MD5 `674dc0f8492ff35ea2e1c41c11820b75`（1624264 B）。板上
+`opseq_pool1218`：**97 OK / 7 FAIL / 28 SKIP**，七个失败身份不变；宿主 `test`、
+`test-nv-null`、`test-coverage` 39/39 与 `test-kcaps` 全部通过。
+
+### 8.135 Orin Nano：去除 Gemma 融合 FFN 的冗余输入 norm（2026-12-19）
+
+Gemma 融合 FFN 分支（`g4_an`）原先用 `k_rms_add_scale_norm` 计算出 FFN 输入归一化，
+但随后 `q4k_ffn_an_2560` 内部的 `an_build` 已从残差 `bx2` 与 `ffn_norm` 重新构造归一化。
+现在该分支只用 `k_rms_add` 计算 post-attention 残差；post-FFN 残差与层尾归一化保持不变。
+短上下文 32 token 解码 1382 ms（22.43 tok/s），Gemma 1000 token 长上下文 47560 ms
+（21.00 tok/s），SHA-256 `a249b4cb...2fb1a3` 仍一致。`llm_final6` MD5
+`4d91e2b5465fefa4c79873f06ede1962`（733696 B）替换 `llm_final5`；cubin
+`ops_final5.cubin` 未变。板上 opseq 仍为 97 OK / 7 FAIL / 28 SKIP；宿主 `test`、
+`test-nv-null`、`test-coverage` 39/39 与 `test-kcaps` 全部通过。
+
+<a id="orin-kudacc-final86-nvcc"></a>
+
+### 8.136 Orin Nano：最终 86 核制品与 nvcc 对照（2026-12-19）
+
+最终版使用 `llm_final6`，并合入 incoming-phi 活跃期修复、Q6 原始布局权重地址绑定与
+首段直写、Q4 FFN/QKV 单 warp 构表。没有通过降低量化精度或改变累加顺序取得收益。
+最终生产镜像包含 86 核；相比已验证的 85 核组合，只新增 `attention_decode_gqa2w`，
+原核代码、常量及资源声明相同。
+
+**制品身份。**
+
+| 制品 | 大小（B） | 核数 | MD5 |
+|---|---:|---:|---|
+| `llm_final6`（本轮实测） | 733648 | — | `4d91e2b5465fefa4c79873f06ede1962` |
+| 最终 kudacc `v.cubin` | 1643784 | 86 | `443e29ee00e2420f5143636c35c099c6` |
+| 历史固定 nvcc `ops_AB_NVNOW1217.cubin`（T） | 2098848 | 87 | `210480756aea753cc0e0aff9219629ff` |
+| 从最终算子源码重建的 nvcc `t.cubin`（t） | 2168992 | 90 | `baaa077bd12cf10a8e645eb386a72c22` |
+
+新 nvcc 使用 CUDA 13.5.37，命令为 `nvcc -arch=sm_87 -cubin --resource-usage -o ops.cubin scripts/ops_all.cu`。
+其源码来自最终算子的冻结快照，包含 kudacc 的全部 86 个入口；额外四核为
+`q4k_gemvc8r2`、`tf32rate_gemm`、`tiled_gemm`、`wmma_gemm`。
+新旧 nvcc 是不同制品，必须分别统计，不能沿用 T 的成绩作为 t 的成绩。
+由于入口集合及目标预处理分支仍有差别，本节比较完整生产镜像，不将结果解释为完全相同核路径的纯编译器差距。
+
+**最终三模型正式对照（v 对新 nvcc t）。** 每模型完成 `vttv`、`tvvt` 两组，
+每个镜像各 4 轮，共 24 轮。全部使用 Count、ctx2048、temp 0、1000 token、`--ignore-eos`，
+同一个 `llm_final6`，`pipeline=1 prof=0`，不启用 `llm --prof`。
+首 token 来自 prefill，decode 实际计 999 步；吞吐为 `3996000 / 四轮 decode 总毫秒`，
+相对收益为 `100 × (nvcc 总毫秒 / kudacc 总毫秒 − 1)`，不平均已取整的 tok/s。
+
+| 模型 | kudacc 平均 decode（ms） | nvcc 平均 decode（ms） | kudacc（tok/s） | nvcc（tok/s） | kudacc 相对 nvcc |
+|---|---:|---:|---:|---:|---:|
+| Llama-3.2-1B | 10704.25 | 10274.25 | **93.327** | **97.233** | **−4.017%** |
+| Qwen3-4B | 33743.75 | 33814.00 | **29.605** | **29.544** | **+0.208%** |
+| Gemma-4-E4B | 47216.00 | 46967.75 | **21.158** | **21.270** | **−0.526%** |
+
+新对照下 Llama、Gemma 尚未反超；Qwen 两组均略快，但 0.208% 是本轮观测差值，
+不是统计显著性结论。下面保留的“Llama 领先 0.238%”仅适用于历史固定 T，不能移用于新 t。
+
+**原始交错轮次（decode ms，按执行顺序）。**
+
+| 模型 | 顺序 | 四轮耗时 | 该组相对收益 |
+|---|---|---|---:|
+| Llama | `vttv` | 10703, 10275, 10273, 10704 | −4.013% |
+| Llama | `tvvt` | 10271, 10706, 10704, 10278 | −4.021% |
+| Qwen | `vttv` | 33750, 33806, 33816, 33738 | +0.199% |
+| Qwen | `tvvt` | 33801, 33744, 33743, 33833 | +0.218% |
+| Gemma | `vttv` | 47179, 46976, 46973, 47194 | −0.449% |
+| Gemma | `tvvt` | 46973, 47300, 47191, 46949 | −0.602% |
+
+同轮短 prompt prefill 的四轮均值如下；这不是 128-token prefill benchmark，不与 §8.130 的 pp128 混算。
+
+| 模型 | prompt token 数 | kudacc prefill（ms） | nvcc prefill（ms） |
+|---|---:|---:|---:|
+| Llama | 11 | 78.50 | 66.25 |
+| Qwen | 9 | 227.25 | 194.75 |
+| Gemma | 10 | 354.50 | 313.25 |
+
+全部 24 轮均验证应用/镜像 MD5、实际加载核 text 长度/FNV、前后 GPU 空闲与客户端释放，
+两侧正文均逐字节匹配固定参考；没有使用旧 T 数据或失败半组。
+
+| 模型 | 正文字节数 | SHA-256 |
+|---|---:|---|
+| Llama | 4250 | `ff87d6da59bb7158529f30aabe49af3441b10d70e6c4124bab158286bb78a37e` |
+| Qwen | 4260 | `69f1052bcce73cd4e133f652b3f1c831d23d823201efcfb28b361bae745de97c` |
+| Gemma | 3938 | `a249b4cbc9855495d4c75f30f5426308c43730ac5fdce5c6553e5f284c2fb1a3` |
+
+**历史固定 nvcc 对照与最终版单轮回归（不计入上表）。**
+
+| 模型 | 最终 kudacc（tok/s） | 历史固定 nvcc T（tok/s） | 相对 T | 验证范围 |
+|---|---:|---:|---:|---|
+| Llama-3.2-1B | **93.323** | 93.101 | **+0.238%** | 两个完整正反交错组，每镜像 4 轮 |
+| Qwen3-4B | 29.61 | — | — | 最终版单轮 33743 ms，正文通过；没有有效 T 对照 |
+| Gemma-4-E4B | 21.18 | — | — | 最终版单轮 47164 ms，正文通过；没有有效 T 对照 |
+
+Llama 原始 decode 毫秒：`vTTv = 10702, 10728, 10735, 10712`，
+`TvvT = 10725, 10703, 10702, 10733`。两组分别领先 0.229% / 0.248%，
+汇总每步减少 25.526 µs。Qwen/Gemma 的单轮回归不参与这两组汇总，也不与 §8.132 的旧应用成绩拼接。
+
+**旧 T 的 Qwen 补测无效。** `llm_final6` 按 10240 个 float（40 KB）scratch 为
+hd128/G4 选择 19 warps，而 T 的 `attention_decode_gqa3` 仅声明 8192 个 float（32 KB）。
+核内 `W * G * (hd + 3) + 3 <= GQA3_SMEM` 不满足，落入标量回退，正文分叉且触发运行器
+230 秒总超时；板端随后自然退出并释放 GPU，但正文为 5039 B，不等于参考的 4260 B。
+该轮不计性能，也不拼接未完成的交错组；新 nvcc 已核对 GQA3 为 40960 B、
+GQA2 为 44352 B，以匹配最终应用契约。不能把这次异常慢速当作 kudacc 收益。
+
+**正确性边界。** 85 核优化组合的 94 项针对性数值测试通过；最终 86 核镜像的六轮 dialog
+正文一致，三模型各 1000-token 正文与固定参考逐字节一致，加载核 text 长度/FNV 与制品身份匹配。
+这不等于历史全算子套件的已知失败已消失；新 nvcc 本轮完成的是上述三模型端到端验证，并非全算子数值套件重测。
+
+<a id="orin-kudacc-full-rebuild"></a>
+
+### 8.137 Orin Nano：完整重编检查点与 decode / MTP K=3 能力边界（2026-12-19）
+
+**本轮身份独立于 §8.136 与未清理检查点。** 编译器、全部算子聚合 TU、LLM 的 gguf/tok/engine/CLI、KUDA core/BSP
+及远程 GPU 客户端均从冻结源码重建，不使用单核拼接镜像。CUDA 参考使用 aarch64 环境中的
+sbsa CUDA 13.5.37。用户态沿用正在运行的旧板系统所匹配的 SDK；未升级内核、libc 或 gpud。
+GPU 客户端必须使用该 SDK 的完整 `ewoksys` 头文件，不能混入新主线的 `sys_klock_stats` 声明。
+
+| 制品 | 大小（B） | 核数 | MD5 |
+|---|---:|---:|---|
+| 清理版完整重编 `llm` | 742288 | — | `e50227c1750efacaa72634c1a29bd82c` |
+| 清理版 kudacc `kudacc.cubin` | 1621456 | 88 | `99a285a51c9bad6af607f18c65b05f96` |
+| 清理后同源 nvcc `nvcc.cubin` | 2229728 | 92 | `ffc6b9c37789da24a61d3c3c8fed6f7b` |
+
+制品、源码/SDK 快照、构建日志与核 text 长度/FNV/SHA-256 清单保存在交付归档
+`<artifacts-dir>/final1219-clean/`，板端对应 `/mnt/kudacc/final1219-clean/`。仓库制品同步为 `projects/kuda/cubin/ops.cubin`
+（nvcc）、`ops.fatbin`（nvcc，2774664 B，MD5 `6ab4a7fe285d6f49c522e6c03c4f7659`）与
+`ops.orin.cubin`（kudacc）。默认镜像仍是 nvcc，测试显式选择文件，不通过目录或旧 `ops.kfatbin`
+解析。原始日志采用独立身份，不沿用此前候选的性能数字。
+完整聚合构建发现 FFN 的 `T4_PACK_WARP` 已被前一个包含文件取消定义；现在直接调用
+`T4_PACK_WARP_STRIDE(..., 32)`，与默认包装宏具有相同构表布局，未改变数学路径。
+
+**复现完整重编。** 解压本检查点的源码/SDK 快照到 `R`，使用 Arm GNU Toolchain 15.3.Rel2，
+在新目录执行下列命令；不要从主工作树复制旧 `.o`。第一条复制只在这个临时快照中进行，
+不修改当前主线的系统接口。
+
+```sh
+R=/path/to/frozen-source-sdk
+mkdir -p "$R/images"
+cp "$R/system/build_aarch64/orin.nano/include/ewoksys/sys.h" "$R/system/basic/libc/libewoksys/ewoksys/include/ewoksys/sys.h"
+make -j6 -C "$R/projects/kudacc" ewokos="$R" bin/kudacc bin/kudacc-nv
+KUDACC_TENSOR=1 KUDACC_DIV_SHFL=1 "$R/projects/kudacc/bin/kudacc" -cubin --expect "$R/projects/kuda/scripts/ops_all.tensor.kernels" -o "$R/images/kudacc.cubin" "$R/projects/kuda/scripts/ops_all.cu"
+make -C "$R/hardwares/nvidia/orin.nano/system/libs/ga10b" ewokos="$R" HW=orin.nano ARCH=aarch64 "$R/system/build_aarch64/orin.nano/lib/libga10br.a"
+make -C "$R/projects/llm" ewokos="$R" HW=orin.nano ARCH=aarch64
+```
+
+nvcc 使用同一冻结 TU，`-arch=sm_87 -cubin --resource-usage`；另独立重建 `-fatbin`。
+
+**实测协议。** Count、ctx2048、temp 0、1000 token、`--ignore-eos`，两侧使用同一完整重编 `llm`。
+每模型执行 `knnk`、`nkkn`，每镜像四轮；开始每个模型前冷复位并重挂 NVMe/NFS，
+先用 nvcc、kudacc 各生成 32 token 暖机（不计入正式数据），前后检查 GPU 客户端为空，`pipeline=1 prof=0`，不传 `--prof`，不设置 `LLM_PHASE`、`LLM_TRACE` 或
+`KUDA_GEMV_WARPS`。吞吐按 `3996000 / 四轮 decode 总毫秒`，不用已取整的 tok/s 求平均。
+板端应用/镜像 MD5、实际装载的每个核的 text/FNV、自然退出与完整正文 SHA-256 均须通过。
+
+**清理版正式 decode 对照。** 每镜像四轮，24 次生成均自然结束，全部核装载指纹与
+三模型 1000-token 正文 SHA-256 通过。本轮比较完整生产镜像，入口集合与目标预处理分支
+仍有差别，不解释为完全相同核路径的纯编译器差距。
+
+| 模型 | kudacc 平均 decode（ms） | nvcc 平均 decode（ms） | kudacc（tok/s） | nvcc（tok/s） | kudacc 相对 nvcc |
+|---|---:|---:|---:|---:|---:|
+| Llama-3.2-1B | 10477.25 | 10070.00 | **95.349** | **99.206** | **−3.887%** |
+| Qwen3-4B | 33886.25 | 33829.00 | **29.481** | **29.531** | **−0.169%** |
+| Gemma-4-E4B | 47887.50 | 46430.00 | **20.861** | **21.516** | **−3.044%** |
+
+| 模型 | `knnk` decode ms | `nkkn` decode ms | kudacc / nvcc 短提示 prefill 均值（ms） |
+|---|---|---|---|
+| Llama | 10603, 10068, 10074, 10398 | 10067, 10503, 10405, 10071 | 74.25 / 64.25 |
+| Qwen | 33880, 33826, 33830, 33891 | 33831, 33876, 33898, 33829 | 198.00 / 194.00 |
+| Gemma | 47878, 46425, 46431, 47895 | 46417, 47886, 47891, 46447 | 323.00 / 284.50 |
+
+Qwen 的 nvcc prefill 四轮为 169, 269, 169, 169 ms，均值保留这次波动，不剔除单轮异常；
+这些是 Count 短提示，不是 pp128。0.169% 是本轮观测差值，不作统计显著性判断。
+三模型此制品均未反超本轮新 nvcc。此前 88 核候选的 Gemma 21.486 对 21.343 tok/s
+属于另一组程序/镜像，不能覆盖本次完整重编结果。
+
+**MTP 不是通用的三 token 验证开关。** CLI 无 `--mtp` 参数，原生 MTP 的请求方式为
+`export LLM_SPEC=mtp`；只有带 MTP 块的 qwen35 模型才会启用草稿器。当前 Llama-3.2-1B、
+Qwen3-4B 与 Gemma-4-E4B 三个模型不带该块，CLI 明确打印
+`llm: LLM_SPEC=mtp: the model has no MTP block`，随后回到普通 decode。
+`LLM_SPEC_K` 只支持草稿数 1/2，设为 3 会回退为 1；三 token 验证对应两个草稿，不能混称 K=3。
+即使设置了环境变量，没有非零 `spec draft`/`accepted` 统计也不能记为 MTP 性能或加速。
+
+**配置上板验证已完成。** 两镜像分别设置 `LLM_SPEC=mtp`、`LLM_SPEC_K=3`、
+`LLM_SPEC_FORCE=0`，每模型按 nvcc → kudacc 各运行一次 1000 token，共六次。六次均打印
+“the model has no MTP block”，草稿数/接受数均为 0，正文 SHA-256 与普通 decode 相同。
+因此本场景的有效 MTP 吞吐与加速比均为 **N/A**；下面只保留回退日志耗时，不当作 MTP 基准，
+也不与正式四轮均值计算“开启 MTP 的收益”。
+
+| 模型 | 请求 MTP 后的实际行为 | kudacc / nvcc 回退 decode（ms） | 草稿 / 接受 |
+|---|---|---|---|
+| Llama | 普通 decode，MTP 未启用 | 10415 / 10080 | 0 / 0 |
+| Qwen | 普通 decode，MTP 未启用 | 33883 / 33814 | 0 / 0 |
+| Gemma | 普通 decode，MTP 未启用 | 47951 / 46409 | 0 / 0 |
+
+**六轮对话验证已完成。** 每模型、每镜像都执行六轮对话的普通/lookup 两个 pass，
+各 12 个 turn 记录，六次均为 `text same`；最大提示长度分别为 Llama 390、Qwen 388、
+Gemma 387 token，覆盖超过 257 token 的上下文。草稿/接受仍为 0，不能据此声称投机路径生效。
+这是各镜像内部两 pass 的文本一致性检查，不是两镜像对话输出互相比对。
+30 次 1000-token 生成（正式 decode 24 次 + MTP 请求六次）正文均匹配固定参考。
+
+**完整重编揭示并清理的残留。** 未清理检查点的 `llm`/kudacc/nvcc MD5 分别为
+`6b36ce231090b3a6a3adfcb1539ff6db` / `a0345c95436d9c279bab522fceb487a9` /
+`980f1f6035fafacfc5af0f10f4bb574b`，其 Llama/Qwen 完整交错组通过，但 Gemma 冷启 prefill
+在 `rms_add` 处失败（`trapped addr=80000000`、`sem timeout`），不计性能。
+根因是残留的 64 线程/40 元素 RMS 特化扩大了整个核的静态寄存器声明：
+`rms_add` 168、`rms_add_scale_norm` 184 GPR；512 线程分别需要 86016/94208 个寄存器，
+超过 SM 的 65536。删除这两个未使用的特化，保持实际 512 线程计算与归约顺序不变；清理后为 56/64 GPR，
+512 线程占用 28672/32768 个寄存器，均可合法启动。
+
+s17 删除冗余掩码后，`pair_byte_rows` 原先只接受带掩码的地址，导致 8 条配对/展开 STG
+退化成 4 条。现在 matcher 也接受已对齐的无掩码地址，仍须通过 `row_increment` 的
+512 字节基址、4×iv、iv<32 证明；原有六模式断言及完整控制流回归通过，未放宽测试。
+对齐删除只处理 trivial ALU source，避免在返回 false 时隐式插入 MOV。
+同时撤回 s11 与 FFN 的指针提升，恢复循环内计算地址，消除末次构造越界指针的风险；
+删除未证实收益的 FFN64 启动自适应。失败检查点保留在独立目录，不拼接其成绩。
+
+**当前验证边界。** 清理版完整 NV 88 核覆盖门禁、无重定位装载格式、kmeta 契约、NULL 指针
+8 次启动、SASS 24 项金标、前端/代码生成/打包与 C/RV 契约宿主测试、原控制流回归均通过。
+NV/QC 正负覆盖门禁 39/39 与 kcaps 声明/ES320 profile 一致性检查通过，
+并用确切 Orin 冻结快照复核，避免并行 gfx1151 入口影响该结果。
+主工作树的 NV 重编同样逐字节复现此镜像；并行 gfx1151 入口改动不进入本次 Orin 提交。
+从归档解压到无旧对象的全新目录再次完整重编，清理版 `llm` 与 kudacc 镜像逐字节复现上述 MD5。
+完整三模型 24 轮正式 decode、六次 MTP 请求配置检查与六次六轮对话检查均完成。
+不沿用此前 Gemma 候选的领先数字，全算子历史数值差异仍不在此宣称消除。
+
+<a id="orin-kudacc-regression-fix"></a>
+
+### 8.138 Orin Nano：完整重编性能回退定位与修复（2026-12-20）
+
+**定位。** 固定 §8.137 的同一个 `llm`（MD5 `e50227c1750efacaa72634c1a29bd82c`），
+旧候选 cubin 仍为 21.49、回退 cubin 为 20.86 tok/s，排除程序变更与缺核为主因。
+两侧 GPU 队列剖面均为 499489 次启动，timestamp errors=0；新增累计排队耗时主要为
+`attention_decode_gqa` 864505 us、`q6k_gemvr` 331934 us、`rms_add` 165304 us、
+`rms_add_scale_norm` 69145 us。FFN 累计耗时基本相同。队列时间包含 WFI/间隙，不视作纯指令周期。
+
+**两处修复。** 撤回上下文对齐证明驱动的冗余掩码消除，保留低成本的字对齐寻址形式；
+此前少了 LOP3，却增加 IMAD.WIDE/IADD3，并使 RMS 寄存器数升高。单变量恢复该策略使
+Gemma 20.80→21.03 tok/s。非 tensor 核的 shared-load 合并不得越过已存在的消费者、同步或
+内存副作用；tensor fragment 保持既有合并。只换注意力核、其余 87 核字节不变，Gemma
+21.09→21.44 tok/s，解释剩余损失。恢复旧 IMMA 等待无收益；fragment 预取门控变更的产物
+逐字节不变，两者均未并入修复。未采用全局关闭 shared 合并或未经实测的 phi 合并回退。
+
+**制品。** 修复 cubin 1642096 B、88 核，MD5 `a865df388938a36796734fef5572ade3`；
+源码主工作树完整重编逐字节复现。基线仍是 §8.137 的 `99a285a51c9bad6af607f18c65b05f96`，
+nvcc 参考仍为 `ffc6b9c37789da24a61d3c3c8fed6f7b`。原始记录位于交付归档
+`<artifacts-dir>/orin-regression1219/`。
+
+| 模型 | 修复前 tok/s | 修复后 tok/s | 同轮提升 | nvcc 单轮参考 tok/s |
+|---|---:|---:|---:|---:|
+| Llama | 95.965 | 96.183 | +0.226% | 99.127 |
+| Qwen | 29.495 | 29.646 | +0.512% | 29.541 |
+| Gemma | 20.833 | 21.476 | **+3.088%** | 21.430 |
+
+同一个程序、Count、ctx2048、temp0、1000 token、ignore-eos、prof0/pipeline1；
+每模型修复前后各四轮，顺序 `fkkf`、`kffk`，再测 nvcc 一轮。27 段完整正文及装载核指纹
+全部通过；吞吐按四轮总 decode 毫秒计算。nvcc 仅单轮，不用它宣称正式反超；
+本轮数据不与 §8.137 的另一电源周期拼接。Gemma 已恢复旧候选约 21.49 tok/s 的水平。
+
+新增编译器测试覆盖可合并连续加载、早消费、volatile 与中间共享写入，原控制流断言保留且通过；
+新增 GPU 用例覆盖 Gemma hd256/512 的 plen1/512/513。修复前生产镜像与修复镜像的
+15 项 GPU 对拍逐位一致（Gemma 六项、GQA2 六项、softcap/RMS/Q6 down 各一项），
+0 FAIL、0 SKIP、无 NONDETERMINISTIC；这不是以 nvcc 为 A 侧的全算子验收。
+三个模型各六轮对话的两 pass 均为 `text same`。旧 softcap 用例漏传 cap，已补齐测试参数。
+仓库 `projects/kuda/cubin/ops.orin.cubin` 已更新为本修复的 `a865df...`；§8.137 的
+`99a285...` 是此前提交检查点和本轮修复前基线，完整制品仍保存在其独立目录。
+不据此宣称历史全算子差异已消失。本次修复按独立范围交付，不包含并行模块改动。
+
+<a id="orin-kudacc-hd64-sequential"></a>
+
+### 8.139 Orin Nano：HD64 顺序归约交付数据（2026-12-20）
+
+将现有五项顺序归约展开用于 `HD == 64`，每组先加载 15 个共享标量，再按原顺序累加，
+改善加载重叠和循环开销，不改变浮点累加顺序。以下为相对修复基线 `a865df...` 的最终验证数据。
+
+| 模型，每侧四轮 | 基线 tok/s | 顺序展开 tok/s | 变化 |
+|---|---:|---:|---:|
+| Llama | 96.164 | 96.681 | +0.537% |
+| Qwen | 29.685 | 29.689 | +0.014% |
+| Gemma | 21.520 | 21.518 | -0.012% |
+
+独立 GPU 队列剖面中，每侧两轮、每轮 16160 次 HD64 调用，累计耗时均值
+724.289→690.513 ms（-4.663%），最小耗时 15.360→13.312 µs。GPR 保持 96，
+text 为 13248 B；原始 nvcc 为 72 GPR，驻留与发射几何不同，不能只按静态指令数比较效率。
+
+9728 组顺序访问映射、9/3/9 项 GPU 对拍及三模型六轮对话通过，零失败、零跳过。
+顺序展开镜像 MD5 为 `f3566ac31f51d94906d36d6b7849e250`；当前交付镜像在此基础上叠加
+§8.140 的 Q4 优化，两节收益分别验证，不能直接相加。
+
+### 8.140 Orin Nano：Q4 优化最终交付数据（2026-12-20）
+
+**交付实现。** `t4_packed<32,1>` 的 SINGLE 路径每次预取两个共享 digit，复用临时量处理
+下一组；BT 下标因式重排使活跃区间与 IMMA 后的 X/XS 地址分离。整数 MMA 和浮点累加顺序
+不变，不增加访存或同步操作。Q4 保持 64 GPR、11584 B text、724 个指令槽。
+
+**相对 `f3566ac...` 的最终性能。** Count、ctx2048、temp0、1000 token、ignore-eos、pipeline1；
+每个实际镜像先预热 32 token，保留全部慢样本。吞吐按总 decode 毫秒计算，不使用 profiling；
+GPU 队列剖面单独计量。
+
+| 验证集 | 每侧轮数 | 基线 tok/s | 交付版 tok/s | 变化 |
+|---|---:|---:|---:|---:|
+| Llama，三个周期汇总 | 20 | 96.567 | 96.755 | +0.194% |
+| Qwen，两个周期汇总 | 10 | 29.479 | 29.496 | +0.059% |
+| Gemma，当前应用 | 2 | 21.492 | 21.517 | +0.117% |
+
+汇总描述多个电源周期，不代表单周期测量。当前生产应用的 Llama 独立检查为
+96.606→96.760 tok/s（+0.160%）。Qwen 汇总保留负样本；Qwen/Gemma 变化较小，
+不宣称稳定性能改善。
+
+| Q4 GPU 队列指标，每侧两轮 | 基线 | 交付版 | 原始 nvcc |
+|---|---:|---:|---:|
+| 每轮调用次数 | 24000 | 24000 | 24000 |
+| 累计耗时均值，ms | 1604.933 | 1584.960 | 1510.777 |
+| 最小耗时，µs | 37.888 | 36.864 | 34.816 |
+
+Q4 累计耗时下降 **1.245%**，少 19.974 ms。同源 nvcc 的 IMMA 热循环为 185 槽、35 条 IMAD，
+kudacc 为 194 槽、45 条 IMAD：残余差距仍涉及地址运算和依赖调度，不能归结为全核体积或
+GPR 数。原始 nvcc 的 Llama 两轮参考为 99.068 tok/s，交付版尚未追平 nvcc。
+
+**验证范围。** 135168 组 BT 地址映射逐项等价；实验程序 46 项、主仓程序 42 项真实 GPU
+对拍全部零失败、零跳过，覆盖随机量化数据、非零 scale/min、subnormal、段边界、尾行、
+零输入及多种线程块，并使用原始和同源 nvcc 独立参照。三模型十五次完整生成的正文 SHA-256
+及装载 text/FNV 指纹全部通过；各六轮、两 pass 的 72 帧完整回复逐条哈希一致。
+已有数值差异声明保持不变，不宣称历史全部算子逐位一致。
+
+**最终产物。** `projects/kuda/cubin/ops.orin.cubin` 为 **1643632 B、88 核**，MD5
+`adc986f1a5cef82e8949ea295f206e31`。当前源码及生成的 NV/QC 三列台账严格重编逐字节复现，
+满足 15 条语义规则。相对 §8.139 镜像只改变 `q4k_gemvr`，其余 87 核 text 不变；原始
+`ops.cubin` / `ops.fatbin` 保持不变。交付仅包含 HD64 与 Q4 源码优化、对应数值测试和
+重编镜像，不包含实验性 NV 编译器改动或诊断代码。
+
+### 8.141 Orin Nano：硬件 profile 与 nvcc 四轮对照（2026-12-20）
+
+**硬件模型。** `kudacc --target orin.nano --hardware-profile` 查询 GA10B/sm_87 的资源、时序和
+调度策略，身份与 `--caps` 的 GLSL/语义能力分开。模型用于共享内存门控、GPR 声明与分配、
+循环展开、IMMA 加载分组、加载优先级及全局/共享访存调度窗口。8 槽 LSU 地址保护、
+4 槽谓词保护和 13-cycle 宽地址高半等待保持不变；未确认的硬件容量不用于放宽门控。
+能力声明、SASS、控制流、SSBO 和 IMMA 回归通过，默认全库重编与 §8.140 交付镜像逐字节一致。
+
+**最终对照数据。** 同一生产应用，每模型两侧各四轮交错；每个镜像等量预热 32 token，
+Count、ctx2048、temp0、1000 token、ignore-eos、pipeline1，不启用 profiling，保留全部慢样本。
+吞吐由总 decode 毫秒计算，预填充列为四轮均值。
+
+| 模型 | nvcc tok/s | kudacc profile tok/s | kudacc 相对差异 | 预填充 nvcc / kudacc，ms |
+|---|---:|---:|---:|---:|
+| Llama | 99.115 | 96.529 | -2.609% | 64.25 / 76.00 |
+| Qwen | 29.532 | 29.688 | +0.527% | 194.50 / 203.00 |
+| Gemma E4B | 21.473 | 21.510 | +0.172% | 313.25 / 352.00 |
+
+24 次完整生成的正文 SHA-256 与实际装载 text/FNV 指纹全部通过。Llama 仍未追平 nvcc；
+Qwen/Gemma 在本轮解码略快，不能据单个电源周期宣称稳定领先；三模型平均预填充均较慢。
+profile 默认产物不变，因此本轮差异是现有交付版本与 nvcc 的对照，不是 profile 新增收益。
+未保留任何未生效的调参或诊断代码。
+
+kudacc 镜像：`adc986f1a5cef82e8949ea295f206e31`（88 核）；原始 nvcc 镜像：
+`ffc6b9c37789da24a61d3c3c8fed6f7b`（92 核）；同一应用 MD5：
+`1aa8bcf24520c28ac173d425d01d189b`。
+
+<a id="orin-kllm-delivery"></a>
+### 8.142 Orin Nano：kllm 默认构建与融合解码交付（2026-12-23）
+
+**默认构建与产物。** `kllm` 已登记进 `projects/Makefile` 的 `DIRS`，
+`make -C hardwares/nvidia/orin.nano/system projs`（默认全项目，含 kllm）会构建并安装
+`rootfs/bin/kllm` 与 `rootfs/models/kllm_ops.cubin`；`... projs kllm` 只编 kllm；
+直接构建等价命令为 `make -C projects/kllm HW=orin.nano ARCH=aarch64`。cubin 由
+`sh projects/kllm/scripts/build_cubins.sh` 离线生成（nvcc sm_87）。不支持的非 KUDA HW
+目标在其 Makefile 中跳过，不阻断默认全项目构建。
+
+| 产物 | 字节数 | 入口数 | MD5 |
+|---|---:|---:|---|
+| `rootfs/bin/kllm`（安装到 `/bin/kllm`） | 1023952 | — | `cdd8b1cfd09b31c15c5e8dba1229cca3` |
+| `rootfs/models/kllm_ops.cubin` | 2195168 | 95 | `8446feb8b7c7e49d81a3dc64c36608db` |
+
+**测量口径。** Orin Nano（GA10B，8 SM），NVMe 模型
+`/nvme/models/{llama,qwen,gemma-4-E4B-it-Q4_K_M}.gguf`，命令：
+`kllm <model> --raw -p Count -n 64 --temp 0 --ignore-eos --quiet --cubin /models/kllm_ops.cubin`。
+解码速率按 `64 / decode_ms` 计算，有效权重带宽按设备实际驻留权重字节数除以解码耗时计算。
+
+| 模型 | 设备权重 / 张量 | 加载 | 预填充 | 解码 | 有效带宽 |
+| --- | --- | ---: | ---: | ---: | ---: |
+| **Llama-3.2-1B Q4_K_M** | 0.745 GiB / 146 | 4.6 s | 2 tok 36.0 ms（55.5 tok/s） | 64 tok 649 ms（**98.6 tok/s**，10.14 ms/tok） | 78.9 GB/s |
+| **Qwen3-4B Q4_K_M** | 2.320 GiB / 398 | 9.3 s | 1 tok 54.2 ms（18.5 tok/s） | 64 tok 1928 ms（**33.2 tok/s**，30.12 ms/tok） | 82.7 GB/s |
+| **Gemma-4-E4B Q4_K_M** | 2.784 GiB / 622 | 11.2 s | 2 tok 103.9 ms（19.2 tok/s） | 64 tok 2342 ms（**27.3 tok/s**，36.60 ms/tok） | 81.7 GB/s |
+
+GA10B 理论 HBM roofline 为 102.4 GB/s（单大 GEMV 实测上限约 97 GB/s）；三个模型达到理论值的
+77–81%，剩余差距在小矩阵 QKV 建表、非权重 attention/norm 与逐次 launch 开销。同机交错 A/B
+相对上一版 kllm 的 64 token 解码为：Llama 654.0 -> 649.6 ms、Qwen 1928.7 -> 1927.9 ms、
+Gemma 2386.3 -> 2341.3 ms；收益来自融合 `qkv_an`/`ffn_an` 的 384 线程/16 block 几何、
+混合 Q4/Q6 `q4q6k_gemv3r` 的 `__launch_bounds__(256,3)`，以及 Gemma 融合 post-attention/
+post-FFN RMSNorm 的 `gemma_ffn_an_2560`/`gemma_ple_gate_2560`。三模型 raw `Count`
+贪心输出均与旧 kllm 基线逐 token 一致（Llama `ing the number of times a word appears...`，
+Qwen ` the number of ways to select 3 distinct numbers...`，Gemma `CountCount...`）。
+
+**交付的解码路径。** Orin 稠密路径已融合：residual add + RMSNorm + packed QKV（含 RoPE）为一次
+launch，gate/up + 激活 + residual norm 为一次 launch，per-head Q/K/V norm + RoPE 为一次 launch
+（`rms_rope_qk`/`rms_rope_qkv`）；head_dim ≤128 选择 `attention_decode_gqa3` / `gqa3_hd64`，
+Gemma head_dim 256/512 使用 block-per-head `attention_decode_gqa`；设备端 `argmax_f32`；packed
+`q4k_gemvr`/`q6k_gemvr` 使用 SM 均衡 block 几何；packed `qkv_an`/`ffn_an`（Gemma 用负 eps 选择
+GELU）。Gemma 另用 `gemma_ffn_an_2560` 融合 post-attention RMSNorm + GELU FFN、
+`gemma_ple_gate_2560` 融合 post-FFN RMSNorm + PLE GELU 门控、原生 BF16 GEMV 计算
+`per_layer_model_proj`，并以设备并行 Q5_K PLE 行反量化（`kllm_q5k_row_fast`）加主机行缓存。
+详细布局与实测数据维护在
+`projects/kllm/README.md`。
+
+### 8.143 Orin Nano：USB2 大容量存储吞吐优化（2026-12-23）
+
+范围：`usbhostd` bulk-only transport 路径与 `sdfsd` USB rootfs 路径；载板 USB2 hub（root
+port 6，high-speed 480 Mbit/s），通用 USB2 U 盘 `346d:5678`（7.5 GiB）。USB2 high-speed bulk
+接口上限约 53 MiB/s，而该 U 盘实测数据阶段上限约为读 17 MiB/s、写 7.7 MiB/s。
+
+**交付改动。**
+- xHCI bulk 使用 64KB、64KB 对齐 DMA 槽位，并在 Orin BSP 增加 cached-DMA 直连传输：
+  提交 OUT 前用 `sys_cache_op` clean，IN 完成后 invalidate，去掉了 uncached bounce 拷贝；
+  AArch64 `memcpy` 增加任意对齐的 128-bit NEON 快速路径，消除 IPC/shm 字节循环拷贝。
+- 一次 IPC 请求内使用设备安全分片：READ10 最大 256KB（512 扇区），WRITE10 32KB（64 扇区；
+  该桥接芯片在 64KB WRITE10 下会卡死）。`usbhostd` 将 4 个 READ10 / 16 个 WRITE10 合成一次
+  `USBMSC_CMD_READ/WRITE` 请求或应答，并通过 `USBMSC_CMD_INFO` 上报
+  `max_read=2048`、`max_write=1024` 扇区。`sdfsd` 将连续 ext3 块合并为大扇区区间，写失败时
+  逐级减半分片，不再逐 512B 扇区下发命令；未上报可选 INFO 字段的旧后端保持 8 扇区与 bounce
+  兼容路径。
+
+| 测量（16MiB，同机，USB ext3 rootfs 挂载到 `/mnt`） | 基线：8 扇区读 / 512B 逐扇区写 | 优化后 |
+| --- | ---: | ---: |
+| `filebench /mnt/usb_bench.tmp 16 1024 wr` 写 | 0.1 MiB/s（135.7 s） | **7.7 MiB/s**（2.09 s） |
+| `filebench ...` 读 | 4.9 MiB/s（3.28 s） | **15.1 MiB/s**（1.06 s） |
+| 校验 | MATCHES | **MATCHES（0 bad bytes）** |
+| 原始 MSC 读（16MiB，1MB IPC / 256KB READ10） | — | **15.7 MiB/s**（服务侧 17.2 MiB/s） |
+| 原始 MSC 写 + 回读（16MiB，512KB IPC / 32KB WRITE10） | — | **7.14 / 14.7 MiB/s，PASS** |
+
+优化后 close（flush+commit）耗时 2.1–3.4 ms，USB 错误计数为 0。xHCI 等待阶段（主机等待设备）
+吞吐约为读 17.3 MiB/s、写 7.7 MiB/s，交付的文件路径达到实测设备/传输上限的约 87%（读）和
+91%（写）；剩余差距来自固定 CBW/CSW 等待与 `vfsd`/`sdfsd`/IPC 拷贝链。相对基线文件级读提升
+3.1 倍、写提升约 65 倍。
+
+### 8.144 Orin Nano：USB 大容量存储 I/O 期间的 HID/鼠标延迟（2026-12-23）
+
+MSC 读写一次批量请求期间，`usbhostd` 曾整段持有共享 `usb_lock`（最高 1MB 读 / 512KB
+写，在该介质上约 65–70ms），阻塞 `usb_step`、HID 端点排空/重挂与消费者读取；xHCI 还把
+中断 IN 间隔底限钳在 8ms。
+
+- Orin xHCI 将中断 IN 间隔底限从 8ms 降到 2ms（`INT_IN_MIN_EXP 4`），匹配 2ms 鼠标。
+- 直连 DMA bulk 读拆成 16KB TD（写保持单 32KB TD，因为该桥接芯片会拒绝被拆分的
+  WRITE10 数据阶段），每个 TD 后调用让行钩子。
+- `usbhostd` 注册该钩子：先排空/重挂 HID 端点并唤醒消费者（`bsp_usb_poll` +
+  `usb_poll_inputs`），再释放 `usb_lock`、执行 `SYS_YIELD` 并重新加锁。读期间持锁时间
+  被限制到约 1ms、写期间约 4ms（原为 65–70ms），存储 I/O 继续期间 HID 报告可被及时
+  重挂与分发，消费者读回调也可运行。
+
+新建文件 16MiB `filebench` 吞吐保持不变（读 14.9 MiB/s 对 15.1，写 7.6 MiB/s 对 7.7，
+`verify MATCHES`）；原始 MSC 写/回读仍为 7.08/14.35 MiB/s，`PASS` 且 USB 错误数为 0。
+
 ## 9. 问题排查
 
 ### 9.1 构建
@@ -7451,11 +9026,12 @@ CUDA 里对指针做三元运算，留下的地址就是 SEL，而 `off_align_bi
 - **跨机器 `.o` 污染**：`system/basic/**/aarch64/*.o` 不是 per-HW，别的机器构建会覆盖
   （曾导致 init.o 缺 `rootfs=self` 逻辑、启动挂在 `init: /sbin/sdfsd [ok]` 之后）。
   判据：看 `.d` 里的 `build_aarch64/<HW>/include`，并在打包前 `strings` staged 的 `sbin/init`。
-- **`autoboot.py` 不能用于本流程**：它是 PXE/MCP 驱动的（要求 board-pxe MCP 8899 + 板在 PXE），
-  且 `Rig.machine` 指向已不存在的 `machines/...`。
-- **cubin 报 `invalid cubin image` / 核找不到**：核数上限 `KUDA_MAX_KERNELS 64` /
-  `KUBIN_MAX_KERNELS 64`；入口必须写在 GPU 分支的 `extern "C" {` 内部，否则符号被 C++ 修饰。
-  SASS 分析要用 NFS 上那份基线 cubin，仓库 `projects/kuda/cubin/ops.cubin` 是旧件。
+- **`autoboot.py` 不能用于本流程**：它依赖网络调试服务，且 `Rig.machine` 指向已不存在的
+  `machines/...`。
+- **cubin 报 `invalid cubin image` / 核找不到**：核数上限 `KUDA_MAX_KERNELS 128` /
+  `KUBIN_MAX_KERNELS 128`；入口必须写在 GPU 分支的 `extern "C" {` 内部，否则符号被 C++ 修饰。
+  SASS 分析必须核对该轮制品 MD5；§8.137 已同步更新仓库 `ops.cubin`/`ops.orin.cubin`，
+  历史目录与旧 `ops.kfatbin` 不能当作当前基线。
 - **`KUDACC_TENSOR=0` 并不能关掉 tensor**：`driver.c` 判的是 `getenv("KUDACC_TENSOR")` 是否**存在**，
   不是取值，所以设成 `0` 仍走 IMMA lowering。要构建 portable 或 divshfl 配置必须**unset**
   （`env -u KUDACC_TENSOR`）。传 `=0` 会得到 tensor 的核集合去对非 tensor 的账本，门禁报出误导性的
@@ -7468,8 +9044,10 @@ CUDA 里对指针做三元运算，留下的地址就是 SEL，而 `off_align_bi
 
 - **`[uefi] FATAL: KERNEL.BIN not found`**：本地候选只有 `\orin\KERNEL.BIN` / `\KERNEL.BIN` /
   `\EFI\BOOT\KERNEL.BIN`（ramfs 同构，先试 `.LZ4`）；FAT 大小写不敏感，但建议统一大写。
-- **起来了但不会 switchroot**：几乎一定是第 3 章那三重锁定之一——机器源 `rootfs = self`、
-  `SELF_ROOT ?= 1` 打包时改写回 self、或 rootfs 里没有 `/etc/init.rd`。
+- **起来了但不会 switchroot**：检查 staged `system/build_aarch64/etc/kernel/kernel.conf` 是否
+  外部策略（`rootfs = sd`、`usb` 或 `auto`，不是 `self`）、是否误用 `SELF_ROOT=1`、rootfs 是否有
+  `/etc/init.rd` 和 `/boot /dev /tmp` 等空挂载目录；USB rootfs 还要确认 `usbhostd` 枚举到
+  MSC 且 `sdfsd -u` 成功（见 9.5）。
 - **`sdprobe` 有输出但 rootfs 挂不上**：看 `init:` 行；`sdfsd` 的 SD 分支失败时**不打诊断**直接
   `return -1`（与 Q8B 同源）。`bsp_sdmmc.c` 注释自述 hardware-unverified，25MHz / 无 UHS。
 - **BPMP 相关**：`pcied` / `i2cd` / `gpiod` 在 boot RAMFS profile 里是**注释掉的**——BPMP HSP
@@ -7481,57 +9059,41 @@ CUDA 里对指针做三元运算，留下的地址就是 SEL，而 `off_align_bi
 
 - **登录提示符反复刷屏、输入无回显**：多半是持久化 profile 里起了第二个 `uartd`/`sessiond`/
   `session`（与 RAMFS 阶段的抢同一个 `/dev/tty0`）；串口控制台只应由一处提供。
-- **长命令被静默截断**（板端只报 `not found`，轮询器白等到超时）：先
-  `pico_gpio {"action":"set","tx_delay_us":20000}`，**每次复位后都要重设**（固件设置会回默认
-  1000），再用 `echo READY_MARKER` 验证完整回显。
+- **长命令被静默截断**（板端只报 `not found`）：确认串口链路能完整回显后再发送长命令。
 - **板端 shell 没有 `unset`**；`export X=` 空串会让 `atoi("")=0` 静默改错配置。
 - **前台串口命令卡死后必须复位再干净执行**：一条命令在前台跑挂（GPU launch 不 retire、
   模型加载 hang、或命令被截断后 shell 停在半行）之后，控制台与 GPU 单实例都留在脏状态——
-  残留输入会和新命令拼接成一条谁也不认识的命令，`gpud` 的会话/显存也可能没释放。此时
-  **不要接着敲下一条命令重试**，先复位板子（`hw_reset`，GPIO 脉冲无效时物理断电），复位后
-  重设 `tx_delay_us=20000`、重新挂 `/nvme` 与 `/mnt`，用 `echo READY_MARKER` 确认回显完整，
-  再重跑那条命令。判据：复位前 `gpud: client pid N released` 没出现，就说明上一轮没退干净。
-- **`serial-cache.log` 会被截断，脚本里缓存的字节偏移必须夹紧**：跑批脚本用
-  `off=$(stat -f%z "$L")` 记起点、再 `tail -c +$((off+1))` 取增量。日志一旦被轮转/截断
-  （实测从数百 KB 掉到 2091 字节），`off` 就大于文件长度，`tail` 永远返回空，
-  `waitfor` 会一直轮询到超时——**看起来像板子卡死，其实板子在 login 提示符上好好的**。
-  判据：`stat -f%z` 的长度小于脚本记下的 `off`，且直接 `serial_send` 一条 `pwd` 能拿到回显。
-  修法：`waitfor` 每轮先 `sz=$(SZ); [ "$off" -gt "$sz" ] && off=0`。
-- **GPU 故障后 100ms 的 GPIO 复位救不回来，要加长到 1500ms**：核触发 MMU 故障
-  （`warp_esr` 带 0x20、`trapped addr=80000000`）后上下文被销毁，之后**所有**客户端都
-  `launch/sync rc=709 (CONTEXT_IS_DESTROYED)`，连 nvcc 产物和 llm 也一样——判据是拿
-  nvcc cubin 做对照同样失败，就说明不是编译产物的问题。此时默认的
-  `hw_reset {"via":"gpio"}`（100ms）复位后板子能起来、模块能装载，但 GR 依旧不干活；
-  重启 gpud 会报 `GPU bring-up failed`（ACR 每电源周期只跑一次， takeover 路径救不回
-  故障态）。实测 `hw_gpio {"action":"pulse","idx":4,"ms":1500}` 后 GPU 恢复正常
-  （nvcc 74.08 tok/s）。复位后记得重设 `tx_delay_us`、重挂 `/nvme` 与 `/mnt`。
-- **GPIO 复位后板子可能停在 UEFI Shell 而不是引导 EwokOS**：串口出现
-  `Shell>` 提示符、日志不再增长，等 `login:` 的脚本会一直空转。实测在 Shell 里
-  发一条 `exit` 就会继续走网络引导（`URI: http://192.168.8.1:80/orin/BOOTAA64.EFI`
-  → `=== EwokOS Orin Nano UEFI loader ===`）并正常起来。自动化脚本应在等待循环里
-  检测 `Shell>` 并自动发 `exit`，不要盲目再复位。
-- **串口长命令会丢前缀**：紧接上一条命令发长命令时，实测收到
-  `'odels/Llama-...gguf ...' not found!`（前缀被截掉）。发长命令前先发一条
-  `echo SYNC$$` 并等日志尺寸稳定 + 出现 `/home/root#` 提示符再发。
-  另外 `serial_send` 的 RPC 会在板子跑完之前返回，**脚本里的 grep 必须重新读日志**，
-  否则会拿到上一轮的陈旧结果（本轮多次踩到）。
+  残留输入会和新命令拼接，`gpud` 的会话/显存也可能没释放。此时**不要接着敲下一条命令重试**，
+  先复位板子，重挂存储，确认回显完整后再重跑那条命令。判据：复位前 `gpud: client pid N
+  released` 没出现，就说明上一轮没退干净。
+- **串口日志轮转/截断后按字节偏移等待的脚本会空转**：缓存的偏移大于当前日志长度时，
+  增量读取永远返回空，**看起来像板子卡死，其实板子在 login 提示符上好好的**。按日志轮转
+  重置偏移，并确认直接发送命令仍能拿到回显。
+- **GPU 故障后短复位可能不足**：核触发 MMU 故障后上下文被销毁，之后**所有**客户端都
+  `launch/sync rc=709 (CONTEXT_IS_DESTROYED)`，连 nvcc 产物和 llm 也一样——用 nvcc cubin
+  对照同样失败即可排除编译产物。短复位后系统能起来、模块能装载，但 GPU 仍不工作；需要
+  足够长的断电/长复位周期，并重新挂载存储。
+- **复位后板子可能停在 UEFI Shell 而不是引导 EwokOS**：串口出现 `Shell>` 提示符、
+  日志不再增长。在 Shell 里发送一条 `exit` 可继续引导。自动化脚本应在等待循环里检测
+  `Shell>` 并自动发送 `exit`，不要盲目再复位。
+- **串口长命令会丢前缀**：紧接上一条命令发送长命令时前缀可能被截掉。发送前先确认出现
+  shell 提示符并等待上一条命令结束；异步发送接口返回时板子可能尚未跑完，脚本必须重新
+  读取日志，否则会拿到上一轮的陈旧结果。
 - **覆盖暂存产物后 `kuModuleLoad` 报 `invalid cubin image`（rc=200），但宿主校验全绿**：
   板端 NFS 客户端缓存的是**上一版文件的尺寸**。实测 `DBG imgsize=0 hint=627248`，而新文件
   是 628400 字节——`cubin_image_size()` 按 ELF 段 extent 校验，发现 extent 超出 probe 尺寸就
   返回 0，于是报 INVALID_IMAGE。`md5sum` 能读全并对上，**不能**用来排除这个问题（它和
   `kuModuleLoad` 的 `fseek/ftell` 走的取值路径不同）。处置：覆盖产物后**重挂 `/mnt`**
-  （`/bin/ipcserv /drivers/nfsfsd /mnt 192.168.8.1:/`）再加载。定位手段：在
+  （`/bin/ipcserv /drivers/nfsfsd /mnt <host-ip>:/`）再加载。定位手段：在
   `libs/kuda/src/image.c` 的每个 INVALID_IMAGE 分支打印 `size_hint`/`cubin_parse` rc/`nkernels`，
   一次就能分清是尺寸、解析还是核数上限。注意宿主 `verify_multi` 只调 `cubin_parse`，
   从不调 `cubin_image_size`，所以它全绿也覆盖不到这条路径。
 
 
-**2026-12-13 实测的登录卡顿模式（连续三次复现）**：脚本在 `login:` 发用户名
-成功、板端回 `password:` 之后，**第二条密码 RPC 经常不送达**，日志停在
-`password:` 约 60 s 不动。此时手工再发一次 `root` 立刻登录成功；脚本自己
-迟到的那条会被 shell 当命令执行，回 `'root' not found!`，**无害**，脚本随后
-的 `waitfor "/home/root#"` 仍能对上并继续。判据不是"脚本卡死"，而是看
-`password:` 之后是否还有新行；处置是补发一次密码，不要复位重来。
+**登录时密码输入偶尔不送达**：`login:` 发用户名成功、板端回 `password:` 之后，第二条
+密码 RPC 可能不送达，日志停在 `password:` 不动。此时补发一次密码即可登录成功；迟到的那条
+会被 shell 当命令执行并回 `'root' not found!`，无害。判据是看 `password:` 之后是否还有
+新行，不要复位重来。
 
 ### 9.4 模型 / 性能
 - **新 cubin / 二进制在板上 `not found`，主机 `ls` 却有**：NFS 目录缓存陈旧 → 在同一挂载点重跑
@@ -7557,22 +9119,19 @@ CUDA 里对指针做三元运算，留下的地址就是 SEL，而 `off_align_bi
   本板 USB 坏掉的原因。现在 `start_usb_host()` 在 `/dev/usb0` 已有属主时直接返回，并打印
   `init: usb host already running`。只有 Orin 会在 boot profile 里起 host，其他平台行为不变。
 - **`root port=6 reset` / `xhci attach failed` 刷屏，且每 ~10 秒一条 `xhci up root ports=8`**：
-  root port 6 是没走线的 USB3 端口，没接东西也会锁存 CCS=1。扫描会一直 reset + attach 它，每次
-  失败又升级到 `bsp_usb_reinit()`，把本来能用的设备一起清掉。现在端口被隔离期间
-  `bsp_usb_root_port_connected()` 返回 `false`（扫描看的是它，不是变化位掩码），已证明没走线的
-  端口一次探测失败就重新隔离，退避从 30 秒翻倍到 10 分钟。
-- **实测端口 dump**（首次扫描时一次性打印）：
-
-  | 端口 | portsc | ccs | ped |
-  |---|---|---|---|
-  | 1–5、7、8 | `000002a0` | 0 | 0 |
-  | 6 | `000202e1` | 1 | 0 |
-
-  只有 port 6 声称有连接，且它的 PORTSC 带 USB3 warm-reset 位，而 `bsp_xusb.c` 只给 USB2-1 pad
-  上电——那条端口后面什么都没有。
+  未走线/未上电的端口（例如 bring-up 早期 port 6 只报 CCS=1、PED=0 的假连接）会让扫描不断
+  reset + attach，每次失败又升级到 `bsp_usb_reinit()`，把本来能用的设备一起清掉。现在端口被隔离
+  期间 `bsp_usb_root_port_connected()` 返回 `false`（扫描看的是它，不是变化位掩码），
+  没走线的端口一次探测失败就重新隔离，退避从 30 秒翻倍到 10 分钟。注意：正常上电后板上
+  hub 所在的 USB2 根口应看到 `bsp_usb: attached ...` 与 hub 枚举，不应把它当成永远无设备。
 - **启动后该看到什么**：`ps` 里只有一个 `usbhostd`；switchroot 之后日志有
   `init: usb host already running`；插入设备能正常枚举，之后不再出现 `xhci up root ports=` 重新
   初始化。
+- **USB rootfs 介质要求**：介质需能在 USB2 根口路径上稳定枚举；若设备在 hub 端口复位后
+  掉线（`Address Device` 报 `code=4`），改用其他 USB2 介质。
+- **SD rootfs 启动后 U 盘自动挂载**：boot profile 里 `usbhostd` 带 `--no-msc-mount`；
+  `init.c` 在非 USB root switchroot 后发 `USBMSC_CMD_AUTOMOUNT=1`，`bsp_usb_set_msc_auto_mount()`
+  会置 `_msc_mount_pending` 并在 `bsp_usb_poll()` 里拉 `usbfat32fsd`，SD 启动仍可自动挂载 U 盘。
 
 ### 9.6 卡容量、ESP 与 bootfs 挂载
 

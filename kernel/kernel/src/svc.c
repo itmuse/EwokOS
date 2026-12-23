@@ -41,6 +41,13 @@ __attribute__((weak)) ewokos_addr_t platform_control_arch(ewokos_addr_t op,
     (void)op; (void)arg; (void)size;
     return (ewokos_addr_t)-1;
 }
+
+__attribute__((weak)) bool platform_user_mem_window_ok(ewokos_addr_t address,
+        ewokos_addr_t bytes) {
+    (void)address; (void)bytes;
+    return true;
+}
+
 static inline void svc_account(int32_t code) {
     if(code < 0 || code >= SYS_CALL_NUM)
         return;
@@ -342,23 +349,35 @@ static int32_t sys_proc_get_cmd(int32_t pid, char* cmd, int32_t sz) {
 static int32_t	sys_get_sys_info(sys_info_t* info, ewokos_addr_t size) {
     /*
      * Legacy ABI: before the size argument existed, callers used
-     * syscall1(SYS_GET_SYS_INFO, &info), which passes 0 in arg1.  Treat 0 as
-     * "the original sys_info_t" so binaries built against the old header (and
-     * machine BSPs still using the raw syscall) keep working.  A non-zero
-     * size must still match exactly, so a mismatched caller can neither leave
-     * fields stale nor make the kernel write past its buffer.
+     * syscall1(SYS_GET_SYS_INFO, &info), which passes 0 in arg1. Treat 0 as
+     * "the kernel's own sys_info_t" so binaries built against the old header
+     * (and machine BSPs still using the raw syscall) keep working.
+     *
+     * A non-zero size is the caller's own buffer size: the kernel writes
+     * min(caller, kernel) and leaves the rest of the caller's buffer alone, so
+     * a caller that only needs the leading fields - or was built against an
+     * older, smaller layout - is served instead of rejected. sys_info_t itself
+     * is a fixed SYS_INFO_SIZE (see sysinfo.h), so the field offsets a caller
+     * reads never move with the board's core cap.
      */
+    if(info == NULL)
+        return -1;
     if(size == 0)
         size = sizeof(sys_info_t);
-    if(info == NULL || size != sizeof(sys_info_t))
+    ewokos_addr_t n = (size < sizeof(sys_info_t)) ? size : sizeof(sys_info_t);
+    if(!user_write_ok(get_current_proc(), (ewokos_addr_t)info, n))
         return -1;
-    if(!user_write_ok(get_current_proc(), (ewokos_addr_t)info, size))
-        return -1;
-    memcpy(info, &_sys_info, size);
-    info->max_proc_num = _kernel_config.max_proc_num;
-    info->max_task_num = _kernel_config.max_task_num;
-    info->max_task_per_proc = _kernel_config.max_task_per_proc;
-    proc_get_core_runtime_stats(info->core_procs, info->core_idles, info->core_kernels, _sys_info.cores);
+    memcpy(info, &_sys_info, n);
+
+    /* Refreshed after the copy - only the fields the caller actually asked for. */
+    if(n >= offsetof(sys_info_t, max_task_num) + sizeof(uint32_t))
+        info->max_task_num = _kernel_config.max_task_num;
+    if(n >= offsetof(sys_info_t, core_kernels) + sizeof(uint32_t) * SYS_INFO_MAX_CORES) {
+        uint32_t cores = _sys_info.cores;
+        if(cores > SYS_INFO_MAX_CORES)
+            cores = SYS_INFO_MAX_CORES;
+        proc_get_core_runtime_stats(info->core_procs, info->core_idles, info->core_kernels, cores);
+    }
     return 0;
 }
 
@@ -393,6 +412,22 @@ static int32_t	sys_get_sys_state(sys_state_t* info) {
 
 static vsyscall_info_t* sys_get_vsyscall_info(void) {
     return _kernel_info.vsyscall_info;
+}
+
+/* BKL observability snapshot. Runs on the kernel_lock slow path (it writes
+ * user memory, so it must never join the query fastpath); the copy happens
+ * under the lock, which is also what makes the plain counters consistent. */
+static int32_t sys_klock_stats(klock_stats_t* stats, ewokos_addr_t size, int reset) {
+    if(stats == NULL || size < sizeof(klock_stats_t))
+        return -1;
+    if(!user_write_ok(get_current_proc(), (ewokos_addr_t)stats, sizeof(klock_stats_t)))
+        return -1;
+#ifdef KERNEL_SMP
+    kernel_lock_stats(stats, reset);
+#else
+    memset(stats, 0, sizeof(klock_stats_t));
+#endif
+    return 0;
 }
 
 static int32_t sys_shm_get(int32_t id, uint32_t size, int32_t flag) {
@@ -573,7 +608,7 @@ static ewokos_addr_t sys_alloc_phy_contig(uint32_t size, ewokos_addr_t phy_base,
     proc_t* cproc = proc_get_proc(get_current_proc());
     if(cproc == NULL || size == 0 || !proc_cap_has(cproc, CAP_DMA, CAP_W))
         return 0;
-    ewokos_addr_t base = mm_alloc_contig(size, phy_base, phy_size);
+    ewokos_addr_t base = mm_alloc_contig(size, phy_base, phy_size, 1);
     if(base == 0)
         return 0;
     dma_pages_set_attr(base, ALIGN_UP(size, PAGE_SIZE) / PAGE_SIZE,
@@ -666,9 +701,8 @@ static ewokos_addr_t sys_shm_phy(int32_t shm_id, ewokos_addr_t vaddr) {
     return shm_phy_addr(shm_id, vaddr);
 }
 
-static ewokos_addr_t sys_mem_map(ewokos_addr_t vaddr, ewokos_addr_t paddr, uint32_t size, bool cache) {
+static ewokos_addr_t sys_mem_map(ewokos_addr_t vaddr, ewokos_addr_t paddr, uint32_t size, uint32_t attr) {
     proc_t* cproc = proc_get_proc(get_current_proc());
-    uint32_t attr;
     if(cproc == NULL || size == 0)
         return 0;
 
@@ -685,19 +719,22 @@ static ewokos_addr_t sys_mem_map(ewokos_addr_t vaddr, ewokos_addr_t paddr, uint3
      * device windows and any user VA both fall outside that range and pass.
      */
     {
-        ewokos_addr_t mend = vaddr + ALIGN_UP(size, PAGE_SIZE);
-        if(mend < vaddr) /* wrap-around */
+        if(size > UINT32_MAX - (PAGE_SIZE - 1u))
             return 0;
-        /* map_pages rounds the physical range outwards, so even a
-         * page-sized transfer can touch two PTEs for an unaligned PA. */
-        ewokos_addr_t first = ALIGN_DOWN(vaddr, PAGE_SIZE);
-        ewokos_addr_t last = first + ALIGN_UP(size, PAGE_SIZE);
-        if(paddr != ALIGN_DOWN(paddr, PAGE_SIZE))
-            last += PAGE_SIZE;
-        if(last <= first || ipc_buffer_overlaps(cproc->space, first, last))
+        uint32_t rounded = ALIGN_UP(size, PAGE_SIZE);
+        if(paddr > (ewokos_addr_t)-1 - rounded)
             return 0;
-        if(vaddr < KMALLOC_END && mend > KERNEL_BASE)
+        uint64_t span = ALIGN_UP((uint64_t)rounded + (paddr & (PAGE_SIZE - 1u)), PAGE_SIZE);
+        ewokos_addr_t start = ALIGN_DOWN(vaddr, PAGE_SIZE);
+        if(span > (ewokos_addr_t)-1 - start)
+            return 0;
+        ewokos_addr_t mend = start + (ewokos_addr_t)span;
+        if(ipc_buffer_overlaps(cproc->space, start, mend))
+            return 0;
+        if(start < KMALLOC_END && mend > KERNEL_BASE)
             return 0; /* range overlaps the kernel core */
+        if(!platform_user_mem_window_ok(start, (ewokos_addr_t)span))
+            return 0;
     }
 
     /* The only gate is the capability check: a covering CAP_FRAME cap with
@@ -707,16 +744,18 @@ static ewokos_addr_t sys_mem_map(ewokos_addr_t vaddr, ewokos_addr_t paddr, uint3
     size = ALIGN_UP(size, PAGE_SIZE);
 
     /*
-     * RAM (framebuffer, dma buffers) -> Normal Non-Cacheable: writes bypass
-     * cache so the device sees them in DRAM; unlike Device memory the CPU
-     * may combine consecutive stores into burst transactions.
-     * MMIO / reserved carveouts -> Device (nGnRnE outer-shareable on
-     * aarch64): strict ordering for register or firmware-owned regions.
+     * attr is chosen by the caller:
+     *   PTE_ATTR_DEV        - MMIO / reserved carveouts (nGnRnE outer-shareable
+     *                         on aarch64): strict ordering for register or
+     *                         firmware-owned regions.
+     *   PTE_ATTR_NOCACHE    - RAM (dma buffers): Normal Non-Cacheable, writes
+     *                         bypass cache so the device sees them in DRAM.
+     *   PTE_ATTR_FRAMEBUFFER- linear scan-out: write-combining on x86, so a
+     *                         full-frame repaint is burst writes instead of one
+     *                         uncached store per pixel. Falls back to
+     *                         PTE_ATTR_DEV on architectures that do not define
+     *                         it.
      */
-    if(cache)
-        attr = PTE_ATTR_DEV;
-    else
-        attr = PTE_ATTR_NOCACHE;
     if(map_pages_size(cproc->space->vm, vaddr, paddr, size, AP_RW_RW, attr) != 0) {
         /* page-table OOM part way through: drop the partial mapping rather
            than report success for a range that faults half way in */
@@ -752,6 +791,8 @@ static int32_t sys_mem_unmap(ewokos_addr_t vaddr, uint32_t size) {
     if(ipc_buffer_overlaps(cproc->space, start, end))
         return -1;
     if(start < KMALLOC_END && end > KERNEL_BASE)
+        return -1;
+    if(!platform_user_mem_window_ok(start, end - start))
         return -1;
 
     /*
@@ -1202,6 +1243,9 @@ static inline void _svc_handler(int32_t code, ewokos_addr_t arg0, ewokos_addr_t 
     case SYS_GET_SYS_STATE:
         ctx->gpr[0] = sys_get_sys_state((sys_state_t*)arg0);
         return;
+    case SYS_KLOCK_STATS:
+        ctx->gpr[0] = sys_klock_stats((klock_stats_t*)arg0, arg1, (int32_t)arg2);
+        return;
     case SYS_GET_VSYSCALL_INFO:
         ctx->gpr[0] = (ewokos_addr_t)sys_get_vsyscall_info();
         return;
@@ -1236,10 +1280,13 @@ static inline void _svc_handler(int32_t code, ewokos_addr_t arg0, ewokos_addr_t 
         ctx->gpr[0] = sys_kprint((const char*)arg0, (uint32_t)arg1);
         return;
     case SYS_MEM_MAP:
-        ctx->gpr[0] = sys_mem_map(arg0, arg1, (uint32_t)arg2, true);
+        ctx->gpr[0] = sys_mem_map(arg0, arg1, (uint32_t)arg2, PTE_ATTR_DEV);
         return;
     case SYS_MEM_MAP_NOCACHE:
-        ctx->gpr[0] = sys_mem_map(arg0, arg1, (uint32_t)arg2, false);
+        ctx->gpr[0] = sys_mem_map(arg0, arg1, (uint32_t)arg2, PTE_ATTR_NOCACHE);
+        return;
+    case SYS_MEM_MAP_WC:
+        ctx->gpr[0] = sys_mem_map(arg0, arg1, (uint32_t)arg2, PTE_ATTR_FRAMEBUFFER);
         return;
     case SYS_MEM_UNMAP:
         ctx->gpr[0] = sys_mem_unmap(arg0, (uint32_t)arg1);
@@ -1397,25 +1444,41 @@ static inline void _svc_handler(int32_t code, ewokos_addr_t arg0, ewokos_addr_t 
     }
 }
 
+/* Every svc exit lands in user code: park point for an RCU expedited
+ * rendezvous opened while this core was inside the kernel (the initiator
+ * drops the kernel lock while waiting, so a core that acquired it must
+ * ack here before eret), and a quiescent-state report. */
+static inline void svc_return_to_user(void) {
+    uint32_t cid = get_core_id();
+    rcu_expedite_gate(cid);
+    rcu_qs_report();
+}
+
 inline void svc_handler(int32_t code, ewokos_addr_t arg0, ewokos_addr_t arg1, ewokos_addr_t arg2, context_t* ctx) {
     __irq_disable();
     svc_account(code);
     if(svc_is_query_fastpath(code)) {
         _svc_handler(code, arg0, arg1, arg2, ctx);
+        svc_return_to_user();
         return;
     }
     bool metered = mailbox_budget_active();
     if(metered) proc_budget_lock_wait(true);
     uint64_t lock_start = code == SYS_IPC_MSG ? mailbox_clock() : 0;
 #if defined(__aarch64__) && defined(KERNEL_SMP)
-    if(code == SYS_IPC_MSG && mailbox_try_shard(ctx, arg0, arg1, arg2, lock_start, metered))
+    if(code == SYS_IPC_MSG && mailbox_try_shard(ctx, arg0, arg1, arg2, lock_start, metered)) {
+        svc_return_to_user();
         return;
+    }
 #endif
     kernel_lock();
     uint64_t acquired = lock_start ? mailbox_clock() : 0;
     if(metered) proc_budget_lock_wait(false);
     if(lock_start)
         mailbox_trace(get_core_id(), IPC_TRACE_LOCK, lock_start, acquired);
+    /* Attribute this hold to the syscall for SYS_KLOCK_STATS (IRQ and abort
+     * entries keep the SYS_CALL_NUM "other" tag). */
+    kernel_lock_site((code >= 0 && code < SYS_CALL_NUM) ? (uint32_t)code : SYS_CALL_NUM);
     /*
      * The calling task may already have been terminated (ZOMBIE/UNUSED) by
      * another core - e.g. its father proc exited, or it was killed - while it
@@ -1432,6 +1495,7 @@ inline void svc_handler(int32_t code, ewokos_addr_t arg0, ewokos_addr_t arg1, ew
     if(cproc == NULL) {
         schedule(ctx);
         kernel_unlock();
+        svc_return_to_user();
         return;
     }
     /*
@@ -1447,6 +1511,7 @@ inline void svc_handler(int32_t code, ewokos_addr_t arg0, ewokos_addr_t arg1, ew
         ctx->gpr[0] = (ewokos_addr_t)-1;
         schedule(ctx);
         kernel_unlock();
+        svc_return_to_user();
         return;
     }
     _svc_handler(code, arg0, arg1, arg2, ctx);
@@ -1465,4 +1530,5 @@ inline void svc_handler(int32_t code, ewokos_addr_t arg0, ewokos_addr_t arg1, ew
         proc_account_resume_current();
     }
 #endif
+    svc_return_to_user();
 }

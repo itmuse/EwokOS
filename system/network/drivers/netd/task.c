@@ -35,6 +35,7 @@ extern ssize_t sock_send(int id, const void *buf, size_t n);
 extern int sock_setsockopt(int id, int level, int optname, const void *optval, int optlen);
 extern int sock_getsockopt(int id, int level, int optname, void *optval, int *optlen);
 extern int sock_readable(int id);
+extern int sock_writable(int id);
 extern int sock_poll_readable(int id);
 extern int sock_poll_writable(int id);
 extern int sock_connect_pending(int id);
@@ -575,9 +576,11 @@ int task_cntl(uint32_t node, int from_pid, int cmd, proto_t *in, proto_t *out) {
         if (ret < 0 && sock_errno == 0)
             sock_errno = EAGAIN;
         if (ret < 0 && (sock_errno == EAGAIN || sock_errno == EINTR)) {
+            net_tx_tryflush();
             res = VFS_ERR_RETRY;
             break;
         }
+        net_tx_tryflush();
         PF->addi(out, ret);
         PF->addi(out, ret < 0 ? sock_errno : 0);
         break;
@@ -613,6 +616,8 @@ int task_cntl(uint32_t node, int from_pid, int cmd, proto_t *in, proto_t *out) {
             sock_errno = 0;
         }
         activity_record(&socket_stats, owner, 0, ret);
+        if (ret > 0)
+            net_tx_tryflush();
         PF->addi(out, ret);
         PF->addi(out, ret < 0 ? sock_errno : 0);
         break;
@@ -636,6 +641,8 @@ int task_cntl(uint32_t node, int from_pid, int cmd, proto_t *in, proto_t *out) {
                 sock_errno = (ret == -17) ? EBADF : EIO;
         }
         activity_record(&socket_stats, owner, 0, ret);
+        if (ret > 0)
+            net_tx_tryflush();
         PF->addi(out, ret);
         PF->addi(out, ret < 0 ? sock_errno : 0);
         break;

@@ -1,11 +1,14 @@
 /*handlers for the X protocol requests: window geometry updates, frame
   areas, themes, desktop space and the IPC interplay with xwm*/
 #include <string.h>
+#include <fcntl.h>
+#include <unistd.h>
 #include <sys/shm.h>
 #include <ewoksys/ipc.h>
 #include <ewoksys/proc.h>
 #include <ewoksys/vfs.h>
 #include <ewoksys/klog.h>
+#include <tinyjson/tinyjson.h>
 #include <x/xwm.h>
 #include "xwin_cmd.h"
 #include "xwin.h"
@@ -399,7 +402,7 @@ int xwin_update_info(int fd, int from_pid, proto_t* in, proto_t* out, x_t* x) {
     bool move=staged && type==X_UPDATE_REFRESH && info->state==XWIN_STATE_NORMAL &&
         old_state==info->state && info->visible && info->is_main && !info->alpha &&
         win->ready && !win->off_space && win->frame_g && win->frame_areas_valid &&
-        !win_decoration_less(win) && !strcmp(x->config.theme.name,"misawm") &&
+        !win_decoration_less(win) && !strcmp(x->config.theme.name,"misa") &&
         !x_transition_active() && !overview_active(display) && !x->current.win_drag &&
         !x->current.drag_band_valid && wsr_pre.w==info->wsr.w && wsr_pre.h==info->wsr.h &&
         (wsr_pre.x!=info->wsr.x || wsr_pre.y!=info->wsr.y);
@@ -427,6 +430,50 @@ int xwin_update_info(int fd, int from_pid, proto_t* in, proto_t* out, x_t* x) {
     win->move_pending=false;
     win->track_move=move;
     win->move_style=info->style;
+    if(xwin_apply_geometry(x, win, type, &wsr_pre, &winr_pre, old_state) != 0)
+        return -1;
+
+    /*a hidden window's shadow gets painted over by whatever moves in below
+      it, so it has to be blended fresh when the window shows again*/
+    if(!win->xinfo->visible) {
+        win->shadow_valid = false;
+
+        /*hiding is not deleting: an invisible window keeps its list slot, so
+          nothing re-homes the server focus the way x_del_win does. A popup that
+          hid while it held the focus (Qt hides its menus exactly this way) would
+          leave x->win_focus dangling on a window nobody can see, and keyboard
+          and IME events would keep routing to it until the next click happened
+          to re-focus - the "app went dead after a submenu closed" symptom. Drop
+          a grab it still owned and hand focus to the topmost visible focusable
+          window: the parent menu while a cascade is still open, the application
+          window once the last popup is gone.*/
+        if(x->current.popup_grab == win)
+            x->current.popup_grab = NULL;
+        if(x->current.mt_grab == win)
+            x->current.mt_grab = NULL;
+        if(x->win_focus == win) {
+            xwin_t* nf = get_top_focus_win(x, false);
+            if(nf != NULL && nf != win)
+                try_focus(x, nf);
+            else
+                x_unfocus(x);
+        }
+    }
+    return 0;
+}
+
+/*Geometry and canvas refresh shared by the client UPDATE_INFO path and the
+  server-side xwm theme apply: clamp the workspace, recompute the MAX
+  workspace against the current theme, ask xwm for the outer rect and
+  rebuild the canvases whenever either size moved. wsr_pre/winr_pre are the
+  rects from before the operation so a transient xwm refusal on a pure move
+  can be repaired without churning the window into a REBUILD.*/
+int xwin_apply_geometry(x_t* x, xwin_t* win, uint8_t type,
+        const grect_t* wsr_pre, const grect_t* winr_pre, uint32_t old_state) {
+    const uint32_t display = win->xinfo->display_index;
+    graph_t* screen = x_display_graph(x, display);
+    if(!screen)
+        return -1;
     int wsr_w = win->xinfo->wsr.w;
     int wsr_h = win->xinfo->wsr.h;
     int winr_w = win->xinfo->winr.w;
@@ -442,7 +489,7 @@ int xwin_update_info(int fd, int from_pid, proto_t* in, proto_t* out, x_t* x) {
 
         // Keep newly opened title controls reachable below the menu bar.
         if(!winr_w && !winr_h && win->xinfo->state == XWIN_STATE_NORMAL &&
-                !strcmp(x->config.theme.name, "misawm")) {
+                !strcmp(x->config.theme.name, "misa")) {
             grect_t area = x_work_area(x, display);
             int title = x->config.xwm_theme.titleH;
             int border = x->config.xwm_theme.frameW;
@@ -503,16 +550,28 @@ int xwin_update_info(int fd, int from_pid, proto_t* in, proto_t* out, x_t* x) {
     if(wsr_w == win->xinfo->wsr.w && wsr_h == win->xinfo->wsr.h &&
             win->xinfo->winr.w == win->xinfo->wsr.w &&
             win->xinfo->winr.h == win->xinfo->wsr.h &&
-            winr_pre.w > 0 && winr_pre.h > 0 &&
-            winr_pre.w >= wsr_pre.w && winr_pre.h >= wsr_pre.h) {
-        win->xinfo->winr.x = win->xinfo->wsr.x - (wsr_pre.x - winr_pre.x);
-        win->xinfo->winr.y = win->xinfo->wsr.y - (wsr_pre.y - winr_pre.y);
-        win->xinfo->winr.w = win->xinfo->wsr.w + (winr_pre.w - wsr_pre.w);
-        win->xinfo->winr.h = win->xinfo->wsr.h + (winr_pre.h - wsr_pre.h);
+            winr_pre->w > 0 && winr_pre->h > 0 &&
+            winr_pre->w >= wsr_pre->w && winr_pre->h >= wsr_pre->h) {
+        win->xinfo->winr.x = win->xinfo->wsr.x - (wsr_pre->x - winr_pre->x);
+        win->xinfo->winr.y = win->xinfo->wsr.y - (wsr_pre->y - winr_pre->y);
+        win->xinfo->winr.w = win->xinfo->wsr.w + (winr_pre->w - wsr_pre->w);
+        win->xinfo->winr.h = win->xinfo->wsr.h + (winr_pre->h - wsr_pre->h);
+    }
+
+    /*Keep the title bar on screen: a client may open its workspace at y=0,
+      which puts the decorated outer rect above the screen top and clips the
+      title band (the eye then reads an off-center title in what is left).
+      Shift the whole window down so the outer rect starts at the screen top,
+      like the classic Mac constrains a window to keep its title bar visible.
+      Position-only shift: sizes stay, so no rebuild is needed.*/
+    if(win->xinfo->winr.y < 0) {
+        int dy = -win->xinfo->winr.y;
+        win->xinfo->winr.y += dy;
+        win->xinfo->wsr.y += dy;
     }
 
     int32_t prior_frame=win->frame_g ? win->frame_g->shm_id : -1;
-    x_motion_update(x, win, winr_pre, wsr_pre, old_state);
+    x_motion_update(x, win, *winr_pre, *wsr_pre, old_state);
     /* frame_g is sized from winr, not wsr. Theme/style/title changes can
      * change the outer frame size even when the workspace size stays the
      * same, so force a rebuild whenever winr geometry changes. */
@@ -671,32 +730,6 @@ int xwin_update_info(int fd, int from_pid, proto_t* in, proto_t* out, x_t* x) {
     if((type & X_UPDATE_REFRESH) != 0 || win->xinfo->alpha) {
         mark_all_frame_dirty(x, win->xinfo->display_index);
     }
-    /*a hidden window's shadow gets painted over by whatever moves in below
-      it, so it has to be blended fresh when the window shows again*/
-    if(!win->xinfo->visible) {
-        win->shadow_valid = false;
-
-        /*hiding is not deleting: an invisible window keeps its list slot, so
-          nothing re-homes the server focus the way x_del_win does. A popup that
-          hid while it held the focus (Qt hides its menus exactly this way) would
-          leave x->win_focus dangling on a window nobody can see, and keyboard
-          and IME events would keep routing to it until the next click happened
-          to re-focus - the "app went dead after a submenu closed" symptom. Drop
-          a grab it still owned and hand focus to the topmost visible focusable
-          window: the parent menu while a cascade is still open, the application
-          window once the last popup is gone.*/
-        if(x->current.popup_grab == win)
-            x->current.popup_grab = NULL;
-        if(x->current.mt_grab == win)
-            x->current.mt_grab = NULL;
-        if(x->win_focus == win) {
-            xwin_t* nf = get_top_focus_win(x, false);
-            if(nf != NULL && nf != win)
-                try_focus(x, nf);
-            else
-                x_unfocus(x);
-        }
-    }
     return 0;
 }
 
@@ -758,6 +791,9 @@ static int xwm_theme_update(x_t* x) {
         return 0;
 
     proto_t in;
+    /*only the live xwm struct: the WM keeps its own theme_name (its own
+      name) for handler-context file lookups - a GET_THEME callback here
+      would deadlock, since this handler goes on to wait for GET_WIN_SPACE*/
     PF->init(&in)->add(&in, &x->config.xwm_theme, sizeof(xwm_theme_t));
     int res = ipc_call(x->xwm_pid, XWM_CNTL_SET_THEME, &in, NULL);
     PF->clear(&in);
@@ -767,8 +803,30 @@ static int xwm_theme_update(x_t* x) {
     if(res == 0) {
         xwin_t* win = x->win_head;
         while(win != NULL) {
-            xwin_revalidate_geometry(x, win);
-            win = win->next;
+            xwin_t* next = win->next;
+            if(win->xinfo != NULL && !win_decoration_less(win)) {
+                grect_t wsr_pre = win->xinfo->wsr;
+                grect_t winr_pre = win->xinfo->winr;
+                /*the same refresh a client REFRESH update runs: the new
+                  titleH/frameW/shadow move the outer rect (and the MAX
+                  workspace), so the canvases are rebuilt where sizes moved.
+                  Without it the ring keeps its old picture until the next
+                  focus change happens to run this path for the window.*/
+                if(xwin_apply_geometry(x, win, X_UPDATE_REFRESH,
+                            &wsr_pre, &winr_pre, win->xinfo->state) == 0) {
+                    /*rebuilt canvases carry new shm ids: tell the client to
+                      remap and redraw, exactly like the desktop theme path*/
+                    win->xinfo->update_theme = true;
+                    xevent_t ev;
+                    ev.type = XEVT_WIN;
+                    ev.value.window.event = XEVT_WIN_REPAINT;
+                    x_push_event(x, win, &ev);
+                }
+            }
+            else {
+                xwin_revalidate_geometry(x, win);
+            }
+            win = next;
         }
     }
 
@@ -801,6 +859,107 @@ int x_dev_set_xwm_theme(x_t* x, proto_t* in, proto_t* out) {
         return -1;
     memcpy(&x->config.xwm_theme, theme, sz);
     return xwm_theme_update(x);
+}
+
+int x_dev_get_conf(x_t* x, proto_t* out) {
+    x_conf_info_t c;
+    memset(&c, 0, sizeof(c));
+    strncpy(c.theme, x->config.theme_name, sizeof(c.theme)-1);
+    /*report the bare WM name: the pane lists /sbin/x/xwm by basename and
+      sends the choice back as a bare name for the same resolution rule*/
+    const char* base = strrchr(x->config.xwm_fname, '/');
+    strncpy(c.xwm, base != NULL ? base+1 : x->config.xwm_fname, sizeof(c.xwm)-1);
+    strncpy(c.logo, x->config.logo_fname, sizeof(c.logo)-1);
+    c.hidpi = x->config.hidpi;
+    c.hidpi_scale = x->config.hidpi_scale;
+    c.fps_async = x->config.fps_async;
+    PF->clear(out);
+    PF->addi(out, 1); //validity marker, see X_DCNTL_GET_POINTER
+    PF->add(out, &c, sizeof(c));
+    return 0;
+}
+
+/*upsert the pane's keys into /etc/x/x.json, keeping every other key (and
+  the "#..." comment keys) intact. Runs as uid sys: the file is staged
+  0666 by `make final` precisely so this write works regardless of the
+  provisioning uid, while the session user's setup app cannot write it.*/
+static bool x_conf_save(const x_conf_info_t* c) {
+    json_var_t* conf = json_parse_file("/etc/x/x.json");
+    if(conf == NULL)
+        conf = json_var_new_obj(NULL, NULL);
+    json_var_add(conf, "theme", json_var_new_str(c->theme));
+    json_var_add(conf, "xwm", json_var_new_str(c->xwm));
+    json_var_add(conf, "logo", json_var_new_str(c->logo));
+    json_var_add(conf, "hidpi", json_var_new_int(c->hidpi ? 1 : 0));
+    json_var_add(conf, "hidpi_scale", json_var_new_float(c->hidpi_scale));
+    json_var_add(conf, "fps_async", json_var_new_int(c->fps_async ? 1 : 0));
+
+    char* s = json_var_to_cstr(conf);
+    bool ok = false;
+    if(s != NULL) {
+        int fd = open("/etc/x/x.json", O_WRONLY|O_CREAT|O_TRUNC, 0644);
+        if(fd >= 0) {
+            int len = (int)strlen(s);
+            ok = write(fd, s, len) == len;
+            close(fd);
+        }
+        free(s);
+    }
+    json_var_unref(conf);
+    return ok;
+}
+
+int x_dev_set_conf(x_t* x, proto_t* in, proto_t* out) {
+    int32_t sz;
+    x_conf_info_t* c = (x_conf_info_t*)proto_read(in, &sz);
+    PF->clear(out);
+    if(c == NULL || sz != sizeof(x_conf_info_t)) {
+        PF->addi(out, -1);
+        return -1;
+    }
+
+    if(!x_conf_save(c)) {
+        PF->addi(out, -1);
+        return -1;
+    }
+
+    /*theme applies live: only the server's own x pack (fonts/colors). The
+      xwm theme is keyed by the WM's own name and must not follow the x
+      theme selection - frame metrics, wallpaper and cursors stay put.*/
+    if(c->theme[0] != 0 && strcmp(c->theme, x->config.theme_name) != 0) {
+        strncpy(x->config.theme_name, c->theme, THEME_NAME_MAX-1);
+        x_load_theme(x, c->theme, &x->config.theme);
+        x_repaint_all_win(x);
+    }
+
+    /*xwm switch: resolve like read_config, then defer the kill/spawn to
+      xserver_step - never fork inside a (possibly hijacked) IPC handler*/
+    char fname[FS_FULL_NAME_MAX];
+    memset(fname, 0, sizeof(fname));
+    if(c->xwm[0] != 0) {
+        if(strchr(c->xwm, '/') != NULL)
+            strncpy(fname, c->xwm, FS_FULL_NAME_MAX-1);
+        else
+            snprintf(fname, FS_FULL_NAME_MAX-1, "/sbin/x/xwm/%s", c->xwm);
+    }
+    if(strcmp(fname, x->config.xwm_fname) != 0) {
+        strncpy(x->config.xwm_fname, fname, FS_FULL_NAME_MAX-1);
+        /*a different WM brings its own theme pack (by its name): load it
+          before the spawn so the new process adopts it; live tweaks of the
+          old WM do not carry across WMs*/
+        const char* base = strrchr(fname, '/');
+        xserver_load_xwm_theme(x, base != NULL ? base+1 : fname);
+        x->xwm_spawn_pending = true;
+    }
+
+    /*logo path is kept for the pane and the next restart; the live logo
+      graph stays. hidpi / hidpi_scale / fps_async are persist-only: they
+      reshape every window buffer and theme metric, so a restart applies
+      them cleanly instead of a half-rescaled live desktop.*/
+    strncpy(x->config.logo_fname, c->logo, FS_FULL_NAME_MAX-1);
+
+    PF->addi(out, 0);
+    return 0;
 }
 
 int x_get_desktop_space(x_t* x, proto_t* in, proto_t* out) {

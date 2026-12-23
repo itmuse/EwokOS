@@ -1,0 +1,539 @@
+# Strix Halo Step by Step: Build, Boot Media, GPU Validation and LLM Benchmarks
+
+Board: AMD Ryzen AI Max+ 395 / Radeon 8060S (gfx1151), EwokOS x86-64.
+Flow: **build -> prepare boot media -> boot test -> GPU operator check -> run LLM ->
+compare against expected results**. Troubleshooting is chapter 8.
+
+Machine directory: `hardwares/amd/strix.halo`.
+
+## 1. Prerequisites
+
+- x86-64 Linux build host with `gcc`, `binutils`, `make`, `python3` and
+  `sha256sum`. The board build is native; no cross prefix is used.
+- Target board with UEFI firmware (Legacy BIOS works for QEMU regression).
+  A 16 GB machine is sufficient for the 1B model used below.
+- Optional: QEMU with OVMF for the `kernel` run targets.
+- Model: `Llama-3.2-1B-Instruct` in GGUF Q4_K_M form, about 0.74 GiB on device.
+- A display or serial console. Boards without a serial port use the GOP/VGA
+  console for early boot logs.
+
+All commands below run from the machine directory unless stated otherwise.
+
+## 2. Build
+
+### 2.1 Kernel and userland
+
+```bash
+cd hardwares/amd/strix.halo
+
+./build.sh kernel            # kernel/kernel.elf, kernel/kernel.img
+./build.sh system            # full rootfs staging under system/build_x86/
+```
+
+`build.sh` undefines the host `__linux__` family so shared code takes the
+EwokOS branches. `basic` builds a console-only profile; `xwin` is the default
+full profile.
+
+### 2.2 GPU operator image
+
+The KUDA image is built from the shared source tree:
+
+```text
+projects/kuda/scripts/ops_all.cu
+```
+
+The board rule stages it as:
+
+```text
+system/build_x86/strix.halo/rootfs/lib/kuda/ops.gfx1151
+```
+
+`./build.sh system` then runs `final`, which copies the staging rootfs to
+`system/build_x86/`. All artifact checks below use that final tree.
+
+Default build behavior:
+
+- if `projects/kudacc/bin/kudacc` exists, the image is regenerated from
+  `ops_all.cu`;
+- otherwise the checked-in `projects/kuda/cubin/ops.gfx1151` is installed and
+  the build prints that it used the prebuilt file.
+
+To regenerate explicitly:
+
+```bash
+make -C projects/kudacc
+make -C hardwares/amd/strix.halo/system/libs/kuda image \
+     KUDACC="$PWD/projects/kudacc/bin/kudacc"
+```
+
+Verify the result is byte-identical to the checked-in image:
+
+```bash
+sha256sum projects/kuda/cubin/ops.gfx1151 \
+          system/build_x86/lib/kuda/ops.gfx1151
+```
+
+A mismatch means the compiler or the `KUDACC_AMDGPU` input set changed; do not
+mix the new image with benchmarks taken on the old one.
+
+### 2.3 LLM binary
+
+```bash
+./build.sh projects
+./build.sh tools             # optional board test tools
+./build.sh system final     # copy the refreshed staging rootfs to system/build_x86
+make -C system initramfs     # system/initramfs.img (16 MB bootstrap)
+```
+
+This builds `projects/kuda` and then `projects/llm` with the board toolchain.
+The resulting `llm` binary is staged into the same rootfs tree; `final` makes
+it part of the deployable tree.
+
+### 2.4 Pre-packaging checks
+
+```bash
+ls -l kernel/kernel.elf
+ls -l system/initramfs.img
+ls -l system/build_x86/bin/llm
+ls -l system/build_x86/lib/kuda/ops.gfx1151
+```
+
+All four must exist before creating boot media.
+
+## 3. Boot media
+
+The reference layout is one disk with two partitions:
+
+| Partition | Size | FS | Contents |
+|---|---|---|---|
+| p1 | 256 MB | FAT32 | `EFI/ewokos/BOOTX64.EFI`, `KERNEL.ELF`, `ROOTFS.IMG` |
+| p2 | >= 512 MB | ext3 | full rootfs |
+
+`ROOTFS.IMG` is `system/initramfs.img` (16 MB bootstrap). The persistent
+rootfs comes from p2 and is selected by `/etc/kernel/kernel.conf`
+(`rootfs = nvme`).
+
+Create the rootfs image when a packaged image is preferred:
+
+```bash
+./build.sh system sd ROOTFS_MB=256   # -> system/root_x86.img
+```
+
+Copy and verify:
+
+```bash
+sha256sum kernel/kernel.elf system/initramfs.img system/root_x86.img
+```
+
+`tools/install-grub.sh` and `tools/install-esp.sh` show a reference install
+flow. Any bootloader that can load `KERNEL.ELF` with `ROOTFS.IMG` as the
+multiboot/EFI ramdisk is equivalent.
+
+## 4. Boot test
+
+Boot the target in UEFI mode. Expected early output:
+
+```text
+kuda: gfx1151 probe rc=0
+```
+
+At the shell, run the operator check:
+
+```bash
+/bin/kuda_op_check /lib/kuda/ops.gfx1151
+```
+
+A healthy board reports every test as `PASS` and ends with:
+
+```text
+opcheck: DONE fails=0
+```
+
+The launch/bandwidth probe at the end is informative only; use the LLM and
+the profile table for performance decisions.
+
+If the machine has no serial port, capture the same output through the
+GOP/VGA console or redirect it to a file on the rootfs.
+
+## 5. Running the LLM
+
+Place the GGUF file on the rootfs (for example `/llama.gguf`) and run:
+
+```bash
+/bin/llm --raw /llama.gguf --prompt France --tokens 32 --ctx 128 \
+         --cubin /lib/kuda/ops.gfx1151
+```
+
+Profile mode:
+
+```bash
+/bin/llm --raw /llama.gguf --prof --prompt France --tokens 32 --ctx 128 \
+         --cubin /lib/kuda/ops.gfx1151
+```
+
+`--prof` synchronizes after every launch. It is meant for per-kernel
+attribution; its absolute decode time is not comparable to a non-prof run.
+Use at least 8 generated tokens for a meaningful decode number.
+
+Useful switches:
+
+| Variable | Meaning |
+|---|---|
+| `KUDA_GEMV3=0/1` | Disable/enable the fused Q4K multi-matrix launch |
+| `KUDA_GEMV_WARPS` | Upper bound on GEMV warps (32..4096) |
+| `KUDA_GEMV_BLOCK` | Thread block size (64..1024, multiple of 32) |
+| `LLM_PACKED_GEMV=0` | Disable the packed Q4K/Q6K layout when the image provides it |
+
+## 6. Expected results
+
+The current default is a non-prof run with 64 KiB GART fragments:
+
+| Configuration | Decode |
+|---|---:|
+| `GART_FRAG=4` (default) | 154 tok/s (771 ms / 120 tokens) |
+| `GART_FRAG=0` (4 KiB) | 82 tok/s |
+| `GART_FRAG=9` (2 MiB) | 140-150 tok/s |
+
+Decode varies by a few percent from run to run with the board's clock state,
+so treat differences below about 5% as noise.
+
+The following category table is the earlier 4 KiB `--prof` reference; it is
+kept for per-kernel attribution, predates the current submission path and is
+not the current default throughput.
+
+| Category | Calls | Time | Per call | Bandwidth |
+|---|---:|---:|---:|---:|
+| rmsnorm | 1089 | 38.4 ms | 35.3 us | - |
+| add/mul/silu | 528 | 19.8 ms | 37.6 us | - |
+| rope | 528 | 9.6 ms | 18.2 us | - |
+| attention | 528 | 10.8 ms | 20.5 us | - |
+| gemv q4k (fused) | 1888 | 207.3 ms | 109.8 us | 74.4 GB/s |
+| gemv q6k | 528 | 65.5 ms | 124.0 us | 59.0 GB/s |
+| lm_head | 32 | 45.6 ms | 1425 us | 151.2 GB/s |
+| decode | 32 tok | 381 ms | - | 81.5 tok/s |
+
+Pure copy bandwidth on the same board is about 196.4 GB/s. The gap between
+q4k/q6k and the copy ceiling is the remaining kernel-level work, not a host
+or launch artifact.
+
+The 1 GiB GART aperture keeps the weights resident, while 64 KiB fragments
+keep the translations inside the L1 TLB. The fused Q4K path merges q/k/v and
+gate/up into single launches, cutting q4k calls from 3168 to 1888. The older
+512 MiB aperture baseline is about 70.5 tok/s.
+
+Kernels are submitted one at a time, each only after the previous dispatch
+has retired, but the CPU writes the next submission while the GPU runs the
+current one: a launch measured 14.1 us with a full CPU round trip against
+8.8 us of GPU-side dispatch, and overlapping that work is worth about 25% of
+decode.
+
+### 6.1 Graphics throughput and submission chain
+
+`g2dtest` per-frame time for the default 1920x1080 group (same board and build
+chain, microseconds):
+
+| Operation | Before | After |
+|---|---:|---:|
+| `fill_rect` (opaque fill) | 52 | 42 |
+| `fill_alpha` (translucent fill) | 65 | 52 |
+| `blit_opaque` (1:1 copy) | 70 | 51 |
+| `blit_alpha` (1:1 blend) | 73 | 66 |
+| `rotate_180` | 72 | 52 |
+| `rotate_90_pingpong` | 404 | 76 |
+| `rotate_45_bbox` | 259 | 226 |
+| `scale_to_1to1` | 70 | 52 |
+| `gaussian_blur_r2` | 270 | 174 |
+| `mixed_frame` (fill+blit+alpha) | 197 | 159 |
+
+At 3840x2160 the same paths measure about 82 us for `fill_rect` and
+342-345 us for 1:1 copy, rotate 180 and same-size scale. Graphics chain changes:
+
+- Added gfx1151 `uint4` vector kernels for opaque/translucent fill, 1:1
+  rectangle copy and 180-degree rotation (unaligned geometries fall back to the
+  scalar kernels); same-size `scale_to` takes the copy fast path, while alpha
+  blend is already limited by its three-stream bandwidth.
+- Rotate 90 uses a 16x16 LDS tiled transpose (both source and destination stay
+  coalesced with `uint4`); arbitrary-angle rotation amortizes inverse-rotation
+  coordinates across 4 rows per thread; gaussian blur adds r2/r4 four-pixel
+  vector separable kernels, bit-exact against the 320x200 reference.
+- Synchronous G2D/G3D submissions skip the PCIe doorbell readback and restore
+  GRBM selection after the fence wait; the pre-dispatch cache invalidate and
+  post-dispatch writeback stay in place.
+- GART map/unmap uses a direct-mapped hint index so repeated canvas mappings
+  are O(1), falling back to the linear scan on a miss.
+- `gpu_submit_lock` contention now spins briefly and yields with `SYS_YIELD`
+  instead of sleeping for a kernel tick.
+
+The lock change fixes multi-thread present/compositor serialization: the EGL
+profile's 4K back-buffer present copy drops from 6.81 ms to 0.72 ms, and the
+4K `ocean nohud` client render loop reaches about 141 FPS (`fps_async` can run
+above the 60 Hz display cadence). Later staging, lighting and event-path
+fixes (6.2) raise 4K `ocean` to 199-215 FPS no-hud (about 188 FPS with the
+GPU HUD) and 640x480 `teapot` to 1678 FPS no-hud / 1370-1400 FPS with the
+fully-GPU HUD. All 69 G2D correctness checks pass. The watchdog guard stays
+enabled (`aimax-guard 240 20 300`).
+
+### 6.2 3D pipeline timing
+
+Final measurements on the same board with `nohud` (4K desktop session unless
+noted):
+
+| Path | Measure | Before | After |
+|---|---|---:|---:|
+| `teapot` 640x480, 19200 verts / 6400 tris | FPS | 28 | 1678 nohud / 1370-1400 with GPU HUD |
+| `teapot` CPU vertex lighting (SSE2, bit-identical) | per frame | 6.0 ms | 0.04 ms |
+| `teapot` EGL internal flush | per frame | 28.8 ms | 0.89 ms |
+| `teapot` EGL swap (wall) | per frame | 29.2 ms | 0.39 ms |
+| `teapot` PGL staging + clflush | per frame | ~28 ms | 0.39 ms |
+| `teapot` PGL IPC + fence | per frame | included above | 0.44 ms |
+| `teapot` GPU geometry dispatch (daemon) | per frame | 0.58 ms | 0.58 ms |
+| `teapot` x_run event poll (`GET_EVT`) | per frame | 5.35 ms | 0.01 ms |
+| `ocean` 2560x1440 fullscreen compute | FPS | 205 | 205 |
+| `ocean` 3840x2160 fullscreen compute | FPS | 107 | 199-215 |
+| `ocean` 3840x2160 GPU compute | per frame | 4.0 ms | 4.0 ms |
+
+`ocean` EGL present fallback blit is 0.29 ms at 2560x1440 and 0.67 ms at
+3840x2160; `teapot` present blit is about 0.2 ms. Display scan-out `blit_phy`
+runs at roughly 60/s. Final clean-boot runs sustain 4K `ocean` at about
+188 FPS and 640x480 `teapot` at 1370-1400 FPS with the GPU HUD (1678 FPS with
+`nohud`) for more than 10 seconds without GPU timeouts.
+
+The teapot cost was reduced in three layers:
+
+1. Client vertex staging copied 19200 vertices (about 460 KiB) into NOCACHE
+   shm with per-vertex `memcpy` (~28 ms/frame), while daemon geometry work was
+   only 0.58 ms. GLES staging is now cacheable shm on x86 with `clflush` +
+   `mfence` writeback before each GPU dispatch; non-x86 keeps NOCACHE. EGL
+   flush dropped from 28.8 ms to 0.89 ms.
+2. CPU per-vertex Blinn-Phong lighting took 6.0 ms/frame. A four-vertex SSE2
+   path (bit-identical to the scalar result: 19200-vertex `maxdiff=0`) cuts it
+   to 0.04 ms.
+3. `x_run` polled `X_DCNTL_GET_EVT` every frame and waited on xserverd's
+   single-threaded, 60 Hz compositor loop (5.35 ms). On strix.halo xserverd
+   runs with `multi_task=1` and answers `GET_EVT` on its own event-pool lock
+   without taking `x_server_lock`; event polling drops to 0.01 ms.
+4. The EGL fallback present split the copy across a worker pool; on G2D
+   boards every band became its own concurrent G2D GPU blit (7 in flight at
+   1250 FPS), which could drive the GPU into a fence timeout. `present_blt`
+   now issues one `graph_blt` when G2D can take both canvases; the threaded
+   CPU copy remains only for non-G2D canvases.
+5. The Dear ImGui HUD originally cost about 0.5 ms/frame as two GPU texcol
+   draws (716 FPS vs 1250 no-hud). A temporary CPU-rasterized HUD route was
+   dropped for visual artifacts; the final HUD stays fully on the GPU:
+   - `ImGui_ImplGLES2` merges adjacent same-texture commands with compatible
+     clip boxes into one `glDrawElements` and tightens the scissor to the
+     merged vertex bounding box, collapsing the teapot HUD's two draws into
+     one.
+   - gfx1151 uses a 32x32-pixel screen-tile texcol raster kernel (8x8
+     threads, ordered per-pixel blending without atomics) instead of one
+     workgroup per triangle, with scissor-limited tile dispatch passed through
+     `ext->dispatch_*`; large translucent UI quads now parallelize across
+     tiles.
+   - BSP stages uniforms in cacheable DMA memory flushed with `clflush` +
+     `mfence` (~0.1 ms/draw saved versus uncached stores), keeps the full
+     512-byte geometry karg (truncating it to 144 B caused intermittent fence
+     timeouts), skips the redundant GPU colour clear (`pgl_Clear` already
+     clears the shared target CPU-side; depth is still GPU-filled), uses a
+     fast stride-6 deinterleave copy, and submits depth fill, xform and raster
+     as separate fence-waited launches (the compute queue can overlap
+     back-to-back dispatches and read stale vout/depth).
+   - The full-screen compute path also flushes the cached uniform scratch
+     before dispatch.
+
+After these changes the remaining 640x480 teapot frame is about 0.60 ms with
+`nohud` (1678 FPS) and about 0.72 ms with the GPU HUD (1370-1400 FPS), limited
+by `draw_teapot` CPU work (~0.33 ms), present swap (~0.04 ms) and the single
+GPU HUD draw; `ocean` is compute-bound and scales with pixel count (~4.0 ms at
+4K, ~1.83 ms at 2560x1440). The ocean loop uses `sched_yield()` instead of the
+tick-quantized `usleep(1000)`, raising 4K no-hud from 107 to 199-215 FPS.
+Full back-buffer screenshots from the final build verified clean HUD output
+with no artifacts, and `aimax-guard 240 20 300` remained armed throughout.
+
+### 6.3 Vulkan API performance
+
+Same board and build chain, `vkteapot` against OpenGL `teapot` at 640x480:
+
+| Path | OpenGL | Vulkan |
+|---|---:|---:|
+| `teapot` with GPU HUD | 1227 FPS | 1551 FPS |
+| `teapot` `nohud` | 1671 FPS | 1906 FPS |
+
+At 3840x2160 the steady-state `tuner`: `vktuner` runs about 84-114 FPS
+and OpenGL `tuner` about 88-115 FPS, within the ~5% variation from the
+board's clock state (Vulkan's first second includes cold start/cache work
+and reads low). The watchdog guard stays armed as `aimax-guard 240 20 300`.
+
+The Vulkan gfx1151 fast path reuses the precompiled OpenGL tile kernels:
+opaque pre-lighted meshes use kind1 (`geom_xform_color` +
+`geom_raster_tile`, dual position/colour streams, `uMVP` from the UBO),
+while the ImGui overlay uses kind4 (`geom_xform_texcol` + 32x32
+screen-tile texcol raster, stride-10 vertices, push-constant transform,
+RGBA->0xAARRGGBB texture swizzle and scissor tile dispatch). The
+descriptor table maps Vulkan generated-source hashes to those kernels and
+the cache version is bumped to invalidate old blobs. Vulkan deferred
+first-frame clearing requests the BSP fill through the existing
+`color_mask` high bit `G2D_PGL_EXT_MASK_FILL_FB` (ABI unchanged), which
+fills colour/depth; the ImGui Vulkan backend merges adjacent compatible
+same-texture commands and tightens the scissor, `vkteapot` uses SSE2 CPU
+lighting written directly into the mapped colour buffer, and `vktuner`
+unmaps its static position buffer after building the coverage mesh. The
+fast-layout predicates run after pipeline geometry preparation and only
+enable for BGRA colour targets, falling back to the CPU otherwise.
+
+### 6.4 kllm dense decode
+
+`projects/kllm` also builds for `ARCH=x86 HW=strix.halo`; it needs the GPU
+cold-init exclusivity (run without `g2dd` on a test init) and loads the shared
+`/lib/kuda/ops.gfx1151` image. Uploads use cacheable GPU shm with explicit
+`clflush` + `mfence` (`GFX1151_CACHEABLE=0` restores `SHM_NOCACHE`), and the
+Strix backend selects `GART_FRAG=5` (128 KiB) for the dense decode path.
+On the same board and model the upload dropped from about 91 s to 0.43 s.
+The decode path stores K/V in fp16 (matching vLLM; `KLLM_KV_FP32` selects
+fp32) and packs the tied Q6_K head into the interleaved-16 layout. Fused
+kernels cover register-held RMSNorm + Q4_K QKV + RoPE (`q4k_qkv_norm_rope` /
+`q4k_qkv_q6v_norm_rope`, RoPE table), gate/up + SwiGLU + RMSNorm
+(`q4k_gate_silu_norm`), residual-add Q4_K/Q6_K GEMV with exact two-row warp
+partition (`q4k_gemv_res` / `q6k_gemv_res_w32`), full-warp fp16-KV GQA
+(`attention_decode_gqa_h64_32`), packed head GEMV with final RMSNorm
+(`q6k_gemv_v2_i16_w32_sx_u2_norm`), and a greedy decode kernel that fuses
+head argmax with the next-token embedding (`head_argmax_next` /
+`argmax_q6k_embed`), avoiding the 128256-logit round trip. The BSP caches
+unchanged compute-state PM4 registers between dispatches.
+
+A batched prefill path (`prefill.cu`) adds Q4_K/Q6_K GEMMs tiled by prompt
+size (2/4/16 tokens so one weight read covers up to 16 tokens), RoPE and
+causal GQA prefill attention, matching sequential decode output. The async
+staged submit now writes back/invalidates caches for each dispatch's kernarg
+slot and carries a release barrier, with the in-flight window capped at 96
+to fit the 32 KiB CP ring; this fixes nondeterministic prefill output,
+intermittent `unspecified launch failure` and long-run hangs.
+
+A warmed run (`KLLM_WARMUP=8`: one prefill + 8 decode tokens on the same
+prompt, then reset before timing) on prompt `Count` (context 512) measures
+prefill 2 tokens **5.1 ms (388.73 tok/s)** and decode 120 tokens
+**485.3 ms (247.29 tok/s, 4.04 ms/token)**, with the exact expected output
+text (`ing the number of times a word appears in a text can be a useful
+task, ...`). The same build regressed the prose/code/repeat scenarios from
+Orin §7.1 (all warmed with `KLLM_WARMUP=8`; code prompt is "Write a Python
+function that checks whether a number is prime."):
+
+| scenario | prompt tok | prefill ms | prefill tok/s | decode tok | decode ms | decode tok/s | decode ms/token |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| prose (`-n 96 --ctx 512`) | 35 | 44.4 | 787.54 | 96 | 400.5 | 239.72 | 4.17 |
+| code (`-n 96 --ignore-eos --ctx 512`) | 33 | 38.8 | 849.60 | 96 | 389.3 | 246.61 | 4.05 |
+| repeat (`-n 64 --ignore-eos --ctx 512`) | 37 | 45.0 | 822.57 | 64 | 261.3 | 244.91 | 4.08 |
+
+Decode varies about ±0.5% with board clock state. Final artifacts for this
+version: `kllm` md5 `963d56d753e62b46fb672220798c0e37`, `ops.gfx1151` md5
+`6c1de4a3f477c29e9c91de9c0de3028e`.
+
+### 6.5 Linux vLLM baseline
+
+On the same board in Ubuntu Linux (kernel 7.0.0-48, ROCm 10.1, Python
+3.14.4, vLLM 0.35.0+rocm101, torch 2.13.0+rocm10.1.0), the converted bf16
+HF model (`/home/tony/models/llama32-hf`, 2.4 GiB) loaded with
+`max_model_len=512` and `gpu_memory_utilization=0.6` in the default V1
+inductor + graph-capture mode (`enforce_eager=False`) measured
+**1332.1–1332.5 ms for 120 tokens = 90.06–90.08 tok/s (11.10 ms/token)**
+greedy on prompt `Count`, with coherent output (`ing the number of times a
+word appears in a text can be a useful task, ...`). `enforce_eager=True`
+gives 85.6 tok/s. The vLLM GGUF plugin path (`quantization="gguf"`) ran at
+28.6 tok/s but produced degraded text, so it is excluded; the valid Linux
+baseline is **90.1 tok/s**. The PyPI SGLang 0.5.10.post1 wheel imports but
+cannot start on gfx1151 because it requires the CUDA-built `sgl_kernel`
+extension (no ROCm wheel).
+
+The GGUF-to-HF conversion must undo llama.cpp's interleaved-RoPE row
+permutation for `attn_q`/`attn_k` (`reshape(nh, head_dim/2, 2, in)`,
+`transpose(0,2,1,3)`), otherwise the text degrades despite correct tensor
+shapes; after this fix vLLM and kllm produce the same output. kllm on
+kllm on EwokOS at 247.3 tok/s warmed is **2.73-2.75x** this vLLM metric.
+
+### 6.6 Online tuning audit and platform ceiling
+
+Web sources on gfx1151/Strix Halo (kyuz0 toolboxes, strixhalo.wiki,
+epheo's ROCm note, soothill's engine comparison, libstrix) recommend ROCm
+environment switches (`TORCH_ROCM_AOTRITON_ENABLE_EXPERIMENTAL=1`,
+`HIP_FORCE_DEV_KERNARG=1`, `ROCBLAS_USE_HIPBLASLT=1`,
+`FLASH_ATTENTION_TRITON_AMD_ENABLE=TRUE`), `--dtype float16`, Triton
+attention, `tcmalloc`, CPU/GPU performance profiles, kernel command-line
+`amd_iommu=off` + GTT limits, and Vulkan/RADV for llama.cpp decode. Tested
+on the board with the same 120-token greedy `Count` run:
+
+- vLLM 0.35 bf16 baseline: 90.06-90.08 tok/s; ROCm env switches combined:
+  89.80-89.81; `dtype=float16`: 89.83-90.16; `TRITON_ATTN`: 90.21-90.28;
+  `max_num_seqs=1`: **90.36-90.40** (best vLLM); prefix caching off:
+  89.87-90.00; tcmalloc preload: 89.95-90.06; CPU governor `performance`:
+  90.04-90.07; GPU DPM `high`: 90.10-90.16.
+- vLLM AWQ 4-bit (`casperhansen/llama-3.2-1b-instruct-awq`,
+  `VLLM_USE_TRITON_AWQ=1`, `max_num_seqs=1`): 2909.4-2910.1 ms =
+  41.24-41.25 tok/s; slower than bf16 on the Triton AWQ path.
+- The same GGUF (`/home/tony/q4o/models/llama.gguf`) with llama.cpp Vulkan
+  on RADV (`/home/tony/llama.cpp/build-vk/bin/llama-bench`, `-ngl 999
+  -fa on -p 2 -n 120`, `RADV STRIX_HALO`, KHR_coopmat, int dot enabled):
+  pp2 449-461 tok/s and **tg120 244.50-244.83 tok/s** (threads 6/8/16/32,
+  `RADV_PERFTEST=nogttspill`; stable within ±0.15). This is the highest
+  measured Linux decode on the same weights and quantization.
+- The current `/proc/cmdline` has no `amd_iommu=off`; online reports
+  <2% tg / ~6% memory-read impact for that reboot-level change, not
+  applied here.
+
+Linux vLLM best is 90.4 tok/s (kllm at 247.3 tok/s warmed is 2.735x), and
+the measured platform best across engines is llama.cpp Vulkan **244.8
+tok/s**; kllm at 247.3 tok/s warmed is **1.010x** that platform ceiling, so
+the kudacc target is exceeded.
+
+## 7. Artifacts and verification
+
+- Keep the exact `kernel.elf`, `initramfs.img`, `root_x86.img` and
+  `ops.gfx1151` hashes with every performance number.
+- Re-run `kuda_op_check` after any BSP, GART or kernel-image change.
+- `tools/tco_guard.c` builds an optional hardware watchdog for unattended
+  test boots. It arms the FCH TCO timer and resets the board if the test init
+  does not finish.
+- The GPU image is reproducible from `ops_all.cu`; a source/image hash change
+  invalidates cross-version comparisons.
+
+## 8. Troubleshooting
+
+### 8.1 Build
+
+- `x86_64-elf-*` not found: use this board's `build.sh`, which selects the
+  native compiler and only changes the predefined OS macros.
+- Missing `libkudabsp.a`: ensure `./build.sh system` ran after `bsp` was
+  installed; the kuda BSP links against the staged SDK.
+- `ops.gfx1151` says "prebuilt": install or build `kudacc`, or pass
+  `KUDACC=` explicitly to the image target.
+
+### 8.2 GPU init
+
+- `MES set_hw_rsrc failed` or `kiq timeout`: the GPU was already cold-started
+  once in this boot. Run one LLM/test process per boot and reboot between
+  configurations.
+- `set_resources ok=0` is expected on this firmware and is non-fatal.
+- Map failures after many tensors: check GART capacity, `GART_FRAG` and that
+  no other GPU client holds mappings.
+
+### 8.3 Boot / rootfs
+
+- Kernel panic before init: verify `ROOTFS.IMG` is the 16 MB bootstrap and
+  not a full disk image.
+- Dropped to a shell without the full profile: check
+  `/etc/kernel/kernel.conf` and that p2 is ext3 (`-I 128` when creating it).
+- No display: use the GOP/VGA console; DCN handoff requires a valid GOP
+  framebuffer.
+
+### 8.4 LLM
+
+- `cannot parse GGUF: --prof`: `--raw` consumes the next argument as the model
+  path. Put the model immediately after `--raw`.
+- Garbage tokens: verify `ops.gfx1151` matches the checked-in image and rerun
+  `kuda_op_check`; a stale image with a new engine is not supported.
+- Unexpectedly low decode: check whether `--prof` is enabled and whether
+  `GART_FRAG` was changed from the default 4.
+
+## References
+
+- `README.md` in this machine directory.
+- `docs/benchmark/q8b-kuda-step-by-step.md` (same structure for Q8B).
+- `docs/benchmark/orin-nano-step-by-step.md` (same structure for Orin Nano).

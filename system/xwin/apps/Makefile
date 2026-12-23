@@ -1,4 +1,4 @@
-DIRS = xlog xterm xread xcores xfonts xapps xfinder ximg xprocs xDemo wDemo xwm_theme xtheme xwifi xbt clock SndPlayer multitouch calculator calendar xeyes settings
+DIRS = xterm xapps xfinder setup utils sysmonitor settings xprocs
 DIRS += GomokuNative
 # Opt in explicitly: the other X applications require no Rust toolchain.
 ifeq ($(NSH),yes)

@@ -364,6 +364,7 @@ static int network_mounted(vdevice_t* dev, ewokos_addr_t node, void* p) {
 }
 
 int main(int argc, char** argv) {
+    activity_stats_init(&socket_stats);
     const char* mnt_point = argc > 1 ? argv[1]: "/dev/net0";
     const char* net_dev = argc > 2 ? argv[2]: "/dev/eth0";
     uint8_t mac[6];

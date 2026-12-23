@@ -1,6 +1,8 @@
 {
     "displays": [0],
     "fps": 60,
+    "theme": "misa",
+    "xwm": "misa",
     "cursor": "mouse",
     "#cursor": "none",
     "##cursor": "touch",

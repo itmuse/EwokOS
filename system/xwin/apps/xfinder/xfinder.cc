@@ -199,7 +199,7 @@ int main(int argc, char** argv) {
 	win.setRoot(root);
 	XTheme* theme=win.getTheme();
 	grect_t desk;
-	bool modern=!strcmp(theme->basic.name,"misawm") && X::getDesktopSpace(desk,0)
+	bool modern=!strcmp(theme->basic.name,"misa") && X::getDesktopSpace(desk,0)
 		&& desk.w>=480 && desk.h>=360;
 	int w=0,h=0,left=-1,top=-1;
 	int unit=modern?(desk.w>=2200?48:desk.w>=1500?40:desk.w>=980?34:30):30;
@@ -241,8 +241,11 @@ int main(int argc, char** argv) {
 		return 1;
 	}
 	/*window shows right away; directory entries are loaded and drawn
-	  progressively inside the event loop*/
-	fm->go("/");
+	  progressively inside the event loop. An optional path argument selects
+	  the starting directory; loadDir falls back to "/" if it is missing or
+	  invalid.*/
+	const char* startPath = (argc > 1 && argv[1][0] != 0) ? argv[1] : "/";
+	fm->go(startPath);
 	widgetXRun(&x, &win);
 	return 0;
 }

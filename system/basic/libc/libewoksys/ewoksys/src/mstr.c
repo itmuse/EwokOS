@@ -47,12 +47,52 @@ void *memchr(const void *s, int c, size_t n) {
     const unsigned char *p = (const unsigned char *)s;
     unsigned char ch = (unsigned char)c;
 
+    if (n == 0) {
+        return NULL;
+    }
+#if defined(__x86_64__)
+    /* Align with a short byte scan, then test 8 bytes per load. Every
+       aligned qword stays within one page, so no out-of-bounds fault. */
+    while (n > 0 && (((uintptr_t)p) & 7u) != 0) {
+        if (*p == ch) {
+            return (void *)p;
+        }
+        p++;
+        n--;
+    }
+    const uint64_t ones = 0x0101010101010101ULL;
+    const uint64_t highs = 0x8080808080808080ULL;
+    uint64_t pat = ones * (uint64_t)ch;
+    while (n >= 8) {
+        uint64_t v;
+        __asm__ __volatile__("movq (%1), %0" : "=r"(v) : "r"(p) : "memory");
+        uint64_t x = v ^ pat;
+        if (((x - ones) & ~x & highs) != 0) {
+            for (int i = 0; i < 8; i++) {
+                if (p[i] == ch) {
+                    return (void *)(p + i);
+                }
+            }
+        }
+        p += 8;
+        n -= 8;
+    }
+    while (n > 0) {
+        if (*p == ch) {
+            return (void *)p;
+        }
+        p++;
+        n--;
+    }
+    return NULL;
+#else
     for (size_t i = 0; i < n; ++i) {
         if (p[i] == ch) {
             return (void *)(p + i);
         }
     }
     return NULL;
+#endif
 }
 
 char *strerror(int errnum) {
@@ -382,12 +422,10 @@ const char* str_from_bool(bool b) {
 }
 
 const char* str_from_float(float i) {
-#ifdef M_FLOAT
+    /*M_FLOAT gate removed: it was never defined anywhere, so every float
+      (e.g. tinyjson's hidpi_scale) serialized as "0.0". The platform
+      snprintf (libgloss compat.c) implements %f on all targets.*/
     snprintf(_str_result, STATIC_STR_MAX-1, "%f", i);
-#else
-    (void)i;
-    strcpy(_str_result, "0.0");
-#endif
     return _str_result;
 }
 

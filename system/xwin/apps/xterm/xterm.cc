@@ -685,7 +685,7 @@ protected:
 				uint32_t color = bgColorDialog.getColor();
 				uint8_t alpha = bgColorDialog.getTransparent();
 				consoleWidget->bgColorChange(color, alpha);
-				if(!strcmp(getTheme()->basic.name, "misawm"))
+				if(!strcmp(getTheme()->basic.name, "misa"))
 					getRoot()->update();
 				if(alpha != 0xFF)
 					setAlpha(true);
@@ -762,12 +762,56 @@ static void styleMenu(XTheme* theme) {
 	theme->basic.selectBGColor = 0xff414a5d;
 }
 
-static bool readConfig(const char* fname, bool desktop) {
-	json_var_t *conf_var = json_parse_file(fname);	
+/* the session user's home: xsession exports HOME (and USER); fall back to
+   /home/$USER, then root (same resolution as the setup app's store) */
+static const char* userHome(void) {
+	static char home[FS_FULL_NAME_MAX];
+	const char* h = getenv("HOME");
+	if(h != NULL && h[0] != 0) {
+		memset(home, 0, sizeof(home));
+		strncpy(home, h, FS_FULL_NAME_MAX-1);
+	}
+	else {
+		const char* user = getenv("USER");
+		if(user == NULL || user[0] == 0)
+			user = "root";
+		snprintf(home, FS_FULL_NAME_MAX, "/home/%s", user);
+	}
+	return home;
+}
 
-	uint32_t font_size = json_get_int_def(conf_var, "font_size", 12);
-	int32_t char_space = json_get_int_def(conf_var, "char_space", -1);
-	int32_t line_space = json_get_int_def(conf_var, "line_space", 0);
+/* the user's .setup overlay wins per key; the app res config fills the rest */
+static int confInt(json_var_t* user, json_var_t* res, const char* key, int def) {
+	if(user != NULL) {
+		json_var_t* v = json_var_find_var(user, key);
+		if(v != NULL)
+			return json_var_get_int(v);
+	}
+	return json_get_int_def(res, key, def);
+}
+
+static const char* confStr(json_var_t* user, json_var_t* res,
+		const char* key, const char* def) {
+	if(user != NULL) {
+		json_var_t* v = json_var_find_var(user, key);
+		if(v != NULL) {
+			const char* s = json_var_get_str(v);
+			if(s != NULL && s[0] != 0)
+				return s;
+		}
+	}
+	return json_get_str_def(res, key, def);
+}
+
+static bool readConfig(const char* fname, bool desktop) {
+	json_var_t *conf_var = json_parse_file(fname);
+	char path[FS_FULL_NAME_MAX];
+	snprintf(path, FS_FULL_NAME_MAX, "%s/.setup/xterm/config.json", userHome());
+	json_var_t *user_var = json_parse_file(path);
+
+	uint32_t font_size = confInt(user_var, conf_var, "font_size", 12);
+	int32_t char_space = confInt(user_var, conf_var, "char_space", -1);
+	int32_t line_space = confInt(user_var, conf_var, "line_space", 0);
 
 	x_theme_t theme;
 	if(x_get_theme(&theme) == 0 && theme.hidpi != 0) {
@@ -776,27 +820,32 @@ static bool readConfig(const char* fname, bool desktop) {
 		line_space = X::hidpiSize(line_space);
 	}
 
-	uint32_t fg_color = json_get_int_def(conf_var, "fg_color", 0xffdddddd);
-	uint32_t bg_color = json_get_int_def(conf_var, "bg_color", 0xff000000);
-	uint32_t transparent = json_get_int_def(conf_var, "transparent", 255);
-	// Only restyle the stock background pair from res/config.json.
-	if(desktop && bg_color == 0xdd000000 && transparent == 188) {
+	uint32_t fg_color = confInt(user_var, conf_var, "fg_color", 0xffdddddd);
+	uint32_t bg_color = confInt(user_var, conf_var, "bg_color", 0xff000000);
+	uint32_t transparent = confInt(user_var, conf_var, "transparent", 255);
+	const char* font_name = confStr(user_var, conf_var, "font", "system");
+
+	if(desktop && bg_color == 0xdd000000 && transparent == 188 &&
+			(!user_var || (!json_var_find_var(user_var,"bg_color") &&
+			               !json_var_find_var(user_var,"transparent")))) {
 		bg_color = 0xff141822;
 		transparent = 226;
 		gterminal_set_ansi_fg(4, 0xff77abef);
 		gterminal_set_ansi_fg(12, 0xff8fc5ff);
 	}
-	const char* font_name = json_get_str(conf_var, "font");
-    if(desktop && font_name && !strcmp(font_name,"system")) font_name="system-cn";
-
-	_consoleWidget->config(font_name, font_size, char_space, line_space, fg_color, bg_color, transparent);
-	bool show_menubar = (bool)json_get_int_def(conf_var, "menubar", 1);
-	if(!show_menubar)
+	if(desktop && !strcmp(font_name, "system") &&
+			(!user_var || !json_var_find_var(user_var,"font")))
+		font_name = "system-cn";
+	if(!confInt(user_var, conf_var, "menubar", 1))
 		_menubar->hide();
 
-	uint32_t max_rows = json_get_int_def(conf_var, "max_rows", 1024);
+	_consoleWidget->config(font_name, font_size, char_space, line_space, fg_color, bg_color, transparent);
+
+	uint32_t max_rows = confInt(user_var, conf_var, "max_rows", 1024);
 	_consoleWidget->setMaxRows(max_rows);
-	
+
+	if(user_var != NULL)
+		json_var_unref(user_var);
 	if(conf_var != NULL)
 		json_var_unref(conf_var);
 	return true;
@@ -830,7 +879,7 @@ static void* thread_loop(void* p) {
 	X x;
 	grect_t desk;
 	TermWin win;
-	bool desktop = !strcmp(win.getTheme()->basic.name, "misawm");
+	bool desktop = !strcmp(win.getTheme()->basic.name, "misa");
 	RootWidget* root = desktop ? new TerminalRoot() : new RootWidget();
 	win.setRoot(root);
 	root->setType(desktop ? Container::FIXED : Container::VERTICAL);

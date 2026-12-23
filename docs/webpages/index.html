@@ -4,7 +4,7 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>EwokOS — cover</title>
-<meta name="description" content="EwokOS cover page: system screenshots and the kuda/kudacc CUDA-compatible compute platform map.">
+<meta name="description" content="EwokOS cover page: system screenshots, the kuda/kudacc CUDA-compatible compute platform map and related open-source projects.">
 <style>
   :root {
     --bg: #faf9f5;
@@ -54,6 +54,15 @@
   .tab:hover { color: var(--accent); border-color: var(--accent-line); }
   .tab.on { background: var(--accent); border-color: var(--accent); color: #fff; }
 
+  /* ---------- source strip (right below the toolbar) ---------- */
+  .srcbar { border-bottom: 1px solid var(--line); }
+  .srcin {
+    max-width: 1840px; margin: 0 auto; padding: 7px 48px;
+    text-align: right; font-size: 12.5px; color: var(--faint);
+  }
+  .srcin a { color: var(--muted); text-decoration: none; }
+  .srcin a:hover { color: var(--accent); }
+
   /* ---------- header ---------- */
   .eyebrow {
     font-size: 13px; font-weight: 700; letter-spacing: .12em;
@@ -93,7 +102,7 @@
   .dot.no { background: transparent; border: 1.5px solid var(--faint); width: 8px; height: 8px; }
 
   /* ---------- home entries ---------- */
-  .entries { display: grid; grid-template-columns: repeat(3, 1fr); gap: 26px; margin-top: 34px; }
+  .entries { display: grid; grid-template-columns: repeat(4, 1fr); gap: 26px; margin-top: 34px; }
   .entry {
     background: var(--card); border: 1px solid var(--line); border-radius: var(--radius);
     padding: 26px 28px 24px; text-decoration: none; color: var(--ink);
@@ -104,19 +113,48 @@
   .entry:hover { border-color: var(--accent-line); box-shadow: 0 6px 24px rgba(28, 25, 23, .07); }
   .entry:nth-child(2) { animation-delay: 110ms; }
   .entry:nth-child(3) { animation-delay: 220ms; }
+  .entry:nth-child(4) { animation-delay: 330ms; }
   .entry .kicker { font-size: 11.5px; font-weight: 700; letter-spacing: .14em; color: var(--faint); }
   .entry h2 { font-size: 28px; font-weight: 800; letter-spacing: -.01em; margin: 10px 0 10px; }
-  .entry .d { color: var(--muted); font-size: 15px; line-height: 1.6; }
+  .entry .d { color: var(--muted); font-size: 15px; line-height: 1.6; margin-bottom: 18px; }
   .entry .preview {
-    margin: 18px 0 16px; border: 1px solid var(--line); border-radius: 10px;
+    margin: auto 0 16px; border: 1px solid var(--line); border-radius: 10px;
     background: var(--bg); height: 250px; overflow: hidden;
     display: flex; align-items: center; justify-content: center;
   }
   .entry .preview img { width: 100%; height: 100%; object-fit: cover; object-position: top; }
   .entry .preview.pad img { width: auto; height: 82%; object-fit: contain; }
-  .entry .foot { display: flex; justify-content: space-between; align-items: center; gap: 12px; margin-top: auto; }
+  .entry .foot { display: flex; justify-content: space-between; align-items: center; gap: 12px; }
   .entry .foot .f { font-size: 12.5px; color: var(--faint); }
   .entry .foot .go { font-size: 14px; font-weight: 700; color: var(--accent); white-space: nowrap; }
+
+  /* ---------- related projects (gallery-style cards that link out) ---------- */
+  .projs { display: grid; grid-template-columns: 1fr 1fr; gap: 26px; margin-top: 30px; }
+  .proj {
+    background: var(--card); border: 1px solid var(--line); border-radius: var(--radius);
+    padding: 18px 20px 20px; text-decoration: none; color: var(--ink);
+    display: flex; flex-direction: column;
+    opacity: 0; transform: translateY(10px); animation: rise .55s ease forwards;
+    transition: border-color .15s, box-shadow .15s;
+  }
+  .proj:hover { border-color: var(--accent-line); box-shadow: 0 6px 24px rgba(28, 25, 23, .07); }
+  .proj .frame {
+    border: 1px solid var(--line); border-radius: 10px; overflow: hidden; background: var(--bg);
+    aspect-ratio: 16 / 9; display: flex; align-items: center; justify-content: center;
+  }
+  .proj .frame img { display: block; width: 100%; height: 100%; object-fit: cover; object-position: top; }
+  .proj .frame.pad img { width: auto; height: 56%; object-fit: contain; }
+  .proj .meta { display: flex; justify-content: space-between; align-items: baseline; gap: 12px; margin-top: 14px; }
+  .proj h2 { font-size: 19px; font-weight: 800; }
+  .proj .tag { color: var(--faint); font-size: 11.5px; font-weight: 600; letter-spacing: .08em; white-space: nowrap; }
+  .proj .repo { font-size: 13px; color: var(--accent); margin-top: 2px; word-break: break-all; }
+  .proj .d { color: var(--muted); font-size: 13.5px; line-height: 1.55; margin-top: 8px; }
+  .proj ul { list-style: none; border-top: 1px solid var(--line); margin: 12px 0 16px; padding-top: 10px; }
+  .proj li { display: flex; align-items: baseline; gap: 9px; font-size: 13.5px; line-height: 1.55; padding: 2px 0; }
+  .proj li .dot { width: 6px; height: 6px; position: relative; top: -2px; }
+  .proj .foot { display: flex; justify-content: space-between; align-items: center; gap: 12px; margin-top: auto; }
+  .proj .foot .f { font-size: 12.5px; color: var(--faint); }
+  .proj .foot .go { font-size: 14px; font-weight: 700; color: var(--accent); white-space: nowrap; }
 
   /* ---------- screenshots gallery ---------- */
   .shots { display: grid; grid-template-columns: 1fr 1fr; gap: 26px; margin-top: 30px; }
@@ -202,7 +240,7 @@
   @keyframes flow { to { stroke-dashoffset: -8; } }
 
   /* ---------- toolset ---------- */
-  .tools { display: grid; grid-template-columns: repeat(5, 1fr); gap: 22px; }
+  .tools { display: grid; grid-template-columns: repeat(3, 1fr); gap: 22px; }
   .tool {
     background: var(--card); border: 1px solid var(--line); border-radius: var(--radius);
     padding: 20px 24px; display: flex; flex-direction: column;
@@ -253,6 +291,9 @@
   footer a:hover { color: var(--accent); }
 
   /* ---------- responsive ---------- */
+  @media (max-width: 1600px) {
+    .entries { grid-template-columns: repeat(2, 1fr); }
+  }
   @media (max-width: 1500px) {
     .boards, .tools { grid-template-columns: repeat(3, 1fr); }
     .pipe { flex-wrap: wrap; gap: 12px; }
@@ -262,9 +303,10 @@
   @media (max-width: 1000px) {
     .page { padding: 28px 22px; }
     .navin { padding: 10px 22px; }
+    .srcin { padding: 7px 22px; }
     h1 { font-size: 34px; }
     .boards, .tools { grid-template-columns: repeat(2, 1fr); }
-    .shots, .entries { grid-template-columns: 1fr; }
+    .shots, .entries, .projs { grid-template-columns: 1fr; }
     .pitems { grid-template-columns: 1fr; }
     .headrow { flex-direction: column; }
     .stats { padding-top: 0; }
@@ -276,13 +318,14 @@
     .step { flex: 1 1 100%; }
   }
   @media (prefers-reduced-motion: reduce) {
-    .board, .shot, .entry { animation: none; opacity: 1; transform: none; }
+    .board, .shot, .entry, .proj { animation: none; opacity: 1; transform: none; }
     .arrow line, .livechip .pulse { animation: none; }
   }
 </style>
 </head>
 <body>
 <nav><div class="navin" id="nav"></div></nav>
+<div class="srcbar"><div class="srcin" id="srcbar"></div></div>
 <div class="page" id="app"></div>
 <div class="lightbox" id="lightbox" role="dialog" aria-modal="true">
   <button class="close" id="lb-close" aria-label="Close">×</button>
@@ -327,6 +370,9 @@
     });
   }
 
+  /* ----- source strip: repo address right below the toolbar, on every view ----- */
+  document.getElementById("srcbar").innerHTML = "source: " + repoLink();
+
   /* ----- shared header block ----- */
   function headerBlock(h, withStats) {
     var eyebrow = Array.isArray(h.eyebrow)
@@ -355,7 +401,7 @@
       '<span>' + esc(caption) + ' · ' + esc(D.updated) + '</span></footer>');
   }
 
-  /* ----- view: home (two entries) ----- */
+  /* ----- view: home (entry cards) ----- */
   function renderHome() {
     app.appendChild(headerBlock(D.home, false));
     var grid = el('<section class="entries"></section>');
@@ -418,6 +464,29 @@
     app.appendChild(simpleFooter("EwokOS · real hardware"));
   }
 
+  /* ----- view: third-party & related projects ----- */
+  function renderRelated() {
+    app.appendChild(headerBlock(D.related, false));
+    var grid = el('<section class="projs"></section>');
+    D.related.items.forEach(function (p, i) {
+      grid.appendChild(el(
+        '<a class="proj" style="animation-delay:' + (i * 70) + 'ms" href="' + esc(p.url) + '" target="_blank" rel="noopener">' +
+          '<div class="frame' + (p.pad ? " pad" : "") + '"><img src="' + esc(p.image) + '" alt="' + esc(p.name) + '" loading="lazy"></div>' +
+          '<div class="meta"><h2>' + esc(p.name) + '</h2>' +
+          '<span class="tag">' + esc(p.tag) + '</span></div>' +
+          '<div class="repo">' + esc(p.url.replace(/^https?:\/\//, "")) + '</div>' +
+          '<div class="d">' + esc(p.desc) + '</div>' +
+          '<ul>' + p.points.map(function (t) { return '<li>' + dot(true) + '<span>' + esc(t) + '</span></li>'; }).join("") + '</ul>' +
+          '<div class="foot"><span class="f">' + esc(p.by) + ' · ' + esc(p.foot) + '</span>' +
+          '<span class="go">Open project →</span></div>' +
+        '</a>'
+      ));
+    });
+    app.appendChild(grid);
+    app.appendChild(el('<div class="notes"><p>' + esc(D.related.note) + '</p></div>'));
+    app.appendChild(simpleFooter("EwokOS · related projects"));
+  }
+
   /* ----- lightbox ----- */
   var lb = document.getElementById("lightbox");
   var lbImg = document.getElementById("lb-img");
@@ -444,7 +513,7 @@
   /* ----- view: kuda platform map ----- */
   function renderKuda() {
     var bspCount = D.boards.length;
-    var backendCount = D.boards.filter(function (b) { return b.kudacc.supported; }).length;
+    var backendCount = D.backends.length;
     app.appendChild(headerBlock(D.header, true));
 
     var boards = el('<section class="boards"></section>');
@@ -466,6 +535,31 @@
       ));
     });
     app.appendChild(boards);
+
+    /* in-progress / next targets sit right after the supported-board list */
+    var prog = el(
+      '<section class="progress">' +
+        '<div class="phead"><b>' + esc(D.progress.title) + '</b>' +
+        '<span>' + esc(D.progress.subtitle) + '</span></div>' +
+        '<div class="pitems"></div>' +
+        '<div class="pfoot">' + esc(D.progress.footnote) + '</div>' +
+      '</section>'
+    );
+    var pitems = prog.querySelector(".pitems");
+    D.progress.items.forEach(function (p) {
+      pitems.appendChild(el(
+        '<div class="pitem">' +
+          '<div class="thumb"><img src="' + esc(p.image) + '" alt="' + esc(p.name) + '" loading="lazy"></div>' +
+          '<div>' +
+            '<h4>' + esc(p.name) + '</h4>' +
+            '<span class="chip ' + esc(p.status) + '">' + esc(p.statusLabel) + '</span>' +
+            '<div class="ps">' + esc(p.specs) + '</div>' +
+            '<div class="pd">' + esc(p.desc) + '</div>' +
+          '</div>' +
+        '</div>'
+      ));
+    });
+    app.appendChild(prog);
 
     app.appendChild(el(
       '<div class="sechead"><h3>' + esc(D.pipeline.title) + '</h3>' +
@@ -503,30 +597,6 @@
       ));
     });
     app.appendChild(tools);
-
-    var prog = el(
-      '<section class="progress">' +
-        '<div class="phead"><b>' + esc(D.progress.title) + '</b>' +
-        '<span>' + esc(D.progress.subtitle) + '</span></div>' +
-        '<div class="pitems"></div>' +
-        '<div class="pfoot">' + esc(D.progress.footnote) + '</div>' +
-      '</section>'
-    );
-    var pitems = prog.querySelector(".pitems");
-    D.progress.items.forEach(function (p) {
-      pitems.appendChild(el(
-        '<div class="pitem">' +
-          '<div class="thumb"><img src="' + esc(p.image) + '" alt="' + esc(p.name) + '" loading="lazy"></div>' +
-          '<div>' +
-            '<h4>' + esc(p.name) + '</h4>' +
-            '<span class="chip ' + esc(p.status) + '">' + esc(p.statusLabel) + '</span>' +
-            '<div class="ps">' + esc(p.specs) + '</div>' +
-            '<div class="pd">' + esc(p.desc) + '</div>' +
-          '</div>' +
-        '</div>'
-      ));
-    });
-    app.appendChild(prog);
 
     app.appendChild(el(
       '<div class="notes">' + D.notes.map(function (n) { return "<p>" + esc(n) + "</p>"; }).join("") + '</div>'
@@ -590,11 +660,12 @@
     home: "EwokOS — cover",
     screenshots: "EwokOS — screenshots",
     hardware: "EwokOS — real hardware",
-    kuda: "kuda / kudacc platform map — EwokOS"
+    kuda: "kuda / kudacc platform map — EwokOS",
+    related: "EwokOS — related projects"
   };
   function route() {
     var v = location.hash.replace(/^#\/?/, "");
-    if (v !== "screenshots" && v !== "hardware" && v !== "kuda") v = "home";
+    if (v !== "screenshots" && v !== "hardware" && v !== "kuda" && v !== "related") v = "home";
     closeLightbox();
     app.innerHTML = "";
     markNav(v);
@@ -602,12 +673,22 @@
     if (v === "screenshots") renderScreenshots();
     else if (v === "hardware") renderHardware();
     else if (v === "kuda") renderKuda();
+    else if (v === "related") renderRelated();
     else renderHome();
     window.scrollTo(0, 0);
   }
   window.addEventListener("hashchange", route);
   route();
 })();
+</script>
+<script>
+/* Pages caches assets for 10 minutes; the network-first worker keeps
+   refreshes fresh (see sw.js). Registration is best-effort. */
+if ("serviceWorker" in navigator) {
+  window.addEventListener("load", function () {
+    navigator.serviceWorker.register("sw.js").catch(function () {});
+  });
+}
 </script>
 </body>
 </html>

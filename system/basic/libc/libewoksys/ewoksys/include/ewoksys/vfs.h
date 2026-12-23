@@ -63,6 +63,11 @@ int       vfs_seek(int fd, off_t offset);
 
 int       vfs_update(fsinfo_t* info, bool do_dev);
 int       vfs_sync(fsinfo_t* info, bool do_dev);
+/*
+ * Scan the mount table by slot id: 0 = entry copied out, -1 = free slot
+ * (skip), FS_MOUNT_ITER_END = past the table (stop). The table grows on
+ * demand inside vfsd, so there is no fixed count to loop to.
+ */
 int       vfs_get_mount_by_id(int id, mount_t* mount);
 int       vfs_get_mount_by_fname(const char* fname, mount_t* mount, char* dev_fname, int dev_fname_sz);
 
@@ -87,6 +92,8 @@ int       vfs_flush(int fd, bool wait);
 int32_t   vfs_shm(int fd, int* size); 
 
 int       vfs_read(int fd, fsinfo_t* info, void* buf, uint32_t size);
+int       vfs_pread(int fd, fsinfo_t* info, void* buf, uint32_t size, off_t offset);
+int       vfs_pread_dma(int fd, fsinfo_t* info, void* buf, uint32_t size, off_t offset);
 int       vfs_write(int fd, fsinfo_t* info, const void* buf, uint32_t size);
 
 int       vfs_fcntl(int fd, int cmd, proto_t* in, proto_t* out);

@@ -1,6 +1,7 @@
 /* Compile the actual mount table with minimal, deterministic VFS primitives. */
 #include <assert.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
 #include <unistd.h>
@@ -14,7 +15,8 @@ typedef struct node {
 } vfs_node_t;
 /* Each mount needs a covered node and a device root. Include one extra
  * pair to test the full-table failure and later reuse. */
-static vfs_node_t nodes[1 + 2 * (FS_MOUNT_MAX + 1)], *_vfs_root = nodes;
+enum { TEST_MOUNTS = 128 };
+static vfs_node_t nodes[1 + 2 * (TEST_MOUNTS + 1)], *_vfs_root = nodes;
 static int task_owner[100];
 enum { SYS_GET_PID = 1 };
 static int syscall1(int call, int task) {
@@ -34,30 +36,38 @@ static vfs_node_t* vfs_get_node_by_id(uint32_t id) { return &nodes[id - 1]; }
 static void vfs_remove(int pid, vfs_node_t* n) { (void)pid; n->father = NULL; }
 static void vfs_add_node(int pid, vfs_node_t* f, vfs_node_t* n) { (void)pid; n->father = f; }
 static void vfsd_del_node(vfs_node_t* n) { assert(!n->father); }
+static int fail_growth;
+static void *test_realloc(void *p, size_t size) {
+    if (fail_growth) return NULL;
+    return realloc(p, size);
+}
+#define realloc test_realloc
 #include "../mount.c"
+#undef realloc
 
 static void test_capacity(void) {
     mount_t record;
-    assert(FS_MOUNT_MAX >= 64);
+
     memset(nodes, 0, sizeof(nodes));
     for (unsigned i = 0; i < sizeof(nodes)/sizeof(nodes[0]); ++i)
         nodes[i].mount_id = -1;
     task_owner[20] = 20;
-    for (int i = 0; i < FS_MOUNT_MAX; ++i) {
+    for (int i = 0; i < TEST_MOUNTS; ++i) {
         vfs_node_t *org = &nodes[1 + 2*i], *dev = org + 1;
         org->father = _vfs_root;
         snprintf(org->fsinfo.name, sizeof(org->fsinfo.name), "console%d", i);
         assert(vfsd_mount(10, org, dev, "console") == 0 && dev->mount_id == i);
     }
 
-    vfs_node_t *extra = &nodes[1 + 2*FS_MOUNT_MAX], *replacement = extra + 1;
+    vfs_node_t *extra = &nodes[1 + 2*TEST_MOUNTS], *replacement = extra + 1;
     extra->father = _vfs_root;
     strcpy(extra->fsinfo.name, "xconsole255");
+    fail_growth = 1;
     assert(vfsd_mount(20, extra, replacement, "xconsole") == -1);
     assert(extra->father == _vfs_root && !replacement->father && replacement->mount_id == -1);
     assert(vfsd_get_mount_by_id(-1, &record) == -1);
-    assert(vfsd_get_mount_by_id(FS_MOUNT_MAX, &record) == -1);
-    for (int i = 0; i < FS_MOUNT_MAX; ++i) {
+    assert(vfsd_get_mount_by_id(TEST_MOUNTS, &record) == FS_MOUNT_ITER_END);
+    for (int i = 0; i < TEST_MOUNTS; ++i) {
         assert(vfsd_get_mount_by_id(i, &record) == 0);
         assert(record.pid == 10 && record.org_node == vfs_get_node_id(&nodes[1 + 2*i]));
     }
@@ -68,18 +78,19 @@ static void test_capacity(void) {
     vfsd_umount(10, last);
     assert(last->pending_umount && get_mount_pid(last) == 10);
     assert(vfsd_mount(20, extra, replacement, "xconsole") == -1);
+    fail_growth = 0;
     last->refs = 0;
     vfs_try_finish_umount(last);
-    assert(get_mount_pid(last) == -1 && vfsd_get_mount_by_id(FS_MOUNT_MAX-1, &record) == -1);
+    assert(get_mount_pid(last) == -1 && vfsd_get_mount_by_id(TEST_MOUNTS-1, &record) == -1);
     assert(vfsd_mount(20, extra, replacement, "xconsole") == 0);
-    assert(replacement->mount_id == FS_MOUNT_MAX-1 && get_mount_pid(last) == -1);
+    assert(replacement->mount_id == TEST_MOUNTS-1 && get_mount_pid(last) == -1);
     vfs_umount_by_pid(10);
-    assert(vfsd_get_mount_by_id(FS_MOUNT_MAX-1, &record) == 0);
+    assert(vfsd_get_mount_by_id(TEST_MOUNTS-1, &record) == 0);
     assert(record.pid == 20 && !strcmp(record.org_name, "/dev/xconsole255"));
     vfs_umount_by_pid(20);
-    for (int i = 0; i < FS_MOUNT_MAX; ++i)
+    for (int i = 0; i < TEST_MOUNTS; ++i)
         assert(vfsd_get_mount_by_id(i, &record) == -1);
-    printf("VFS %d mounts, exhaustion, deferred release and slot reuse passed\n", FS_MOUNT_MAX);
+    printf("VFS %d mounts, exhaustion, deferred release and slot reuse passed\n", TEST_MOUNTS);
 }
 
 int main(void) {

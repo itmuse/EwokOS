@@ -142,6 +142,10 @@ static void set_inode_stat(node_stat_t* stat, EXT3_INODE* inode);
 static int _usb_mode = 0;
 static int _usb_dev_pid = -1;
 static uint32_t _usb_partition_start = 0;
+/* Per-request sector cap advertised by usbhostd USBMSC_CMD_INFO; defaults to
+ * the legacy 8-sector contract for backends that do not report one. */
+static uint32_t _usb_max_sectors = USBMSC_MAX_SECTORS;
+static uint32_t _usb_write_max = USBMSC_MAX_SECTORS;
 /* "-b" serves a firmware boot initramfs through the bsp_bootfs backend
  * implemented by this machine's libbsp (see <bsp/bsp_bootfs.h>). */
 static int _boot_mode = 0;
@@ -158,7 +162,8 @@ static int usb_msc_io(int write, int32_t sector, void* buf, uint32_t count) {
     proto_t in, out;
     int ret = -1;
 
-    if (count == 0 || count > USBMSC_MAX_SECTORS || sector < 0 ||
+    if (count == 0 || sector < 0 ||
+            count > (write ? _usb_write_max : _usb_max_sectors) ||
             (uint64_t)(uint32_t)sector + _usb_partition_start + count >
                     0x100000000ULL)
         return -1;
@@ -200,42 +205,42 @@ account:
 
 #include "usb_ext_read.h"
 
-static int32_t usb_ext_write_block(int32_t block, const void* buf) {
-    uint32_t block_size = sd_get_block_size();
-    uint32_t sectors = block_size / SECTOR_SIZE;
-    const uint8_t* p = (const uint8_t*)buf;
-    if (block < 0 || sectors == 0 || block_size % SECTOR_SIZE != 0)
-        return -1;
-    for (uint32_t i = 0; i < sectors; i++) {
-        if (usb_msc_io(1, block * (int32_t)sectors + (int32_t)i,
-                (void*)(p + i * SECTOR_SIZE), 1) != 0)
-            return -1;
-    }
-    return 0;
-}
-
 static int32_t usb_ext_write_blocks(int32_t block, const void* buf, uint32_t count) {
     uint32_t block_size = sd_get_block_size();
     uint32_t sectors = block_size / SECTOR_SIZE;
     const uint8_t* p = (const uint8_t*)buf;
     if (block < 0 || sectors == 0 || block_size % SECTOR_SIZE != 0)
         return -1;
-    while (count != 0) {
-        uint32_t blocks = count;
-        if (blocks * sectors > USBMSC_MAX_SECTORS)
-            blocks = USBMSC_MAX_SECTORS / sectors;
-        if (blocks == 0)
-            return -1;
-        for (uint32_t i = 0; i < blocks; i++) {
-            if (usb_ext_write_block(block + (int32_t)i,
-                    p + i * block_size) != 0)
+    if (count == 0)
+        return 0;
+    uint64_t first = (uint64_t)(uint32_t)block * sectors;
+    uint64_t left = (uint64_t)count * sectors;
+    if (first + left > 0x80000000ULL)
+        return -1;
+    while (left != 0) {
+        uint32_t max = __atomic_load_n(&_usb_write_max, __ATOMIC_RELAXED);
+        uint32_t n = left > max ? max : (uint32_t)left;
+        if (usb_msc_io(1, (int32_t)first, (void*)p, n) != 0) {
+            if (n == 1)
                 return -1;
+            /* Same compatibility fallback as reads: step the write chunk
+             * down for bridges that cannot complete large WRITE10 phases. */
+            uint32_t next = n > 1 ? n / 2 : 1;
+            if (next < 1)
+                next = 1;
+            __atomic_store_n(&_usb_write_max, next, __ATOMIC_RELAXED);
+            klog("sdfsd: USB bulk write failed, chunk sectors=%u\n", next);
+            continue;
         }
-        block += (int32_t)blocks;
-        p += blocks * block_size;
-        count -= blocks;
+        first += n;
+        left -= n;
+        p += n * SECTOR_SIZE;
     }
     return 0;
+}
+
+static int32_t usb_ext_write_block(int32_t block, const void* buf) {
+    return usb_ext_write_blocks(block, buf, 1);
 }
 
 static int32_t usb_read_sector(int32_t sector, void* buf) {
@@ -250,25 +255,94 @@ static uint32_t nvme_lba_size(void) {
     return bs != 0 ? bs : SECTOR_SIZE;
 }
 
+/* Byte-addressed NVMe I/O so partition scanning and ext3 probe work for
+ * both 512-byte and 4K logical-block namespaces (Apple M4 is 4Kn). */
+static int nvme_read_range(uint64_t byte_off, void* buf, uint64_t len) {
+    uint32_t lba_size = nvme_lba_size();
+    uint8_t* out = (uint8_t*)buf;
+    uint8_t bounce[4096];
+
+    if (lba_size < SECTOR_SIZE || lba_size > sizeof(bounce) ||
+            (lba_size & (lba_size - 1)) != 0)
+        return -1;
+    while (len > 0) {
+        uint64_t lba = byte_off / lba_size;
+        uint32_t off = (uint32_t)(byte_off % lba_size);
+        if (off == 0 && len >= lba_size) {
+            uint64_t nlb = len / lba_size;
+            if (nlb > 0x7fffffffu)
+                nlb = 0x7fffffffu;
+            if (bsp_nvme_read(lba, out, (uint32_t)nlb) != (int32_t)nlb)
+                return -1;
+            uint64_t bytes = nlb * lba_size;
+            out += bytes;
+            byte_off += bytes;
+            len -= bytes;
+        } else {
+            uint32_t n = lba_size - off;
+            if (bsp_nvme_read(lba, bounce, 1) != 1)
+                return -1;
+            if (n > len)
+                n = (uint32_t)len;
+            memcpy(out, bounce + off, n);
+            out += n;
+            byte_off += n;
+            len -= n;
+        }
+    }
+    return 0;
+}
+
+static int nvme_write_range(uint64_t byte_off, const void* buf, uint64_t len) {
+    uint32_t lba_size = nvme_lba_size();
+    const uint8_t* in = (const uint8_t*)buf;
+    uint8_t bounce[4096];
+
+    if (lba_size < SECTOR_SIZE || lba_size > sizeof(bounce) ||
+            (lba_size & (lba_size - 1)) != 0)
+        return -1;
+    while (len > 0) {
+        uint64_t lba = byte_off / lba_size;
+        uint32_t off = (uint32_t)(byte_off % lba_size);
+        if (off == 0 && len >= lba_size) {
+            uint64_t nlb = len / lba_size;
+            if (nlb > 0x7fffffffu)
+                nlb = 0x7fffffffu;
+            if (bsp_nvme_write(lba, in, (uint32_t)nlb) != (int32_t)nlb)
+                return -1;
+            uint64_t bytes = nlb * lba_size;
+            in += bytes;
+            byte_off += bytes;
+            len -= bytes;
+        } else {
+            uint32_t n = lba_size - off;
+            if (bsp_nvme_read(lba, bounce, 1) != 1)
+                return -1;
+            if (n > len)
+                n = (uint32_t)len;
+            memcpy(bounce + off, in, n);
+            if (bsp_nvme_write(lba, bounce, 1) != 1)
+                return -1;
+            in += n;
+            byte_off += n;
+            len -= n;
+        }
+    }
+    return 0;
+}
+
 static int32_t nvme_ext_read_blocks(int32_t block, void* buf, uint32_t count) {
     uint32_t lba_size = nvme_lba_size();
     uint32_t fs_block = sd_get_block_size();
-    uint64_t sectors;
-    uint64_t first;
+    uint64_t byte_off;
 
-    if (block < 0 || lba_size == 0 || fs_block == 0 ||
-            fs_block % lba_size != 0)
+    if (block < 0 || lba_size == 0 || fs_block == 0)
         return -1;
     if (count == 0)
         return 0;
-    sectors = (uint64_t)count * (fs_block / lba_size);
-    first = _nvme_partition_start + (uint64_t)(uint32_t)block *
-            (fs_block / lba_size);
-    if (sectors > 0xffffffffULL)
-        return -1;
-    if (bsp_nvme_read(first, buf, (uint32_t)sectors) != (int32_t)sectors)
-        return -1;
-    return 0;
+    byte_off = (uint64_t)_nvme_partition_start * lba_size +
+            (uint64_t)(uint32_t)block * fs_block;
+    return nvme_read_range(byte_off, buf, (uint64_t)count * fs_block) == 0 ? 0 : -1;
 }
 
 static int32_t nvme_ext_read_blocks_phys(int32_t block, void* buf, uint32_t count,
@@ -348,22 +422,15 @@ static int32_t nvme_ext_write_blocks(int32_t block, const void* buf,
         uint32_t count) {
     uint32_t lba_size = nvme_lba_size();
     uint32_t fs_block = sd_get_block_size();
-    uint64_t sectors;
-    uint64_t first;
+    uint64_t byte_off;
 
-    if (block < 0 || lba_size == 0 || fs_block == 0 ||
-            fs_block % lba_size != 0)
+    if (block < 0 || lba_size == 0 || fs_block == 0)
         return -1;
     if (count == 0)
         return 0;
-    sectors = (uint64_t)count * (fs_block / lba_size);
-    first = _nvme_partition_start + (uint64_t)(uint32_t)block *
-            (fs_block / lba_size);
-    if (sectors > 0xffffffffULL)
-        return -1;
-    if (bsp_nvme_write(first, buf, (uint32_t)sectors) != (int32_t)sectors)
-        return -1;
-    return 0;
+    byte_off = (uint64_t)_nvme_partition_start * lba_size +
+            (uint64_t)(uint32_t)block * fs_block;
+    return nvme_write_range(byte_off, buf, (uint64_t)count * fs_block) == 0 ? 0 : -1;
 }
 
 static int32_t nvme_ext_write_block(int32_t block, const void* buf) {
@@ -386,16 +453,15 @@ static int32_t nvme_ext_write_blocks_phys(int32_t block, const void* buf,
             (int32_t)sectors ? 0 : -1;
 }
 
-static int32_t nvme_read_sector64(uint64_t lba, void* buf) {
-    return bsp_nvme_read(lba, buf, 1) == 1 ? SECTOR_SIZE : -1;
-}
-
 /* ext2/3/4 keep the superblock at byte offset 1024 of their volume, magic
- * (0xef53) at +56.  The scan works in 512-byte sectors so it is
- * independent of the NVMe's own LBA size. */
+ * (0xef53) at +56.  Partition starts are in device-LBA units; read the
+ * 512-byte window around the superblock through the byte-addressed path so
+ * this works for both 512-byte and 4K logical-block namespaces. */
 static int nvme_probe_ext3_magic(uint64_t start_lba) {
     uint8_t buf[SECTOR_SIZE];
-    if (nvme_read_sector64(start_lba + 2, buf) != SECTOR_SIZE)
+    uint32_t lba_size = nvme_lba_size();
+    if (lba_size == 0 || start_lba >= bsp_nvme_get_block_count() ||
+            nvme_read_range(start_lba * lba_size + 1024, buf, SECTOR_SIZE) != 0)
         return 0;
     if (buf[56] == 0x53 && buf[57] == 0xef)
         return 1;
@@ -414,14 +480,18 @@ static int nvme_probe_ext3_magic(uint64_t start_lba) {
  * not by the partition label. */
 static int nvme_find_first_ext3(uint64_t* start_lba) {
     uint8_t buf[SECTOR_SIZE];
+    uint32_t lba_size = nvme_lba_size();
 
-    /* GPT: header at LBA 1. */
-    if (nvme_read_sector64(1, buf) == SECTOR_SIZE &&
+    if (lba_size < SECTOR_SIZE)
+        return -1;
+
+    /* GPT: header at device LBA 1. */
+    if (nvme_read_range(lba_size, buf, SECTOR_SIZE) == 0 &&
             memcmp(buf, "EFI PART", 8) == 0) {
         uint64_t entry_lba = 0;
         uint32_t entry_count = 0;
         uint32_t entry_size = 0;
-        uint32_t table_sectors;
+        uint64_t table_bytes;
         uint8_t* entries;
 
         /* GPT header fields are little-endian. */
@@ -431,20 +501,17 @@ static int nvme_find_first_ext3(uint64_t* start_lba) {
             entry_count = (entry_count << 8) | buf[80 + i];
             entry_size = (entry_size << 8) | buf[84 + i];
         }
-        if (entry_count != 0 && entry_count <= 4096 &&
+        if (entry_lba > 0 && entry_lba < bsp_nvme_get_block_count() &&
+                entry_count != 0 && entry_count <= 4096 &&
                 entry_size >= 128 && entry_size <= 4096) {
-            table_sectors = (entry_count * entry_size + SECTOR_SIZE - 1) /
-                    SECTOR_SIZE;
-            entries = (uint8_t*)malloc((size_t)table_sectors * SECTOR_SIZE);
+            table_bytes = (uint64_t)entry_count * entry_size;
+            entries = (uint8_t*)malloc((size_t)table_bytes);
             if (entries != NULL) {
                 int found = 0;
-                for (uint32_t s = 0; s < table_sectors; s++) {
-                    if (nvme_read_sector64(entry_lba + s,
-                            entries + (size_t)s * SECTOR_SIZE) !=
-                            SECTOR_SIZE) {
-                        free(entries);
-                        return -1;
-                    }
+                if (nvme_read_range(entry_lba * lba_size, entries,
+                        table_bytes) != 0) {
+                    free(entries);
+                    return -1;
                 }
                 for (uint32_t i = 0; i < entry_count && !found; i++) {
                     const uint8_t* e = entries + (size_t)i * entry_size;
@@ -468,28 +535,34 @@ static int nvme_find_first_ext3(uint64_t* start_lba) {
                 free(entries);
                 if (found)
                     return 0;
-                if (table_sectors > 0)
-                    return -1; /* GPT present but no ext3 partition */
+                return -1; /* GPT present but no ext3 partition */
             }
         }
     }
 
     /* MBR: four entries in table order (GPT disks reach here only when
-     * the entries table could not be read). */
-    if (nvme_read_sector64(0, buf) == SECTOR_SIZE &&
+     * the entries table could not be read).  MBR LBA fields are counted in
+     * 512-byte sectors even on 4Kn devices, so convert to device LBAs. */
+    if (nvme_read_range(0, buf, SECTOR_SIZE) == 0 &&
             buf[510] == 0x55 && buf[511] == 0xaa) {
+        uint32_t ratio = lba_size / SECTOR_SIZE;
         for (int i = 0; i < 4; i++) {
             const uint8_t* e = buf + 0x1be + i * 16;
-            uint32_t first = 0;
-            uint32_t count = 0;
+            uint32_t first512 = 0;
+            uint32_t count512 = 0;
             for (int j = 3; j >= 0; j--) {
-                first = (first << 8) | e[8 + j];
-                count = (count << 8) | e[12 + j];
+                first512 = (first512 << 8) | e[8 + j];
+                count512 = (count512 << 8) | e[12 + j];
             }
-            if (first != 0 && nvme_probe_ext3_magic(first)) {
+            if (first512 == 0 || first512 % ratio != 0)
+                continue;
+            uint64_t first = first512 / ratio;
+            uint64_t count = count512 != 0 ?
+                    ((uint64_t)count512 + ratio - 1) / ratio : 0;
+            if (nvme_probe_ext3_magic(first)) {
                 *start_lba = first;
                 _nvme_partition_end = count != 0 ?
-                        (uint64_t)first + count - 1 : first;
+                        first + count - 1 : first;
                 return 0;
             }
         }
@@ -894,11 +967,13 @@ static int sdext_mount(vdevice_t* dev, fsinfo_t* info, void* p) {
     if(ret == 0)
         ret = dir_collect_entries(ext3, &root_node, &kids, &num);
     fs_unlock();
+    klog("sdfsd: mount collect ret=%d kids=%u\n", ret, num);
 
     if(ret != 0)
         return -1;
 
     dir_publish_entries(kids, num, info->node);
+    klog("sdfsd: mount published\n");
     free(kids);
     return 0;
 }
@@ -1079,30 +1154,54 @@ static fsinfo_t* sdext_kids(vdevice_t* dev, fsinfo_t* info_dir, uint32_t* num, v
 
 /* Sequential-read window.  One read() is one IPC, and a small one paid a
  * full device round trip, which held bulk reads near 230 MiB/s against a
- * 1448 MiB/s disk.  Fetch a large span once and serve the following small
- * requests from RAM; the device then runs in the streaming regime it is
- * fast in.  Readers run in parallel under the shared fs lock, so the window
- * has its own mutex; lock order is fs lock -> window.  Any write or close
- * drops it.
+ * 1448 MiB/s disk.  Fetch ahead and serve the following small requests from
+ * RAM; the device then runs in the streaming regime it is fast in.  Readers
+ * run in parallel under the shared fs lock, so the window has its own mutex;
+ * lock order is fs lock -> window.
  *
- * The cap is deliberately modest: a miss prefetches the whole window while
- * holding the fs lock, so on a slow backend (SD in single-block PIO after an
- * ADMA failure) a 128MB window stalled every reader for minutes.  8MB bounds
- * the worst-case prefetch to a few seconds even degraded, and requests of
- * 4MB+ already bypass the window as one streaming device read. */
+ * Prefetch is adaptive: only a read continuing exactly at the window's end
+ * grows the span (doubling from 64KB up to RA_CAP); any other miss fetches
+ * just the requested bytes.  A fixed large prefetch on every miss turned a
+ * random 4KB read into a full-window device fetch (~420ms on a Pi5 SD card
+ * vs ~4ms direct), which stalled random-access guests like macemu.  The cap
+ * stays modest because a miss prefetches while holding the fs lock, and
+ * requests of 4MB+ already bypass the window as one streaming device read.
+ *
+ * A write drops the window only when it overlaps the cached range of the
+ * same file; writes to other files or other ranges leave it intact.  Close
+ * and unlink drop it unconditionally (they may commit or remove data). */
 #define RA_CAP (8u * 1024 * 1024)
+#define RA_GROW_MIN (64u * 1024)
 static struct {
     char* buf;
+    ewokos_addr_t buf_phys;
+    int buf_dma;
     int32_t ino;
     off_t off;
     uint32_t len;
+    uint32_t grow;
     pthread_mutex_t lock;
-} _ra = { NULL, -1, 0, 0, PTHREAD_MUTEX_INITIALIZER };
+} _ra = { NULL, 0, 0, -1, 0, 0, 0, PTHREAD_MUTEX_INITIALIZER };
 
 static void ra_invalidate(void) {
     pthread_mutex_lock(&_ra.lock);
     _ra.ino = -1;
     _ra.len = 0;
+    _ra.grow = 0;
+    pthread_mutex_unlock(&_ra.lock);
+}
+
+/* Drop the window only if [offset, offset+size) of this inode overlaps the
+ * cached span; other writes cannot stale it. */
+static void ra_invalidate_range(int32_t ino, off_t offset, int size) {
+    pthread_mutex_lock(&_ra.lock);
+    if(_ra.ino == ino && _ra.len > 0 &&
+            offset < _ra.off + (off_t)_ra.len &&
+            (off_t)size > _ra.off - offset) {
+        _ra.ino = -1;
+        _ra.len = 0;
+        _ra.grow = 0;
+    }
     pthread_mutex_unlock(&_ra.lock);
 }
 
@@ -1115,6 +1214,13 @@ static int ra_read(ext3_t* ext3, EXT3_INODE* inode, int32_t ino,
      * a 32 MiB window, 228 with none). */
     if(size >= 4194304)
         return ext3_read(ext3, inode, dst, size, offset);
+    /* Random reads of a few hundred KiB (expert weights in kllm) used to
+     * miss the single 8 MiB window every time, turning each 300 KiB pread
+     * into an 8 MiB refill plus a global mutex stall.  Serve them as one
+     * direct streaming read instead; tiny metadata/row reads still use the
+     * window. */
+    if(size >= (128 * 1024))
+        return ext3_read(ext3, inode, dst, size, offset);
     pthread_mutex_lock(&_ra.lock);
     if(_ra.ino == ino && offset >= _ra.off &&
             (uint64_t)(offset - _ra.off) + (uint64_t)size <= _ra.len) {
@@ -1123,21 +1229,55 @@ static int ra_read(ext3_t* ext3, EXT3_INODE* inode, int32_t ino,
         return size;
     }
     if(_ra.buf == NULL) {
-        _ra.buf = malloc(RA_CAP);
+        /* NVMe rootfs: keep the window in a DMA-cached buffer so the refill
+         * goes through ext3_read_phys (zero-copy, PRP-list commands) instead
+         * of bouncing through the NVMe driver's own bounce pages. Falls back
+         * to malloc on non-NVMe backends or when the allocation fails. */
+        if(_nvme_mode && ext3->read_blocks_phys != NULL) {
+            ewokos_addr_t va = dma_alloc_cached(RA_CAP);
+            if(va != 0) {
+                _ra.buf = (char*)va;
+                _ra.buf_phys = dma_phy_addr(va);
+                _ra.buf_dma = 1;
+            }
+        }
+        if(_ra.buf == NULL) {
+            _ra.buf = malloc(RA_CAP);
+            _ra.buf_dma = 0;
+            _ra.buf_phys = 0;
+        }
         if(_ra.buf == NULL) {
             pthread_mutex_unlock(&_ra.lock);
             return ext3_read(ext3, inode, dst, size, offset);
         }
     }
-    uint32_t want = RA_CAP;
+    /* A miss that continues the window is sequential: double the prefetch
+     * span.  Any other miss (cold start, seek, random access) fetches only
+     * what was asked, so a small random read stays one small device read. */
+    uint32_t want;
+    if(_ra.ino == ino && _ra.len > 0 && offset == _ra.off + (off_t)_ra.len) {
+        _ra.grow = _ra.grow ? _ra.grow * 2 : RA_GROW_MIN;
+        if(_ra.grow > RA_CAP)
+            _ra.grow = RA_CAP;
+        want = _ra.grow;
+    }
+    else {
+        _ra.grow = 0;
+        want = (uint32_t)size;
+    }
     if((uint64_t)offset + want > (uint64_t)fsize)
         want = (uint32_t)((uint64_t)fsize - (uint64_t)offset);
     if(want < (uint32_t)size)
         want = (uint32_t)size;
-    int got = ext3_read(ext3, inode, _ra.buf, (int)want, offset);
+    if((uint64_t)offset + want > (uint64_t)fsize)
+        want = (uint32_t)((uint64_t)fsize - (uint64_t)offset);
+    int got = (_ra.buf_dma && ext3->read_blocks_phys != NULL)
+        ? ext3_read_phys(ext3, inode, _ra.buf, _ra.buf_phys, (int)want, offset)
+        : ext3_read(ext3, inode, _ra.buf, (int)want, offset);
     if(got <= 0) {
         _ra.ino = -1;
         _ra.len = 0;
+        _ra.grow = 0;
         pthread_mutex_unlock(&_ra.lock);
         return got;
     }
@@ -1170,7 +1310,8 @@ static int sdext_read_inner(vdevice_t* dev, int fd, int from_pid, fsinfo_t* info
         return -1;
     }
 
-    off_t rsize = (off_t)info->stat.size - offset;
+    off_t file_size = (off_t)ext3_inode_file_size(&inode);
+    off_t rsize = file_size - offset;
     if(rsize < 0)
         rsize = 0; /* reads at/ past EOF are end-of-file (0), not an error */
     if(rsize < size)
@@ -1184,8 +1325,7 @@ static int sdext_read_inner(vdevice_t* dev, int fd, int from_pid, fsinfo_t* info
         else if(buf_phys != 0 && ext3->read_blocks_phys != NULL)
             size = ext3_read_phys(ext3, &inode, buf, buf_phys, size, offset);
         else
-            size = ra_read(ext3, &inode, ino, buf, size, offset,
-                    (off_t)info->stat.size);
+            size = ra_read(ext3, &inode, ino, buf, size, offset, file_size);
     }
     fs_unlock();
     activity_record(&file_stats, owner, size, 0);
@@ -1247,7 +1387,7 @@ static int sdext_write(vdevice_t* dev, int fd, int from_pid, fsinfo_t* info,
             chunk = chunk_cap;
 
         fs_wrlock();
-        ra_invalidate();
+        ra_invalidate_range(ino, offset + done, chunk);
         inode_cache_t* entry = inode_cache_get(ext3, info->node, (uint32_t)ino);
         if(entry == NULL) {
             fs_unlock();
@@ -1278,10 +1418,12 @@ static int sdext_write(vdevice_t* dev, int fd, int from_pid, fsinfo_t* info,
 }
 
 /* Zero-copy write: buf_phys addresses the caller's DMA buffer; this process
- * never dereferences buf.  Full-block runs go straight to the device. */
+ * never dereferences buf when it is NULL (client DMA).  Full-block runs go
+ * straight to the device; shm-backed calls pass a valid buf and can fall
+ * back to the virtual path for misaligned/sub-block tails. */
 static int sdext_write_phys(vdevice_t* dev, int fd, int from_pid, fsinfo_t* info,
         const void* buf, uint64_t buf_phys, int size, off_t offset, void* p) {
-    (void)dev; (void)buf;
+    (void)dev;
 
     activity_io_t owner = activity_owner(from_pid);
     ext3_t* ext3 = (ext3_t*)p;
@@ -1291,20 +1433,30 @@ static int sdext_write_phys(vdevice_t* dev, int fd, int from_pid, fsinfo_t* info
 
     int done = 0;
     int chunk_cap = (int)sdext_write_chunk_cap();
+    uint32_t block_size = ext3_block_size(ext3);
     while(done < size) {
         int chunk = size - done;
         if(chunk > chunk_cap)
             chunk = chunk_cap;
 
         fs_wrlock();
-        ra_invalidate();
+        ra_invalidate_range(ino, offset + done, chunk);
         inode_cache_t* entry = inode_cache_get(ext3, info->node, (uint32_t)ino);
         if(entry == NULL) {
             fs_unlock();
             break;
         }
-        int wr = ext3_write_phys(ext3, &entry->inode, (const char*)buf,
-                buf_phys + (uint64_t)done, chunk, offset + done);
+        int wr;
+        if(buf != NULL && block_size != 0 &&
+                (((offset + done) % (off_t)block_size) != 0 ||
+                 (chunk % (int)block_size) != 0)) {
+            wr = ext3_write(ext3, &entry->inode, (const char*)buf + done,
+                    chunk, offset + done);
+        }
+        else {
+            wr = ext3_write_phys(ext3, &entry->inode, (const char*)buf,
+                    buf_phys + (uint64_t)done, chunk, offset + done);
+        }
         if(wr > 0) {
             entry->dirty = 1;
             done += wr;
@@ -1419,7 +1571,28 @@ static int usb_wait_ready(void) {
         PF->init(&out);
         int ret = dev_cntl_by_pid(_usb_dev_pid, USBMSC_CMD_INFO, &in, &out);
         PF->clear(&in);
-        int ready = ret == 0 && proto_read_int(&out) == 1;
+        int ready = 0;
+        if (ret == 0) {
+            ready = proto_read_int(&out) == 1;
+            (void)proto_read_int(&out); /* sector_count */
+            (void)proto_read_int(&out); /* sector_size */
+            int max_read = proto_read_int(&out);
+            int max_write = proto_read_int(&out);
+            if (ready && max_read > (int)USBMSC_MAX_SECTORS &&
+                    max_read <= 4096) {
+                _usb_max_sectors = (uint32_t)max_read;
+                _usb_read_max = _usb_max_sectors;
+            }
+            if (ready && max_write > (int)USBMSC_MAX_SECTORS &&
+                    max_write <= 4096) {
+                _usb_write_max = (uint32_t)max_write;
+            }
+            else if (ready && max_write == 0 &&
+                    _usb_max_sectors > USBMSC_MAX_SECTORS) {
+                /* older backend exposing only the shared read/write limit */
+                _usb_write_max = _usb_max_sectors;
+            }
+        }
         PF->clear(&out);
         if (ready)
             return 0;
@@ -1471,8 +1644,10 @@ static char* sdext_cmd(vdevice_t* dev, int from_pid, int argc,
 }
 
 int main(int argc, char** argv) {
+    activity_stats_init(&file_stats);
     const char* mount_point = "/";
     int sd_mode = 1;
+    klog("sdfsd: main argc=%d arg1=%s\n", argc, argc > 1 ? argv[1] : "-");
     if((int16_t)getuid() > 0) {
         klog("this process can only loaded by root!\n");
         return -1;
@@ -1533,8 +1708,11 @@ int main(int argc, char** argv) {
                 nvme_lba_size());
     }
     else if(bsp_sd_init() != 0) {
+        klog("sdfsd: bsp_sd_init failed (sd_mode root)\n");
         return -1;
     }
+    klog("sdfsd: backend ready sd_mode=%d nvme_mode=%d boot=%d\n",
+            sd_mode, _nvme_mode, _boot_mode);
 
     /* classify the filesystem before mounting: ext3 is preferred and
      * checked first, plain ext2 is served in compatible mode */
@@ -1543,6 +1721,7 @@ int main(int argc, char** argv) {
      * complete filesystem image in RAM, so initialize it directly instead
      * of probing the absent SD device. */
     int32_t probed = _boot_mode ? EXT3_PROBE_EXT3 : ext3_probe(rootfs_read_block);
+    klog("sdfsd: ext3_probe ret=%d\n", probed);
     if(probed == EXT3_PROBE_NONE) {
         klog("sdfsd: no ext2/ext3 filesystem found on %s!\n",
                 _boot_mode ? "boot initramfs" :
@@ -1566,6 +1745,7 @@ int main(int argc, char** argv) {
                     _boot_mode ? NULL : rootfs_flush, SD_BUFFER_SIZE) :
             ext3_init_ro_ex2(&ext3, rootfs_read_block, rootfs_read_blocks,
                     rootfs_write_block, rootfs_write_blocks, NULL, SD_BUFFER_SIZE);
+    klog("sdfsd: ext3_init ret=%d\n", ret);
     if(ret != 0) {
         if(ret == EXT3_ERR_JOURNAL) {
             klog("sdfsd: ext3 journal unusable (jbd=%d), run e2fsck!\n",
@@ -1598,6 +1778,7 @@ int main(int argc, char** argv) {
     vdevice_t dev;
     memset(&dev, 0, sizeof(vdevice_t));
     strcpy(dev.desc, _boot_mode ? "bootfs:ext3" :
+            _nvme_mode ? "rootfs:nvme" :
             (ext3_has_journal(&ext3) ? "rootfs:ext3" : "rootfs:ext2"));
     dev.mount = sdext_mount;
     dev.read = sdext_read;
@@ -1614,6 +1795,9 @@ int main(int argc, char** argv) {
             }
         }
         if(caps & BSP_NVME_CAP_SG) {
+            extern uint32_t bsp_sdfsd_ind_cache_entries(void) __attribute__((weak));
+            if(bsp_sdfsd_ind_cache_entries != NULL)
+                ext3_set_ind_cache_entries(bsp_sdfsd_ind_cache_entries());
             ext3.read_runs_phys = nvme_ext_read_runs_phys;
             dev.read_phys = sdext_read_phys;
             _meta_bounce = (char*)dma_alloc_cached(META_BOUNCE_BLOCKS * sd_get_block_size());
@@ -1646,7 +1830,9 @@ int main(int argc, char** argv) {
     device_route_adaptive();
     device_enable_router(IPC_SERVICE_REGION | IPC_IO_READ | IPC_IO_STAGE | IPC_IO_KIDS | IPC_IO_INLINE | IPC_IO_BORROW |
             (readonly ? 0 : IPC_IO_WRITE));
+    klog("sdfsd: entering device_run mnt=%s\n", mount_point);
     device_run(&dev, mount_point, FS_TYPE_DIR, 0777, true);
+    klog("sdfsd: device_run returned\n");
     ext3_quit(&ext3);
     if(_boot_mode)
         bsp_bootfs_unmap();

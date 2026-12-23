@@ -8,10 +8,7 @@
 pthread_rwlock_t _vfs_lock;
 
 static void vfsd_init(void) {
-    uint32_t i;
-    for(i = 0; i<FS_MOUNT_MAX; i++) {
-        memset(&_vfs_mounts[i], 0, sizeof(mount_t));
-    }
+    vfsd_mounts_init();
 
     sys_info_t sysinfo;
     sys_get_sys_info(&sysinfo);
@@ -21,7 +18,7 @@ static void vfsd_init(void) {
         _max_proc_table_num = 0;   /* boot OOM: every handler's pid bounds
                                     * check then rejects; never index NULL */
 
-    for(i = 0; i<_max_proc_table_num; i++) {
+    for(uint32_t i = 0; i<_max_proc_table_num; i++) {
         memset(&_proc_fds_table[i], 0, sizeof(proc_fds_t));
     }
 
@@ -94,7 +91,10 @@ int main(int argc, char** argv) {
      * worker thread inside this proc; all shared state is guarded by
      * _vfs_lock (see the lock rules in vfsd.h).
      */
-    ipc_serv_run(handle, clear_pending_zombies, NULL, IPC_MULTI_TASK);
+    if(ipc_serv_run(handle, clear_pending_zombies, NULL, IPC_MULTI_TASK) != 0) {
+        klog("vfsd: ipc setup refused!\n");
+        return -1;
+    }
     start_listing();
 
     while(true) {

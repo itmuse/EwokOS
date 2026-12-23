@@ -16,12 +16,16 @@ protected:
     bool isDragging; // marks whether it is being dragged
     int lastMousePos; // records the last mouse position
     int lastMouseOffset; // records the last mouse position
+    uint32_t pendingValue; // value set before the first layout
+    bool hasPending;
+    uint32_t lastValue; // last logical value, readable while hidden/unlaid
 
     void onRepaint(graph_t* g, XTheme* theme, const grect_t& r);
     virtual void drawBG(graph_t* g, XTheme* theme, const grect_t& r);
     virtual void drawPos(graph_t* g, XTheme* theme, const grect_t& r);
     bool onMouse(xevent_t* ev); // handle mouse events
     virtual void onPosChange() {};
+    void onResize();
 
 public:
     Slider(bool h = true);

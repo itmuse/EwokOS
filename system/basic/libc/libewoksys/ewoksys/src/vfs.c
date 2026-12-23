@@ -972,9 +972,12 @@ int vfs_get_mount_by_id(int id, mount_t* mount) {
 
 int vfs_get_mount_by_fname(const char* fname, mount_t* mount, char* dev_fname, int dev_fname_sz) {
     int max_len = 0;
-    for(int i=0; i<FS_MOUNT_MAX; i++) {
+    for(int i=0; ; i++) {
         mount_t mnt;
-        if(vfs_get_mount_by_id(i, &mnt) != 0)
+        int res = vfs_get_mount_by_id(i, &mnt);
+        if(res == FS_MOUNT_ITER_END)
+            break;
+        if(res != 0)
             continue;
         const char* p = strstr(fname, mnt.org_name);
         if(p != NULL) {
@@ -1482,6 +1485,36 @@ int vfs_read(int fd, fsinfo_t *info, void* buf, uint32_t size) {
     return res;
 }
 
+/* Offset-addressed read for pread(): does not touch the fd's file offset,
+ * so concurrent readers can proceed without the libc seek+read lock. */
+int vfs_pread(int fd, fsinfo_t *info, void* buf, uint32_t size, off_t offset) {
+    errno = 0;
+    if(FS_IS_TYPE(info->type, FS_TYPE_DIR)) {
+        errno = EISDIR;
+        return -1;
+    }
+    int res = dev_read(info->mount_pid, fd, info, offset, buf, size);
+    if(res == VFS_ERR_RETRY) {
+        errno = EAGAIN;
+        res = -1;
+    }
+    return res;
+}
+
+int vfs_pread_dma(int fd, fsinfo_t *info, void* buf, uint32_t size, off_t offset) {
+    errno = 0;
+    if(FS_IS_TYPE(info->type, FS_TYPE_DIR)) {
+        errno = EISDIR;
+        return -1;
+    }
+    int res = dev_read_dma(info->mount_pid, fd, info, offset, buf, size);
+    if(res == VFS_ERR_RETRY) {
+        errno = EAGAIN;
+        res = -1;
+    }
+    return res;
+}
+
 int vfs_write_pipe(int fd, ewokos_addr_t node, const void* buf, uint32_t size, bool block) {
     (void)node; /* piped pipes block/wake on the ring token, not this fd's node */
     int res = write_pipe(fd, buf, size, block);
@@ -1524,25 +1557,11 @@ int vfs_write(int fd, fsinfo_t* info, const void* buf, uint32_t size) {
     if(res > 0) {
         offset += res;
         if(FS_IS_TYPE(info->type, FS_TYPE_FILE)) {
-            /*
-             * Drivers such as ramfs can mutate per-file fsinfo.data/stat.size on write.
-             * Sync the updated fsinfo back to vfsd's node so reopening the same path
-             * (for shell pipe temp files, redirections, etc.) sees the new backing data.
-             *
-             * For plain sequential growth (only stat fields move) the push is
-             * throttled to 256KB boundaries: the server tags the reply fsinfo
-             * with FS_STATE_CHANGED, so vfs_close pushes the final state and
-             * every intermediate update during e.g. a large file copy is just
-             * one wasted IPC round-trip per write.
-             *
-             * Inherited stdout/stderr may be reclaimed by process teardown
-             * without a userspace vfs_close. Publish redirected file metadata
-             * now so readers see even short writes after the child exits.
-             */
+            /* Size changes must be visible before another process reopens the file. */
             bool push = fd == STDOUT_FILENO || fd == STDERR_FILENO ||
                     (file == NULL) ||
                     (file->info.data != info->data) ||
-                    (((uint64_t)offset >> 18) != ((uint64_t)file->info.stat.size >> 18));
+                    (file->info.stat.size != info->stat.size);
             vfs_update_file(info);
             if(push)
                 vfs_set_info(info, VFS_UPDATE_DATA);

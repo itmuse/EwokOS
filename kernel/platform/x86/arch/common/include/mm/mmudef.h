@@ -14,9 +14,18 @@
 #define PAGE_DIR_SIZE (PAGE_DIR_NUM * sizeof(uint64_t))
 
 #define KERNEL_BASE           0x80000000
-#define INTERRUPT_VECTOR_BASE 0xffff0000
+#define INTERRUPT_VECTOR_BASE 0x805DFF0000ULL
 
-#define MAX_USABLE_MEM_SIZE (512 * MB)
+/* Direct-map ceiling above KERNEL_BASE. MMIO_BASE = KERNEL_BASE + this and
+   MMIO_END = MMIO_BASE + 128MB; the relocated x86 fixed windows (fb/VGA/
+   AHCI/ramdisk/NVMe/IOAPIC) live in PML4[1] at 512GB+, well clear of both.
+   At 64GB the direct map ends 1MB below MMIO_BASE (P2V(64GB) =
+   MMIO_BASE - phy_offset), and the fixed windows stay independent.
+
+   The ULL is load-bearing: GB is an int, so a plain "64 * GB" overflows
+   32-bit arithmetic and wraps to 0, which puts MMIO_BASE on KERNEL_BASE and
+   lets the mmio mapping overwrite the kernel image's own PTEs. */
+#define MAX_USABLE_MEM_SIZE (64ULL * GB)
 
 #define AP_RW_D  0x1
 #define AP_RW_R  0x2

@@ -3,22 +3,33 @@
 > Language: **English** | [中文](orin-nano-step-by-step.zh.md)
 
 Board: Jetson Orin Nano (6×Cortex-A78AE, GA10B / sm_87 / 8 SM), EwokOS.
-The flow is: **build → enable the SD rootfs → create the SD card → boot on the board → run the
-LLM → compare against the expected results**. Pitfalls and diagnostics are collected in chapter 9;
-the main flow only says what to do.
+The flow is: **build → confirm the external rootfs policy → create the SD card → boot on the
+board → run the LLM → compare against the expected results**. Pitfalls and diagnostics are
+collected in chapter 9; the main flow only says what to do.
 
 - The machine directory is `hardwares/nvidia/orin.nano`. **The `machines/nvidia/orin.nano` paths in
   the README, `autoboot.py` and `docs/*.md` do not exist in the current tree** (the submodule was
   renamed), so copying them fails.
-- Differences from the Q8B guide: the Orin GPU kernels are a **cubin compiled offline with nvcc**
-  (there is no on-board shader compiler), the GPU is owned by the resident **`gpud`** daemon, and
-  **the current tree does not enable the SD rootfs by default** — see chapter 3.
-  The in-house compiler kudacc (wiki ch. 31) has been started to remove the nvcc dependency;
-  verification is still in progress (on-device numerical parity pending), so this guide still
-  compiles with nvcc.
-- This document is written in the order "enable the SD rootfs first, then flash the card". **Every
-  step that has not been verified on the board in the current tree is marked 【待验证】/to be
-  verified**; what is verified is listed item by item in chapter 8.
+- Unlike the Q8B setup, Orin uses GPU kernels compiled offline into a **cubin**. The resident **`gpud`** daemon
+  owns the GPU; **the current tree defaults to `rootfs = sd` (external persistent rootfs)**, so the
+  SD rootfs is enabled by default. Orin NX's `rootfs = auto` persistent rootfs is covered in chapter 3;
+  the same card boots from either the onboard SD slot or a USB reader.
+- The main walkthrough still uses nvcc-built cubins. The in-house compiler kudacc (wiki ch. 31) aims to remove
+  that dependency and has been tested on GA10B, raspi5 and Adreno 690. On GA10B, the 1000-token outputs for
+  Llama, Qwen and Gemma matched nvcc byte for byte. See [§8.128, three-model comparison](#orin-kudacc-nvcc).
+  [§8.132](#orin-kudacc-three-final) separates the nvcc comparisons from the final3 single-run timings and full output hashes.
+  In the [multi-column tests (§8.130)](#orin-kudacc-prefill), 128-token prefill took 13.20% less time on Gemma
+  and 17.15% less on Qwen than the [§8.129 build](#orin-kudacc-decode-abba). The fixed nvcc image still led on
+  prefill. [§8.136, final 86-kernel comparison](#orin-kudacc-final86-nvcc), records that version's artifacts,
+  forward/reverse three-model results and the validity limits of the old/new nvcc references.
+  [§8.137, full-rebuild checkpoint](#orin-kudacc-full-rebuild), records the clean 88/92-kernel comparison
+  and MTP capability limits. Matching text does not establish numerical parity for every operator (see §8.125).
+- kllm (`projects/kllm`) is part of the default `make projs` build; the fused Orin decode
+  delivery, final artifact hashes and three-model data are recorded in
+  [§8.142](#orin-kllm-delivery).
+- This document is written in the order "confirm the external rootfs policy first, then flash the
+  card". **Every step that has not been verified on the board in the current tree is marked
+  【待验证】/to be verified**; what is verified is listed item by item in chapter 8.
 
 ---
 
@@ -27,29 +38,60 @@ the main flow only says what to do.
 | Item | Requirement |
 |---|---|
 | Cross toolchain | `brew install --cask gcc-aarch64-embedded` (provides `aarch64-none-elf-*`); `system/platform/aarch64/make.rule` hardcodes `AR/AS/CC/CXX/LD_BIN` to that prefix |
-| Host tools | `python3` (`mkpefi.py` / `mklz4.py`), `clang`/`clang++` (the machine `make.inc` sets `PGL_G3D=yes` and `PGL_G3D_FRONTEND=yes`) |
-| cubin build environment | **CUDA nvcc on an x86_64 Linux host** (the kernels are compiled offline, not on the board): `$HOME/kuda-nvcc-full/nvidia/cu13/bin/nvcc` with `LD_LIBRARY_PATH=$HOME/amd64-libs/usr/lib/x86_64-linux-gnu`; repo script `projects/kuda/scripts/build_cubins.sh`. The in-house replacement kudacc has been started; verification is still in progress (wiki ch. 31) |
-| GPU firmware | `efi/Makefile` has `GPU_FW_DIR ?= /Users/tony/work/gpu-fw/ga10b`, packed into the initramfs at `/fs/nvidia/ga10b`. **Those blobs are not in git**; without them the initramfs has no GPU firmware |
+| Host tools | `python3` (`mkpefi.py` / `mklz4.py`), `clang`/`clang++` (the machine `make.inc` sets `PGL_G3D=yes` and `PGL_G3D_FRONTEND=yes`), `e2fsprogs` (`mke2fs`) and `e2tools` (`make sd` uses `e2cp/e2mkdir`; verification uses `e2ls`) |
+| cubin build environment | **CUDA nvcc on an x86_64 Linux host** (the kernels are compiled offline, not on the board): use the CUDA toolkit's `nvcc` and matching host libraries; repo script `projects/kuda/scripts/build_cubins.sh`. The in-house replacement kudacc has been started; verification is still in progress (wiki ch. 31) |
+| GPU firmware | Point `GPU_FW_DIR` at the L4T BSP `ga10b` firmware directory; it is packed into the initramfs at `/fs/nvidia/ga10b`. **Those blobs are not in git**; without them the initramfs has no GPU firmware |
 | SD card | microSD (the board's slot is **SDMMC1**); large enough for the rootfs (plus optional models, ~8.3GB for all three) |
-| Serial | **J14 debug UART, 115200 8N1**, login `root`/`root` |
+| Serial | board debug UART, 115200 8N1, login `root`/`root` |
 | Models | `llama.gguf` (807MB) / `model.gguf` (Qwen3-4B, 2.5GB) / `g4.gguf` (Gemma4-E4B, 4.98GB); over NFS or copied into the system partition |
 
 ---
 
-## 2. Build (run everything inside the machine directory)
+## 2. Build
+
+Inside the machine directory, build the kernel, the GPU-accelerated xwin userspace and the boot bundle:
 
 ```bash
-export PATH="$PATH:$HOME/toolchain/arm-gnu-toolchain-14.3.rel1-darwin-arm64-aarch64-none-elf/bin"
-cd hardwares/nvidia/orin.nano
+export PATH="$PATH:<aarch64-none-elf-toolchain>/bin"
+cd hardwares/nvidia/orin.nano              # hardwares/nvidia/orin.nx for Orin NX
 
-make -C kernel HW=orin.nano ARCH=aarch64     # -> kernel/kernel.bin (SMP, 6 cores)
-make -C system x HW=orin.nano ARCH=aarch64   # userspace; final lands in system/build_aarch64/
-make -C efi                                  # -> efi/{BOOTAA64.EFI,kernel.bin,initramfs.img(+.lz4)}
+make -C kernel HW=orin.nano ARCH=aarch64     # -> kernel/kernel.bin (SMP, 6/8 cores)
+make -C system x HW=orin.nano ARCH=aarch64   # xwin userspace + GPU-acceleration daemons; final into system/build_aarch64/
+make -C efi SELF_ROOT=0                      # -> efi/{BOOTAA64.EFI,kernel.bin,initramfs.img(+.lz4)}
 ```
 
-- `system` targets: `all = basic + usb`, `x` adds the desktop; `final` copies
-  `system/build_aarch64/orin.nano/rootfs` into `system/build_aarch64` (`FINAL_DIR`) and **deletes
-  the source**, and `efi` packaging reads `FINAL_DIR`.
+- `system` targets: `all = basic + usb`, `x` adds the GPU-accelerated desktop (VIC 2D and GA10B
+  3D); `final` copies `system/build_aarch64/orin.nano/rootfs` into `FINAL_DIR` and **deletes the
+  source**, and `sd`/`efi` packaging reads `FINAL_DIR`. The `make gui` profile does not start
+  `g2dd` by default; use `x` for GPU acceleration and 3D apps.
+- The system build produces `drivers/orin.nano/{gpud,g2dd,ga10bd}`; `GPU_FW_DIR` must point at
+  the L4T `ga10b` firmware directory, which is installed under `/fs/nvidia/ga10b` in the rootfs
+  (without it the GPU/3D path falls back to CPU).
+
+**3D apps** additionally require building `projects/opengl`, `projects/imgui` and the target app,
+then running `final` once more to merge them into `FINAL_DIR`, before creating the rootfs image.
+`projects/make.inc` loads the matching machine `system/make.inc` for `HW`, so direct
+`make -C projects/... HW=orin.nano` builds automatically enable `PGL_G3D`; no manual export is
+needed. Run the following from the **repository root** (replace `orin.nano` with `orin.nx` for
+Orin NX):
+
+```bash
+make -C projects/opengl HW=orin.nano ARCH=aarch64
+make -C projects/imgui HW=orin.nano ARCH=aarch64
+make -C projects/3dapps/opengl/ocean HW=orin.nano ARCH=aarch64
+make -C hardwares/nvidia/orin.nano/system final HW=orin.nano ARCH=aarch64
+make -C hardwares/nvidia/orin.nano/system sd HW=orin.nano ARCH=aarch64
+```
+
+`ocean` is just an example; the recommended path builds all 3D demos with the machine
+environment and runs `final` automatically:
+
+```bash
+make -C hardwares/nvidia/orin.nano/system projs 3dapps HW=orin.nano ARCH=aarch64
+make -C hardwares/nvidia/orin.nano/system sd HW=orin.nano ARCH=aarch64
+```
+
+`make -C system x` alone does not include applications under `/apps/opengl`.
 - **Both UP and SMP only produce `kernel.bin`**: `KERNEL_VARIANT` is empty in both branches of
   `config.mk` and the objcopy in `make.rule` hardcodes `kernel.bin`; `kernel_up.bin` is just a stale
   manual artifact (`autoboot.py:127-129` notes the same). To test UP, run `make -C kernel SMP=no`
@@ -61,25 +103,33 @@ make -C efi                                  # -> efi/{BOOTAA64.EFI,kernel.bin,i
 - **GPU kernel image ops.cubin** (compiled offline with nvcc, see chapter 1):
 
 ```bash
-export LD_LIBRARY_PATH=$HOME/amd64-libs/usr/lib/x86_64-linux-gnu
-REPO=$HOME/work/ewokos/projects/kuda
-$HOME/kuda-nvcc-full/nvidia/cu13/bin/nvcc -arch=sm_87 -cubin \
+REPO=projects/kuda
+nvcc -arch=sm_87 -cubin \
   -o $REPO/cubin/ops.cubin $REPO/scripts/ops_all.cu
 ```
 
   `ops_all.cu` is the aggregation TU for nvcc (`nvcc -cubin` takes a single input file). Kernel
-  count limits are `KUDA_MAX_KERNELS 64` (`projects/kuda/libs/kuda/src/internal.h:30`) and
-  `KUBIN_MAX_KERNELS 64` (`cubin.h:21`); exceeding them makes `kuModuleLoad` fail outright.
+  count limits are `KUDA_MAX_KERNELS 128` (`projects/kuda/libs/kuda/src/internal.h`) and
+  `KUBIN_MAX_KERNELS 128` (`cubin.h:21`); exceeding them makes `kuModuleLoad` fail outright.
   `efi` packs the cubins from `projects/kuda/cubin` into the initramfs at `/fs/kuda`.
 - **The cubin must be rebuilt from the current `ops_all.cu`.** A stale image silently loses the
   multi-x prefill kernels (`q4k_gemvc8r` / `q4k_gemvc6r`), and the engine then falls back to
   single-column prefill — measured 186 ms vs 76 ms on the 24-token prose prompt, while decode is
-  unaffected. Verify the result with `cuobjdump -res-usage`: 64 functions is the
-  `KUDA_MAX_KERNELS` ceiling, and no entry may be `_Z…` mangled. The system build installs this
+  unaffected. Verify the result with `cuobjdump -res-usage`: the function count must not exceed the
+  128-entry `KUDA_MAX_KERNELS` ceiling, and no entry may be `_Z…` mangled. The system build installs this
   file as `/models/ops.cubin`.
 - **llm**: `make -C projects/llm HW=orin.nano ARCH=aarch64` (header order gguf → tok → engine →
-  bin). Because `final` moves and deletes the rootfs, **confirm `system/build_aarch64/bin/llm` is
-  your own build (by size/mtime) before packaging** instead of rebuilding blindly.
+  bin). The binary is staged under `system/build_aarch64/orin.nano/rootfs/bin/llm`; run
+  `make -C hardwares/nvidia/orin.nano/system final` and `system sd` afterwards to include it in
+  the rootfs image. Confirm `hardwares/nvidia/orin.nano/system/build_aarch64/bin/llm` is your own
+  build (by size/mtime) before packaging.
+- **kllm**: included in the default `projects/Makefile` `DIRS`, so
+  `make -C hardwares/nvidia/orin.nano/system projs` builds and stages
+  `rootfs/bin/kllm` and `rootfs/models/kllm_ops.cubin` without selecting a project.
+  `make -C hardwares/nvidia/orin.nano/system projs kllm` builds only kllm; direct rebuild is
+  `make -C projects/kllm HW=orin.nano ARCH=aarch64`, and the cubin is regenerated with
+  `sh projects/kllm/scripts/build_cubins.sh` (nvcc sm_87). The Makefile skips unsupported
+  non-KUDA HW targets so the all-projects build stays green.
 - **The shared `system/basic/**/aarch64/*.o` are not per-HW**: another machine's build can overwrite
   them (this once polluted `init.o` and hung the boot right after `init: /sbin/sdfsd [ok]`). The
   check is the `build_aarch64/<HW>/include` path inside the `.d` file, plus `strings` on the staged
@@ -87,47 +137,35 @@ $HOME/kuda-nvcc-full/nvidia/cu13/bin/nvcc -arch=sm_87 -cubin \
 
 ---
 
-## 3. Enabling the SD rootfs (Orin-specific; off by default in the current tree)
+## 3. External rootfs policy and SD / USB boot paths
 
-The current tree has a **triple lock**, so an image built with the defaults never switchroots:
+The current tree enables the persistent external rootfs by default; the old "triple lock"
+workarounds are no longer needed:
 
-1. the machine source `system/etc/basic/kernel/kernel.conf` says `rootfs = self`, with the comment
-   "no persistent-disk driver is packed yet, so switchroot never runs";
-2. `SELF_ROOT ?= 1` in `efi/Makefile:26` **rewrites** the staged kernel.conf back to `rootfs = self`
-   at packaging time (the sed + grep check at `:215-218`);
-3. the image has **no `/etc/init.rd`** — `system/etc/` only contains `basic/ gui/ xwin/
-   init.ramfs.rd`, and the boot RAMFS profile comment says "the image ships no /etc/init.rd"; after
-   switchroot init only runs `/etc/init.rd`, so without it there is no persistent profile.
+- Machine source `system/etc/basic/kernel/kernel.conf`: `rootfs = sd` (boot from external media by
+  default; the Orin NX system build overrides it to `rootfs = auto` with
+  `ROOTFS_POLICY ?= auto`, trying the boot medium's SD/USB backend first).
+- `efi/Makefile`: `SELF_ROOT ?= 0`, so the staged kernel.conf policy is packed unchanged; only
+  `SELF_ROOT=1` rewrites it to `rootfs = self` (RAMFS-only test image, no switchroot).
+- Persistent profiles are in the tree: `system/etc/{basic,gui,xwin}/init.rd`, staged into
+  `system/build_aarch64/etc/init.rd` by `make basic|gui|x` (`make x` is the full xwin desktop).
+- `sbin/sdfsd` is in `efi/Makefile`'s boot-essential list; the backend is `system/libs/bsp/src/bsp_sd.c`
+  (`bsp_sd_init()` / `bsp_sd_init_physical()`) + `bsp_sdmmc.c` (Tegra234 **SDMMC1**, standard SDHCI +
+  Tegra vendor registers, polled PIO, 25MHz, no UHS/1.8V tuning; marked hardware-unverified in its
+  comment). The boot RAMFS profile starts a one-shot `sdprobe`.
+- `usbhostd` in the boot RAMFS profile starts with `--no-msc-mount`: during the USB-rootfs probe,
+  FAT32 automount is disabled so it cannot contend with `sdfsd` for the shared MSC transport.
+  `init.c` sends `USBMSC_CMD_AUTOMOUNT=1` after switchroot for any non-USB root (SD/NVMe/self), so
+  the SD boot path is unchanged.
 
-To enable it, do these four things in order:
+USB / SD persistent rootfs (same card):
 
-1. **Change the policy**: machine source `system/etc/basic/kernel/kernel.conf` → `rootfs = auto`
-   (or `sd`).
-2. **Stop packaging from reverting it**: `make -C efi SELF_ROOT=0` (skips the sed at `:215-218`).
-3. **Give the rootfs a persistent profile**: put one at `system/build_aarch64/etc/init.rd`; the
-   minimum usable version is a serial console plus the GPU service:
-
-   ```
-   @/bin/ipcserv /drivers/orin.nano/uartd   /dev/tty0
-   @/bin/ipcserv /drivers/timerd
-   @/bin/ipcserv /drivers/piped             /dev/pipe0
-   @/bin/ipcserv /drivers/ramfsd            /tmp
-   @/bin/ipcserv /drivers/nulld             /dev/null
-   @/bin/ipcserv /sbin/sessiond
-   @/bin/bgrun /bin/session -r -t /dev/tty0
-   @/bin/ipcserv /drivers/orin.nano/gpud    /dev/gpu
-   ```
-
-   To be verified: whether `net` / `netd` / `fand` / `usbhostd` / `hid_*` already started in the
-   RAMFS phase still work after switchroot, or must be started again by the persistent profile —
-   this has not been verified on the board.
-4. **Confirm the SD backend is in the image**: `sbin/sdfsd` is already in the `efi/Makefile` list
-   (precheck `:46`, copy `:225-227`), and the backend is `system/libs/bsp/src/bsp_sd.c`
-   (`bsp_sd_init()` / `bsp_sd_init_physical()`) plus `bsp_sdmmc.c` (Tegra234 **SDMMC1**, standard
-   SDHCI + Tegra vendor registers, polled PIO, 25MHz, no UHS/1.8V tuning — the comment says that is
-   enough for a rootfs but marks it **hardware-unverified**). Before relying on it you can use
-   `@/drivers/orin.nano/sdprobe`, which the boot RAMFS profile already starts (one-shot: runs the SD
-   init sequence and dumps sector 0, results via klog on the serial console).
+- `make -C hardwares/nvidia/orin.nx/system x` (build and `final` 3D apps too, as in
+  chapter 2, if needed) + `make -C .../system sd` build `root_aarch64.img` (512MB ext3);
+  `make -C .../efi SELF_ROOT=0` packs the `rootfs=auto` initramfs.
+- Write the rootfs to the last MBR partition, put the loader, kernel and initramfs on the ESP,
+  and select the local removable device in UEFI; see chapter 5 for the serial markers.
+- Use USB rootfs media that enumerate reliably on the USB2 root-port path.
 
 ---
 
@@ -166,7 +204,11 @@ sudo cp efi/initramfs.img  /mnt/efi/orin/INITRAMFS.IMG
 sync; sudo umount /dev/sda1
 ```
 
-The loader's **local** candidates (`efi/main.c:786-810`) are, in order:
+If you use the compressed `efi/initramfs.img.lz4`, copy it to
+`/mnt/efi/orin/INITRAMFS.IMG.LZ4` instead (the loader tries `.LZ4` first, then the plain
+`INITRAMFS.IMG`; do not place both).
+
+The loader's **local** candidates (`efi/main.c`, `sfs_lz4_name()` / `path_name()`) are, in order:
 
 - kernel: `\orin\KERNEL.BIN` → `\KERNEL.BIN` → `\EFI\BOOT\KERNEL.BIN`
 - ramfs: `\orin\INITRAMFS.IMG` → `\INITRAMFS.IMG` → `\EFI\BOOT\INITRAMFS.IMG`
@@ -181,13 +223,23 @@ also accepts `\KERNEL.BIN` / `\EFI\BOOT\KERNEL.BIN`". If nothing matches you get
 ```bash
 sudo mkfs.ext3 -b 4096 -I 128 /dev/sda2
 sudo mount /dev/sda2 /mnt/system
+# the persistent rootfs needs these empty mount-point dirs (the staged tree
+# carries files only; `make sd` creates them automatically)
+for d in boot dev tmp mnt proc sys home home/root home/misa; do
+  sudo mkdir -p /mnt/system/$d
+done
+sudo chmod 0777 /mnt/system/tmp /mnt/system/mnt
 sudo cp -rf system/build_aarch64/* /mnt/system/
 
 # optional: offline models
 sudo mkdir -p /mnt/system/models
-sudo cp $HOME/work/nfs-orin/{llama,model,g4}.gguf /mnt/system/models/
+sudo cp <models-dir>/{llama,model,g4}.gguf /mnt/system/models/
 sync; sudo umount /dev/sda2
 ```
+
+You can also produce the complete image directly with
+`make -C system x && make -C system sd` (`ROOTFS_MB` defaults to 512 and includes those empty
+directories), then `dd` `root_aarch64.img` onto `/dev/sda2`.
 
 - ext3 must be `-b 4096 -I 128` (256-byte inodes break the ext3 library); the `mke2fs` 2038 warning
   is expected.
@@ -205,11 +257,14 @@ sudo fdisk -l /dev/sda | tail -6
 sudo mount -o ro /dev/sda1 /mnt/efi; sudo mount -o ro /dev/sda2 /mnt/system
 sudo find /mnt/efi -type f | sort
 sudo mount -o loop,ro /mnt/efi/orin/INITRAMFS.IMG /mnt/img
-sudo grep -n '^rootfs' /mnt/img/etc/kernel/kernel.conf    # must be auto (or sd), not self
+sudo grep -n '^rootfs' /mnt/img/etc/kernel/kernel.conf    # sd/usb external policy, not self
 e2ls -l /mnt/img:/sbin | grep -E 'sdfsd|switchroot'      # the SD backend must be there
-e2ls -l /mnt/img:/drivers/orin.nano | grep -E 'gpud|sdprobe'
+e2ls -l /mnt/img:/drivers/orin.nano | grep -E 'gpud|ga10bd|sdprobe'
 sudo umount /mnt/img
 sudo head -3 /mnt/system/etc/init.rd                      # the persistent profile must be there
+ls /mnt/system/drivers/orin.nano/{gpud,g2dd,ga10bd}      # GPU-acceleration daemons must be there
+ls /mnt/system/fs/nvidia/ga10b | head                    # GA10B firmware must be there
+ls /mnt/system/apps/opengl/ocean                         # 3D app (built per chapter 2) must be there
 sudo sha256sum /mnt/efi/EFI/BOOT/BOOTAA64.EFI /mnt/efi/orin/{KERNEL.BIN,INITRAMFS.IMG}
 sudo umount /mnt/efi /mnt/system
 ```
@@ -237,10 +292,14 @@ kernel: init kernel event      ... [OK]
 kernel: loading init ... [ok]
 kernel: start cores ... 0 1 2 3 4 5
 
-init: rootfs selected=sd bootnet=0
+init: rootfs selected=<sd|usb> bootnet=0
 switchroot: bootfs pid=12 /boot
 [/dev/tty0] login:
 ```
+
+A USB persistent rootfs also prints `[uefi] boot source=usb`, `usbhostd: msc claimed dev=...`,
+`sdfsd: usb rootfs partition lba=...` and `init: rootfs selected=usb bootnet=0` first; an SD rootfs
+prints `selected=sd`.
 
 ### 5.2 Verdict
 
@@ -248,17 +307,19 @@ switchroot: bootfs pid=12 /boot
 |---|---|
 | `orin: gic boot-core=0 gicr=6/6` | GIC affinity is complete; a short count prints `WARNING gicr affinity match incomplete` (MPIDR table mismatch) |
 | `orin: PSCI CPU_ON core N … ok` for every secondary | SMP is fine; a missing one means that core did not come up |
-| `init: rootfs selected=sd bootnet=0` | the SD rootfs mounted (without chapter 3 this is `self` / absent) |
+| `init: rootfs selected=sd bootnet=0` (or `selected=usb` for USB rootfs) | external rootfs mounted; only a complete backend failure falls back to the rescue console |
 | `[/dev/tty0] login:` **appearing once and waiting for input** | boot finished and serial input works |
 | `gpud: resident GA10B service at /dev/gpu (bring-up on first open)` | the GPU service is resident and ready |
+| `orin g2d: VIC 2D path available` / `orin g3d: GA10B bring-up OK` | xwin profile enabled VIC 2D and GA10B 3D; missing firmware or a non-`x` profile falls back to CPU |
 
-With the current tree's **defaults** (chapter 3 not done) the behaviour is: the boot RAMFS profile
-returns, init takes the self-root path into the serial rescue console, `uartd`/`sessiond`/`session`
-start exactly once, and you log in as `root`/`root` on the J14 UART.
+With the current tree's **defaults** (`rootfs = sd`, `SELF_ROOT = 0`), init selects the external
+rootfs after the boot RAMFS profile and switchroots; only when no persistent rootfs is usable (or
+when `SELF_ROOT=1` is requested explicitly) does it fall back to the RAMFS serial rescue console,
+where you log in as `root`/`root` on the debug UART.
 
 ---
 
-## 6. Running the LLM
+## 6. Running 3D and LLM tests
 
 ### 6.1 The GPU service
 
@@ -269,47 +330,143 @@ gives each client a 4GB GPU VA window. Log lines: `gpud: client pid N opened (id
 `released (idx …)` / `died, reclaiming session`. `devcmd /dev/gpu` supports `stat`,
 `pipeline on|off`, `memclk on|off`, `prof on|off|reset|dump`.
 
-### 6.2 Where the models come from
+### 6.2 3D tests
+
+After building 3D apps and running `final`/`sd` per chapter 2, the rootfs contains
+`/apps/opengl/ocean/ocean` and other examples. From an xterm (or board shell) in the xwin desktop:
+
+```sh
+cd /apps/opengl/ocean
+./ocean fpslog
+```
+
+- Options: `scale2` (1/2-resolution render), `nohud` (disable HUD), `check` (freeze time and print
+  a fixed frame hash), `fpsfile:<path>` (write FPS to a file).
+- Other examples (available after building all `3dapps` per chapter 2):
+  `/apps/opengl/colorglass/colorglass fpslog`,
+  `/apps/opengl/teapot/teapot /tmp/teapot_fps 800 600`.
+- Expected: the on-screen HUD shows `Renderer: GPU` and the scene animates; `fpslog` prints
+  `ocean: fps=N` once per second; serial/boot logs contain `orin g2d: VIC 2D path available`,
+  `gpud: client pid ... opened`, `ga10b: pgl tile rasterizer ready`, and
+  `orin g3d: GA10B bring-up OK`.
+- If the HUD shows `Renderer: CPU` or the log says `GA10B bring-up DECLINED`, check the rootfs
+  `/fs/nvidia/ga10b` firmware, that `/etc/init.rd` is the xwin profile (`VIC2D_ENABLE=1`,
+  `GA10B_ENABLE=1`), and that `/dev/g2d` and `/dev/gpu` exist.
+- Acceleration scope: VIC handles large 1:1 blits, 90/180/270 rotates and scan-out pushes; other
+  2D operations stay on NEON. GA10B handles portablegl triangle/RGBA8 programs that map to
+  precompiled kernels; unsupported shaders/modes fall back to CPU.
+
+Measured results for the full 3D set (3840x2160 unless noted):
+
+| App | Result | Acceleration |
+|---|---|---|
+| `opengl/ocean` | 20-22 FPS | GPU compute; matches the 18-23 FPS baseline |
+| `opengl/cube` | 317-341 FPS @640x480 | GPU; within the 234-401 FPS baseline |
+| `opengl/teapot` | 112 FPS @640x480, 64 FPS @800x600 | GPU |
+| `opengl/colorglass` | 23-24 FPS | GPU |
+| `opengl/macgl` | 26-28 FPS | GPU (`Renderer: GPU`) |
+| `opengl/grass` | 2 FPS | GPU shader; heavy fullscreen effect |
+| `opengl/pixar` | 1 FPS | GPU shader; heavy fullscreen effect |
+| `opengl/tuner` | 3-4.6 FPS | GPU (`Renderer: GPU`); heavy ray-march |
+| `opengl/imgui_demo` | 117 FPS @640x480 | runs normally |
+| `opengl/3ddemo` | 520-585 FPS @640x480 | GPU (`interp_vs=0`); all draws on device |
+| `opengl/matrix` | 60.9 FPS @4K | GPU (`gpu_draws=608`, `interp_vs=0`) |
+| `opengl/Fireworks` | 49.4 FPS @4K | GPU (`gpu_draws=514`, `interp_vs=0`) |
+| `opengl/bricks` | 229 FPS @608x400, 18.8 FPS @4K | GPU compute; brick hit table packed into a 16x16 RGBA8 texture |
+| `opengl/rainwin` | 6 FPS @4K | GPU compute; ~3 s cold shader compile (`ga10b: MAP`, 364592-byte text) |
+| `vulkan/vkinfo` | OK | reports EwokOS GPU (V3D), Vulkan 1.3.0 |
+| `vulkan/vktest` | 90/90 API checks, GPU compute PASS | GPU saxpy/matmul/math ~0.14 ms/dispatch vs ~84 ms CPU |
+| `vulkan/vkteapot`, `vktuner` | GPU | vkteapot 97-191 FPS; vktuner 1.8-2.3 FPS @4K (`renderer=GPU`) |
+| `vulkan/vkfonts`, `vkmatrix`, `vkolddisp` | GPU | vkfonts/vkolddisp GPU kernels; vkmatrix passes the compute probe (GPU rain + HUD) |
+
+`EWOK_VULKAN_CPU=1` still forces the CPU Vulkan backend.
+
+### 6.3 Where the models come from
 
 - **NFS** (the `nfsfsd` binary is packed into the initramfs but **no profile starts it**, so start it
   by hand):
 
   ```sh
-  /bin/ipcserv /drivers/nfsfsd /mnt/nfs 192.168.8.1:/Users/tony/work/nfs-orin
+  /bin/ipcserv /drivers/nfsfsd /mnt/nfs <host-ip>:/path/to/nfs-orin
   cd /mnt/nfs
   ```
 
 - **Offline on the card**: `/models/*.gguf` (copied in step 4.2) plus `/models/ops.cubin`
   (installed by the system build).
 
-### 6.3 Commands
+### 6.4 LLM tests
+
+1. Build and stage into the rootfs (from the repository root; replace `orin.nano` with `orin.nx`
+   for Orin NX):
+
+```sh
+make -C projects/llm HW=orin.nano ARCH=aarch64
+make -C hardwares/nvidia/orin.nano/system final HW=orin.nano ARCH=aarch64
+make -C hardwares/nvidia/orin.nano/system sd HW=orin.nano ARCH=aarch64
+```
+
+2. Check files and the GPU backend on the board:
+
+```sh
+ls -l /bin/llm /models/ops.cubin /models/llama.gguf
+/bin/llm --selftest /models/ops.cubin
+```
+
+`--selftest` should print `selftest: N passed, 0 failed`; `--gen` should report
+`llm: device 0: Orin Nano (GA10B)` at startup (without GPU firmware or with a mismatched cubin it
+falls back to KUDA CPU/sim).
+
+3. Run single-turn generation (model under `/models`, or mount NFS per 6.3):
 
 ```sh
 export LLM_PB=8            # prefill batch size, default 8
 export LLM_Q4F=2           # Gemma only
-/bin/llm --gen /mnt/nfs/llama.gguf --cubin /models/ops.cubin \
+/bin/llm --gen /models/llama.gguf --cubin /models/ops.cubin \
   --ctx 512 --ignore-eos --tokens 96 \
   --prompt "Explain in one paragraph why the sky appears blue during the day."
 ```
 
-- The cubin is installed into the rootfs at `/models/ops.cubin` (the system build copies it
-  from `projects/kuda/cubin`); the boot RAMFS keeps its own copy at `/fs/kuda`.
+- Expected output: generated text plus
+  `[N prompt tok, M gen tok, prefill ... ms, decode ... ms (... tok/s), finish=...]`; serial logs
+  show `gpud: client pid ... opened`.
+- Throughput / self-check:
+  `/bin/llm --bench /models/model.gguf --cubin /models/ops.cubin --ctx 2048 --pp 128 --tg 16`
+  prints prefill/decode tok/s; interactive mode is
+  `/bin/llm /models/llama.gguf --cubin /models/ops.cubin --ctx 2048` (`exit`/`quit` to leave).
+- The system build installs the cubin at `/models/ops.cubin` (copied from `projects/kuda/cubin`);
+  the boot RAMFS keeps its own copy at `/fs/kuda`.
 - **The board shell has no `unset`**, and `export X=` (empty) makes the engine's `atoi("")==0`
   silently change the configuration; always set the target value **explicitly** each round.
-- Other knobs: `LLM_MX` (0 = force single-column fallback), `LLM_MXCHECK=1` (on-board kernel self
-  check), `KUDA_GEMV_WARPS` (the limit has been relaxed to 2048; 2048 measured no better, default
-  1024).
-- Interactive mode: `/bin/llm /mnt/nfs/llama.gguf --cubin /models/ops.cubin --ctx 2048`
-  (`ctx` must be ≥ prompt + `--tokens`; interactive defaults `--tokens` to 512).
-- Before sending long commands (if you go through the Pico serial bridge):
-  `pico_gpio {"action":"set","tx_delay_us":20000}`, then confirm a full echo with
-  `echo READY_MARKER`; **truncation is silent** and the board only reports `not found`.
+  Other knobs: `LLM_MX` (0 = force single-column fallback), `LLM_MXCHECK=1` (on-board kernel self
+  check), `KUDA_GEMV_WARPS` (default 1024).
+- Before sending long commands, confirm the serial link echoes the full line; truncation is silent
+  and the board only reports `not found`.
 
 ---
 
 ## 7. Expected results
 
-Measured on this board after the batched multi-x prefill GEMM work, normalised per token.
+### 7.0 Final three-model benchmark and bandwidth ceiling
+
+Measured on this board with the final `llm` and the nvcc `ops.cubin` using
+`--bench <model> --cubin <cubin> --ctx 2048 --pp 128 --tg 16`:
+
+| Model | pp128 tok/s | tg15 tok/s | Active weights/token | Effective decode bandwidth | % of 102.4 GB/s roofline |
+|---|---:|---:|---:|---:|---:|
+| Llama-3.2-1B | 282.27 | 101.93 | 0.745 GiB | 81.5 GB/s | 79.6% |
+| Qwen3-4B | 90.68 | 30.65 | 2.320 GiB | 76.4 GB/s | 74.6% |
+| Gemma-4-E4B | 64.91 | 23.06 | 2.816 GiB | 69.7 GB/s | 68.1% |
+
+- `tg15` is a short-context decode measurement; long-context 1000-token runs at the same final
+  artifacts are about 99.2 / 29.5 / 21.5 tok/s and show no regression.
+- Active bytes count all transformer weights plus the tied output projection. Gemma's 1.8 GiB
+  per-layer embedding table is read as the per-token row (7392 B), not in full.
+- Decode is bandwidth-bound but not at the roofline: achieved bandwidth is 68-80% of the
+  102.4 GB/s HBM roofline (72-84% of the ~97 GB/s measured single-kernel ceiling). Llama is
+  closest; Qwen and Gemma retain larger gaps from attention, norm/PLE, and launch overhead.
+
+The per-scenario table below is the earlier multi-x prefill baseline retained for scenario
+definitions; use §7.0 for the current final benchmark.
 
 | Model | Scenario | prompt tok | prefill tok/s | decode tok/s |
 |---|---|---|---|---|
@@ -444,16 +601,15 @@ Known constraint pairs:
 
 ## 8. Artifacts, backups and verification status
 
-| Item | Status | Basis |
+| Item | Status | Notes |
 |---|---|---|
-| Build chain (kernel / system / efi / cubin / llm) | ✅ verified | README build section + `build_cubins.sh`; the README itself says "Verified (build-only, no Orin hardware attached)" (`README.md:144-176`) |
-| Loader local path candidates | ✅ source-verified | `efi/main.c:786-810`; matches the README deploy section |
-| SD backend present and packed | ✅ source-verified | `efi/Makefile:46,225` (`sbin/sdfsd`), `bsp_sd.c` + `bsp_sdmmc.c` |
-| SD controller is detected | ⏳ to be verified | the `sdprobe` line is already in the boot RAMFS profile; `bsp_sdmmc.c` marks itself hardware-unverified |
-| **SD rootfs enabled + switchroot** | ⏳ **to be verified** | needs the four changes in chapter 3; the tree defaults to `rootfs = self` and has no `/etc/init.rd` |
-| Persistent profile (`/etc/init.rd`) | ⏳ to be verified | not in the tree; you must supply one (chapter 3 gives a minimal version) |
-| GPU service and cubin run | ✅ verified on board historically | `gpud` logs and the measured data in chapter 7 (PXE era) |
-| Three-model speed on SD | ⏳ not measured | chapter 7 numbers come from the PXE/NFS path; not re-measured on SD |
+| Build chain (kernel / system / efi / cubin / llm) | ✅ delivered | build as described in chapters 1–2 |
+| Loader local path candidates | ✅ delivered | `efi/main.c` `sfs_lz4_name()` / `path_name()` |
+| SD backend | ✅ delivered | `sbin/sdfsd` is packed into the initramfs; backend is `bsp_sd.c` + `bsp_sdmmc.c` |
+| External rootfs enabled + switchroot | ✅ delivered | defaults to `rootfs = sd` / `SELF_ROOT = 0`; Orin NX builds default to `rootfs = auto` (SD slot / USB reader) |
+| Persistent profile (`/etc/init.rd`) | ✅ delivered | `system/etc/{basic,gui,xwin}/init.rd` staged by `make basic|gui|x` |
+| GPU service and cubin | ✅ delivered | resident `gpud`; cubin loaded from `/models/ops.cubin` |
+| Three-model baseline | ✅ recorded | see chapter 7 |
 
 Backups and artifacts: back up the build outputs of
 `hardwares/nvidia/orin.nano/{kernel,system,efi}` before rebuilding; the GPU firmware lives in
@@ -1130,7 +1286,7 @@ commands were being turned into a single token by a serial length threshold
 `'<whole command>' not found`, surviving a full reset). **The real cause was that
 after the reset only /nvme had been mounted, not /mnt**, so `/mnt/bin/llm` did not
 exist - and the EwokOS shell echoes the **entire command** in quotes when it cannot
-find the executable. After `/bin/ipcserv /drivers/nfsfsd /mnt 192.168.8.1:/` the
+find the executable. After `/bin/ipcserv /drivers/nfsfsd /mnt <host-ip>:/` the
 same 140-char command ran immediately. **Rule: `ls /mnt/bin/llm` first, then blame
 the serial.** (The board also has no `ln` - `ln -s` fails silently - and a large
 `cp` holds the foreground for a long time.)
@@ -1410,9 +1566,9 @@ instantiation, a NIR intrinsic, IMMA encoding and fragment layout.  The fused
 kernels (`gemv_an.cu` etc.) have no `KUDACC_PORTABLE` branch, so this cannot be
 bypassed.
 
-#### 8.2.13 Verified IMMA specification from ~/work/nvcc (cross-checked bit-for-bit against nvcc's own output)
+#### 8.2.13 Verified IMMA specification from CUDA corpus (cross-checked bit-for-bit against nvcc's own output)
 
-`~/work/nvcc` is a PTX/SASS alignment research corpus (`impl/ptxalign.py`,
+A PTX/SASS alignment research corpus contains `impl/ptxalign.py`,
 `ref/sass-spec`, `ref/cicc-ir`, `docs/nvidia/parallel-thread-execution`).  This
 round extracted the IMMA specification from it and **verified it against nvcc's
 own `ops.cubin`**, turning "needs IMMA" from a vague blocker into a specified
@@ -1559,23 +1715,15 @@ attribution is overturned by a new measurement.**  The key experiment: compile
 the *same portable scalar algorithm* with nvcc (`-DKUDACC_PORTABLE`) and compare
 against kudacc's product - identical algorithm, only the compiler differs.
 
-**Toolchain, now working (previously assumed unavailable)**:
-`~/work/nvcc/ref/cuda-root-13.5-sbsa` is a **complete CUDA 13.5.37 sbsa
-toolchain** (nvcc/cudafe++/ptxas/nvlink/nvvm/include/crt) and runs **natively**
-in the OrbStack debian VM (aarch64):
+**Toolchain**: use a native aarch64 CUDA 13.5.37 sbsa toolchain
+(nvcc/cudafe++/ptxas/nvlink/nvvm/include/crt):
 
 ```
-orb -m debian bash -c '/mnt/mac/Users/tony/work/nvcc/ref/cuda-root-13.5-sbsa/bin/nvcc \
-    -arch=sm_87 -cubin -DKUDACC_PORTABLE -o <out> projects/kuda/scripts/ops_all.cu'
+nvcc -arch=sm_87 -cubin -DKUDACC_PORTABLE -o <out> projects/kuda/scripts/ops_all.cu
 ```
 
-The VM initially had **no host compiler at all**; nvcc failed with `Failed to
-preprocess host compiler properties`.  It probes the host compiler as **C++**,
-so `gcc` alone is not enough - `g++` is required
-(`sudo apt-get install -y --no-install-recommends gcc g++ libc6-dev`; sudo is
-passwordless in the VM).  The `~/kuda-nvcc-full/...` path written in
-`projects/kuda/scripts/build_cubins.sh` **does not exist in the current VM** -
-do not copy it; use the corpus cuda-root.
+nvcc probes the host compiler as **C++**, so a working `g++` and C development
+headers are required.
 
 **Same algorithm, same sources, static comparison (q4k_gemv, measured):**
 
@@ -2095,7 +2243,7 @@ Stopped inferring branch semantics and built a minimal kernel for board parity
 the `sm_block_reduce` flow, ending with `out[tid]=red[0]`.
 **The correct result is 64.0 (0x42800000) in all 64 elements.**
 
-The nvcc reference was compiled fresh with CUDA 13.5 sbsa nvcc `-arch=sm_87 -cubin` in the VM.
+The nvcc reference was compiled fresh with CUDA 13.5 sbsa nvcc `-arch=sm_87 -cubin` in an aarch64 environment.
 Measured on hardware:
 
 ```
@@ -2260,7 +2408,7 @@ but NIR optimises them away (0 in the product); still to investigate. Compilatio
 - **The IMMA probe is still bit-exact with the reserved window**: `mma_test OK (bit-exact)`,
   product md5 `fcd060b10861df6e5d9822d5d8b55ec3` (the window moved from above max_reg to a low
   reservation, hence the md5 change). Encoder unit test still 8/8.
-- **nvcc reference IMMA counts** (CUDA 13.5 in the VM, `-arch=sm_87 -cubin`, no PORTABLE):
+- **nvcc reference IMMA counts** (CUDA 13.5 in an aarch64 environment, `-arch=sm_87 -cubin`, no PORTABLE):
   `q4k_gemv` 8, `q4k_gemv3` 8, `q4k_gemvr` 8, `q4k_gemv3r` 8, `q4k_gemv2r` 16,
   `q4k_gemvc3r` 24, `q4k_gemvc6r` 48, `q4k_gemvc7r` 56, `q4k_gemvc8r` 64.
   **kudacc's `q4k_gemv3` also has 8 - the counts align**; `q4k_gemv` has 0 (8 calls in the GLSL
@@ -2473,7 +2621,7 @@ The default (portable) product md5 is still `ea940f23b90c0626e7fcaf14ddce3ad5`.
 
 **Per-kernel IMMA counts vs the full nvcc product (host-side static measurement)**
 
-Reference built fresh with CUDA 13.5 in the VM, `-arch=sm_87 -cubin` on `ops_all.cu`:
+Reference built fresh with CUDA 13.5 in an aarch64 environment, `-arch=sm_87 -cubin` on `ops_all.cu`:
 
 | | kernels | total IMMA |
 |---|---|---|
@@ -2689,7 +2837,7 @@ Also found: the frontend must raise **three** limits together — the link-time 
 `Program[Stage].MaxShaderStorageBlocks` and `MaxCombinedShaderStorageBlocks`, so overriding only
 MaxShaderStorageBufferBindings does nothing; the profile entry now raises all three, giving
 delivery 74->78 emitted. **Subsequently landed**: the reference was rebuilt from the same source with the delivery macros
-using the sbsa nvcc 13.5.37 in the VM (`ops_nvten.cubin`, 85 kernels including the four rope_an),
+using the sbsa nvcc 13.5.37 in an aarch64 environment (`ops_nvten.cubin`, 85 kernels including the four rope_an),
 and four A/B cases were added to opseq (`rope_an_case`; note W2 is 3360 B/block for the q4q6k
 variants, not 2304). Measurement shows the four are **not a layout bug but a bounded ULP
 residual**: maxULP<=128, maxrel<=1.17e-05, nbig(>1e-5)<=1, while the other 85 stay bit-exact.
@@ -2983,7 +3131,7 @@ both passes together), so **it must be done in the backend's scheduler/allocator
 
 **P5 integer SSBO atomics landed and hardware-validated bit-exact (2026-12-15).** ATOMG
 used to be emitted but its writes never landed, so it was registered as `decline:atomics`.
-The ENCODING section of `~/work/nvcc/ref/sass-spec/sm_87_instructions.txt` shows
+The ENCODING section of the corpus `ref/sass-spec/sm_87_instructions.txt` shows
 `nv_sass.c nv_atomg` had **three wrong bit fields**: (1) opcode written as 0x9A8 where the
 spec's `ATOMG = 0b1110101000` requires **0x3A8**; (2) `.E` written into [76:77] while
 **[73:77] is the sz field** (U32=0) and `.E` is bit 72 alone; (3) `addr64` written into
@@ -6851,6 +6999,7 @@ deliberately perturbed and measured on the board, and none explains it:
 | static instruction count | scalar-fallback short-circuit, -43..-60% | neutral |
 | register count | many variants (see above) | neutral |
 | launch geometry | warp cap 128/64/32, block 192/256/512 | follows total warps only |
+| warp cap raised | KUDA_GEMV_WARPS 512 / 1024 | 52.65/48.73 and 52.55/48.67 -- neutral |
 | scoreboard drain | drop store/LDS drain | zero kernels change |
 
 Per-lane bytes are identical, occupancy is identical wherever shared caps it, and launch counts
@@ -7321,6 +7470,1648 @@ branches, copies and I-cache, not extra memory traffic. Removing it needs loop u
 loop in the operator source would exceed the 16384-instruction assembler limit on
 `q4q6k_gemv3r_rope`.
 
+### 8.114 Rechecking the artifact gap and separating optimization layers (2026-12-16, revised)
+
+**Static analysis only; no new board run.** The repeat improvement 55.34 -> 58.10 tok/s recorded
+with `c8c09f97` is historical. nvcc's 98.44 belongs to a different run and does not establish a
+current paired 1.69x gap. Freeze the following pair, excluding the older ops-check output:
+
+| artifact | bytes | MD5 |
+|---|---:|---|
+| `/tmp/kudacc_v3.cubin` | 2489680 | `cdc714aa2ff7f3f167b8623914fd928e` |
+| `.tmp-sass/nvcc_v3.cubin` | 2001056 | `11bd83147af6e9a863dae791ac7dbbce` |
+
+The artifacts contain 83 / 87 kernels. On the **83 common kernels**, static instruction counts
+are 148628 / 108304 = **1.372x**, not the 1.30x obtained by mixing kernel sets. Counts include
+cold branches and are not dynamic execution costs. Register declarations were checked against
+`.text` section `sh_info`, which the driver actually reads; they agree with `EIATTR_REGCOUNT`.
+
+| kernel | kudacc instr | nvcc instr | kudacc declared GPR | nvcc declared GPR |
+|---|---:|---:|---:|---:|
+| `q4k_ffn_an` | 1400 | 1528 | 88 | 60 |
+| `q4k_gemvr` | 1119 | 1216 | 96 | 60 |
+| `q6k_gemvr` | 1480 | 1240 | 112 | 80 |
+| `q4k_gemv3r_rope_an` | 3694 | 3208 | 112 | 52 |
+| `q4k_gemv` | 1446 | 1544 | 104 | 51 |
+| `q4k_gemv3` | 2926 | 2856 | 120 | 57 |
+| `q4k_gemvc8r` | 5465 | 2496 | 144 | 105 |
+
+**The previous liveness and single-root-cause claims are withdrawn.** `.tmp-sass/live.py`
+confused load destinations with address bases, omitted IMMA register groups and first store
+sources, mishandled predicated writes, and mixed instruction-index branch targets with byte
+addresses. Its 37-vs-47 peaks, 1.65x allocation-waste estimate, and explanation of all thirteen
+failed register experiments are invalid. First/last appearances of a physical register across
+multiple definitions are not one value's live interval. The helper has been disabled.
+
+The following code facts survive, but do not establish a speedup:
+
+- Address-cache pairs are allocated above `max_reg` after `assign_registers`; the current FFN's
+  eight slots occupy R64-R79. An IMMA destination R60 implicitly includes R60-R63, so R60 is not
+  the end of the allocator band. Unified pair allocation is worth investigating, but elimination
+  of all sixteen registers has not been demonstrated.
+- At `warps=128`, `llm.c:3114-3118` launches grid=8, block=512. Smaller FF sizes can instead use
+  block=256, so eight is not a universal grid maximum. For the eight-block shape, a per-SM
+  resource limit increasing from one to two blocks does not imply doubled GPU-wide occupancy.
+- In `ga10b_model.c:28,47-48`, 48 KiB is the default per-block limit; the modeled per-SM maximum
+  is 164 KiB and is explicitly marked hardware-unconfirmed. The old 48 KiB/SM calculation cannot
+  exclude occupancy differences in other kernels. `q6k_gemvr` shared sizes are 41480 / 41488 B,
+  not byte-identical either.
+- `an_ok()` at `llm.c:2828` requires `!prof_on`, and profile mode also synchronizes each launch.
+  **`--prof` changes the fused execution path, not just timing overhead.** Its old weights cannot
+  rank the production fused kernels directly.
+
+**Other directions and prerequisites:**
+
+1. **Complete machine operands and dependencies first.** `nv_backend.c:4614-4620` can enumerate
+   ten IMMA source registers, but the caller's array at `4670` holds eight. Nonzero C creates an
+   overflow risk; the current zero-C FFN does not hit that maximum. Reordering at
+   `nv_sass.c:1190-1195` checks RAW/WAR but omits GPR and predicate WAW. Final scoreboard tracking
+   also covers wide destinations only up to two registers. These are correctness prerequisites,
+   not demonstrated causes of the measured performance gap.
+2. **I2FP selection.** Both FFN artifacts contain thirteen integer-to-float conversions, but
+   kudacc uses I2F and nvcc I2FP; `nv_backend.c:969-974` always selects `ct_mio()`. Independently
+   validate signed/unsigned 32-bit RN semantics, boundary values, and GA10B dependency latency
+   before timing the hot loop. A single nvcc delay field is not a latency calibration.
+3. **Fill IMMA wait gaps.** Each emitted IMMA has delay=7 followed by five delay=15 NOPs, providing
+   82 cycles of spacing. IMMA and NOP are also local scheduling boundaries. Preserve the validated
+   dependency spacing while filling gaps with independent work or independent IMMA; only then
+   investigate last-use A/D group coalescing. Do not simply shorten latency. The scheduler's 96
+   is a whole-run eligibility ceiling, not a sliding window.
+4. **Eliminate only predicate-only Boolean masks.** FFN SEL counts are 46 / 2, with twenty-four
+   kudacc instructions materializing 0/~0. `emit_icmp()` always materializes even when a later
+   condition reuses its predicate. Restrict candidates to same-block condition-only consumers
+   with no predicate clobber. Keep masks used by integer arithmetic; do not repeat blanket
+   removal experiments that already failed.
+5. **Specialize full tiles in prefill.** `q4k_gemv.cu:719-746` computes `j/(ns*8)`, `e/ns`, and
+   `e/(ns*16)` on the tensor path. Separate complete SEG tiles from the tail so full-tile divisors
+   become constants, retaining general tail semantics. A pure-value `bcsel` evaluates both sides
+   and cannot isolate fast/slow computation. Of the current c8r's 292 I2F instructions, 272 are
+   in the scalar path skipped by standard block=256; whole-kernel excess overstates hot work.
+6. **Test runtime resource policy independently.** The shared carveout target at `qmd.c:166-175`
+   estimates resident blocks from warp limits without registers or grid. It may reserve more
+   shared capacity than achievable concurrency needs, affecting L1 allocation. Verify actual
+   topology and hardware behavior before testing a register-aware policy; model limits are not
+   measurements.
+
+**Overall sequence:** trustworthy production-path timing and complete machine operand semantics
+-> correctness fixes -> isolated I2FP/predicate/full-tile experiments -> conservative IMMA gap
+filling -> unified allocation of address pairs and IMMA groups -> model/phase-specific launch
+and carveout tuning. Introduce shared machine-instruction metadata incrementally for implicit
+groups, predicates, memory effects, and RAW/WAR/WAW, serving allocation, reordering, and scoreboards.
+Do not rewrite the entire compiler or add more inconsistent binary-level guesses.
+
+Change one variable per experiment, build from matched sources/macros, and freeze artifacts.
+Preserve production fusion and queue behavior; measure decode separately from prefill. Use the
+already calibrated kernel clock for local attribution rather than host-overhead-dominated launch
+loops. Acceptance requires independent numerical references, nondeterminism checks, unchanged
+identities of known opseq failures, dialog/long runs, and contemporaneous alternating A/B
+end-to-end runs without `--prof`. Fewer instructions, registers, or NOPs alone do not justify
+retaining a change. No speedup is promised by this static analysis.
+
+### 8.115 Board A/B of the dependency model and I2FP (2026-12-16)
+
+**Method.** All arms come from identical sources and macros (`KUDACC_TENSOR=1 KUDACC_DIV_SHFL=1`, tensor
+ledger); the baseline arm rebuilt byte-identical to the existing benchmark artifact (`cdc714aa…`). Every
+measurement does a long reset first, re-mounts `/nvme` and `/mnt`, **hot-swaps to
+`/mnt/bin/gpud`**, and reads the cubin md5 back from the board before running. The tok/s rounds reverse arm
+order each round to cancel drift, and never use `--prof`.
+
+| arm | content |
+|---|---|
+| `BASE` | committed backend (= existing benchmark artifact) |
+| `P0` | unified operand decoder `nv_insn_sets` shared by reorder / retimer / scoreboard |
+| `P1` | additive only: IMMA source capacity, IMMA and `.128` destination width, WAW in reordering |
+| `NEW1` | P1 + I2FP |
+
+**The unified operand model is falsified.** `P0` dropped opseq from 88 OK / 5 FAIL to **82 OK / 11 FAIL**,
+the six new failures all in the row family (`q4k_row`, `q4k_row_k512`, `q4k_row_s32`, `q4k_row_s63`,
+`q4k_row_s10`, `q6k_row`, each `B(kudacc) FAILS host reference`). A name-filtered bisect over the row
+kernels reverted one narrowing per variant:
+
+| variant | narrowing reverted | row kernels |
+|---|---|---|
+| `VA` | predicate-source reads for every opcode | 2 OK / 6 FAIL |
+| `VB` | ALU empty operand slots read per form again | 2 OK / 6 FAIL |
+| `VC` | memory/control ops read the generic slots again | **8 OK / 0 FAIL** |
+| `VD` | conservative `dst+1` load destination width | report lost to log rotation |
+
+So **hardware does read the generic slots of memory/control instructions**; the assumption that an empty
+slot encoded as zero is not read does not hold. The predicate, ALU-slot and load-width narrowings did not
+affect the row kernels, but they are unverified narrowings and were dropped too.
+
+**P1 is what lands.** It differs from the baseline in only 884 instruction words (3 and 0 in the two row
+kernels), adds 783 wait bits net while removing 94, and leaves every kernel's declared register count
+unchanged. Verified: opseq 88 OK / 5 FAIL / 7 SKIP with the **identities** of failures and skips identical
+to the baseline (5 FAIL: `idx_scores`, `q4k_gemv3r_rope_an` and `_2560`, `q4q6k_gemv3r_rope_an` and
+`_2560`); dialog six turns, both passes, `text same`.
+
+**Throughput (same harness, three rounds, reset per run; the boot image now carries the new gpud,
+so no manual swap).**
+
+| arm | three rounds (tok/s) | mean | range |
+|---|---|---:|---|
+| nvcc reference (`11bd8314…`) | 97.37 / 97.28 / 97.38 | **97.34** | 97.28–97.38 |
+| `BASE` | 59.72 / 59.55 / 59.55 | 59.61 | 59.55–59.72 |
+| `P1` | 59.71 / 59.65 / 59.60 | 59.65 | 59.60–59.71 |
+| `NEW1` | 60.04 / 60.05 / 60.04 | **60.04** | 60.04–60.05 |
+
+- **nvcc / kudacc = 1.63x**; `BASE` at 59.61 matches the historical delivery figure of 59.55.
+- `P1` versus `BASE` is **+0.08%**, i.e. neutral, as expected from an additive-only change.
+- `NEW1` versus `P1` is **+0.65%**, with the three-round ranges **completely disjoint**
+  (`P1` max 59.71 < `NEW1` min 60.04).
+
+**I2FP verdict corrected.** The neutral/negative readings taken earlier under the old gpud are void; under
+the correct configuration I2FP is a reproducible small gain (**+0.65% over three rounds with disjoint
+ranges**; the two-round hot-swap measurement read +0.96%, the three-round figure is authoritative). The
+encoder reproduces eleven register-source I2FP words from nvcc's artifact bit for bit, and the backend
+emits I2FP for register sources (no barrier, integer pipe; immediate and cbuf sources keep I2F).
+It is **now in the working tree** and was re-gated after the driver swap: opseq 88 OK / 5 FAIL / 7 SKIP
+with the baseline's failure and skip identities, dialog `text same`, board md5 readback `5524316e…`.
+
+**Measurement discipline (the most important lesson of this round): the gpud auto-started after a reset is
+the old build.**
+
+| gpud | size | date | md5 | QMD prints | same nvcc artifact |
+|---|---:|---|---|---|---:|
+| rootfs `/drivers/orin.nano/gpud` (auto-started) | 263,192 | 12-14 | `9b04aa9e…` | ungated, 58 lines in one 32-token run | 71.39 |
+| NFS `/mnt/bin/gpud` | 267,624 | 12-15 | `14abc082…` | gated, 8 lines in the same run | **95.30** |
+
+The old gpud has no QMD print gate, and its serial flood slows every launch; after hot-swapping
+(`killall gpud`, then `/bin/ipcserv /mnt/bin/gpud /dev/gpu`) the same artifact and case went from 71.39 back
+to 95.30. Ruled out along the way: artifact md5, model (`Llama-3.2-1B-Instruct`, 147 tensors, 0.74 GiB), case
+parameters (ctx 512 + 32 tokens and ctx 2048 + 64 tokens read the same), `--ignore-eos`, cold vs warm (three
+runs in one power cycle: 71.75 / 72.06 / 69.83), power mode and throttling (GPUSYS and GPC0 both 1.02 GHz all
+day, CPU 45.4 C, GPU 47.6 C, SOC ~45 C, thermtrip 105 C), and the engine binary (the 12-14 `llm_old` gives
+70.96 on the same artifact, matching the current engine's 71.39). **No throughput measured with the old gpud
+may be compared with the historical data.**
+
+**The boot image itself was updated (2026-12-16).** `/drivers/orin.nano/gpud` was replaced with the
+12-15 build via `debugfs` and the image repacked (OLZ4 container: inflate, patch, `mklz4.py`, verified
+byte-identical on a round trip). Both `INITRAMFS.IMG.LZ4` copies were replaced, the root-level one
+and the `orin/` one (network boot actually serves the root-level file); the previous images are kept
+as backups. After a full reset the board reports `md5sum /drivers/orin.nano/gpud` =
+`14abc082…`, so every reset now brings up the new gpud and the benchmark scripts no longer hot-swap.
+`build_aarch64/drivers/orin.nano/gpud` was updated as well so a future repack does not regress.
+
+**Methodology notes (all hit and fixed this round):**
+
+- A `not found` failure pattern also matches bootloader prints (`MB1 BCT`, `vrmon`); it must be scoped to
+  the steps that actually run a command.
+- The board's model is `/nvme/models/llama.gguf`; the old script's
+  `Llama-3.2-1B-Instruct-Q4_K_M.gguf` does not exist and yields `cannot parse GGUF`.
+- An opseq report trimmed to its last lines loses the FAIL/SKIP list, so **identities** cannot be compared;
+  the full list must be emitted.
+- The serial cache log rotates, so the report window's byte offset must be clamped exactly like the wait
+  loop's, otherwise the whole report comes back empty.
+
+### 8.116 Per-kernel gap attribution by share (2026-12-16, re-measured with the new gpud)
+
+**Method.** One full reset per side, same case (prompt Count, 32 tokens, ctx 512, ignore-eos, no
+`--prof` so the fused path stays on), timed by gpud's own timestamps (`devcmd /dev/gpu prof reset|on`
+-> run -> `prof dump`). **Cost is min time x calls**, never avg/total: the latter folds queueing and
+serial waits into the kernels. Both sides issue 3244 launches over the same 19 kernels (none appears on
+only one side), timestamp errors 0.
+
+| measure | nvcc | kudacc | ratio |
+|---|---:|---:|---:|
+| sum of min x calls | 233.7 ms | 425.1 ms | **1.82x** |
+| batch span (queued ns) | 393.3 ms | 677.4 ms | 1.72x |
+| end-to-end decode | 97.34 tok/s | 59.61 tok/s | 1.63x |
+
+**Concentration: the top kernel is 41.6% of the gap, the top four 73.3%, the top seven 92.1%; the
+remaining twelve kernels together are 7.9%.**
+
+| kernel | calls | nv min us | kd min us | ratio | gap ms | share |
+|---|---:|---:|---:|---:|---:|---:|
+| `q4k_ffn_an` | 512 | 208.9 | 364.5 | 1.75 | 79.7 | **41.6%** |
+| `q4k_gemv3r_rope_an` | 256 | 57.3 | 139.3 | 2.43 | 21.0 | 11.0% |
+| `q4q6k_gemv3r_rope_an` | 224 | 67.6 | 156.7 | 2.32 | 20.0 | 10.4% |
+| `q6k_gemvr` | 288 | 157.7 | 226.3 | 1.44 | 19.8 | 10.3% |
+| `attention_decode_gqa3` | 672 | 9.2 | 28.7 | 3.11 | 13.1 | 6.8% |
+| `q4k_gemvr` | 768 | 37.9 | 54.3 | 1.43 | 12.6 | 6.6% |
+| `q4k_gemvc8r` | 96 | 53.2 | 161.8 | 3.04 | 10.4 | 5.4% |
+| `q4k_gemv2r` | 96 | 25.6 | 74.8 | 2.92 | 4.7 | 2.5% |
+| `q4q6k_gemv3r_rope` | 32 | 62.5 | 152.6 | 2.44 | 2.9 | 1.5% |
+| `q6k_gemvc8r` | 16 | 74.8 | 238.6 | 3.19 | 2.6 | 1.4% |
+| `q6k_rowr` | 41 | 29.7 | 75.8 | 2.55 | 1.9 | 1.0% |
+| other 8 kernels | — | — | — | — | 2.8 | 1.5% |
+
+**Do not pick targets by ratio.** The worst ratios are `q6k_gemvc8r` 3.19x, `attention_decode_gqa3`
+3.11x and `q4k_gemvc8r` 3.04x, yet together they are only 13.6% of the gap; the largest share belongs to
+`q4k_ffn_an` at just 1.75x, carried by call volume (512 calls x 155.6 us of difference).
+
+**`q4k_ffn_an` (41.6%) is a layout problem, not occupancy.** Both sides launch the identical shape
+(grid 8 / block 512 / shared 16960, same engine code) and the board reports
+`gr topology gpc=1 tpc=4 sm_total=8`: eight CTAs on eight SMs, exactly one block per SM, so nvcc's
+headroom to hold two blocks with 60 registers **cannot be used in this shape**. The difference is
+per-block efficiency: kudacc has fewer instructions (1400 vs 1528) but 1.97x the stalls (7405 vs 3762);
+89% of that stall difference comes from 497 back-to-back ALU producer->consumer pairs with a plain
+delay=6 and no scoreboard (nvcc has 5), i.e. eight independent dequant chains interleaved only two ways,
+and 79% of those instructions already sit inside scheduler-movable runs. Bandwidth view: 18.87 MB per
+call gives kudacc 51.8 GB/s against nvcc's 90.3 GB/s with a board ceiling near 97 GB/s — still about half
+the achievable bandwidth, so the latency shadow is uncovered rather than the bytes being too many.
+
+**The second tier is the three rope/gemvr kernels (31.7%).** `q4k_gemv3r_rope_an` and
+`q4q6k_gemv3r_rope_an` are 2.3-2.4x and have a dependency-chain depth of 329 against nvcc's 164, i.e. a
+real ILP deficit rather than pure layout; `q6k_gemvr` is only 1.44x but is called often.
+
+**Where this round's changes sit.** I2FP touches only 3444 conversion instructions (2.3% of the whole
+library) and measured +0.65%; P1 is a correctness fix and throughput-neutral. Neither touches the item
+that carries 41.6% of the gap.
+
+### 8.116 Integer-division expansion and magic-number division (2026-12-16)
+
+**Scale.** For every 32-bit division/modulo whose divisor is not a power of two, `lower_int_div`
+calls `divmod_seq`, which expands into 32 serial iterations of ~8 SASS each (LOP3 bit extract, SHF,
+ISETP.GE, SEL x2, IADD3), i.e. **about 256 instructions per site**. Counting ISETP.GE (one per step,
+a reliable proxy) the delivery artifact has 3787 steps library-wide, about 30296 instructions or
+**20.4%** of all 148628; nvcc has only 704 by the same measure. The worst offenders are exactly the
+kernels that carry the gap: `q4k_gemv3r_rope_an` 137 steps (30% of that kernel),
+`q4q6k_gemv3r_rope_an` 160, `attention_decode_gqa3` 160, `q4q6k_gemv3r_rope` 224. The divisors are
+runtime parameters (`hd`, `cols/2`, `heads`, `G`), so constant folding does not apply.
+
+**Implementation.** Magic-number division: `m = ceil(2^32 / y)` and `q0 = mulhi(x, m)`. Since
+`m >= 2^32/y`, `m < 2^32/y + 1` and `x < 2^32`, `q0` is either `q` or `q + 1`, so **one conditional
+step makes it exact**:
+
+```
+q0 = mulhi(x, m);  r0 = x - q0*y;
+if (r0 >= y) { q0 -= 1; r0 += y; }      /* q0 was one too large: r0 is a wrapped negative */
+```
+
+The magic is cached per **original divisor def** and inserted right after that def (hoisted), so a
+divisor computed outside the loop pays one 32-step sequence and each use site costs ~8 instructions.
+Signed division takes absolute values and reuses the same path, with the sign fix unchanged.
+`umul_high` is emitted by a new `nir_op_umul_high` case: IMAD.WIDE into a scratch pair, then the high
+half moved into the def register.
+
+**Two boundaries need separate handling** (both found by independent verification):
+
+1. `y == 1` is the only divisor whose magic does not fit in 32 bits (`m` wraps to 0); a `m == 0`
+   select covers it.
+2. When `y > 2^31` the wrapped negative remainder can fall below `y`, so the `r0 >= y` test misses
+   it; there `q` is only ever 0 or 1, so a trivial `q = (x >= y)`, `r = x - q*y` path is used.
+
+The corrected algorithm is exact over **501136 (x, y) pairs in the 32-bit domain** (all small divisors,
+both sides of 2^31, and random large values). The first version had the remainder direction backwards
+(`r0 - y`) and no `y > 2^31` path; independent verification showed the correction branch fires on 24.9%
+of inputs with many wrong remainders — opseq missed it because the tested shapes rarely take that branch.
+
+**Measured against the current delivery artifact (I2FP).**
+
+| metric | I2FP | DIV3 | change |
+|---|---:|---:|---:|
+| library instructions | 148628 | **134433** | **-9.6%** |
+| division steps (ISETP.GE) | 3787 | 2509 | -33.7% |
+| total static stall | 789442 | 721043 | -8.7% |
+| `q4k_gemv3r_rope_an` instrs / critical path | 3694 / 155 | 3077 / 126 | -16.7% / -18.7% |
+| `attention_decode_gqa3` instructions | 4409 | 3602 | -18.3% |
+
+Gates: opseq 88 OK / 5 FAIL / 7 SKIP with the baseline's failure and skip identities, dialog
+`text same`, board md5 readback `249fccd2…`. Throughput over three interleaved rounds, reset per run:
+
+| arm | three rounds (tok/s) | mean |
+|---|---|---:|
+| nvcc reference | 97.46 / 97.77 / 97.43 | 97.55 |
+| `I2FP` | 60.16 / 60.17 / 60.16 | 60.16 |
+| `DIV3` | 60.50 / 60.51 / 60.44 | **60.48** |
+
+**DIV3 is +0.53% over I2FP with completely disjoint ranges** (I2FP max 60.17 < DIV3 min 60.44), and the
+gap to nvcc moves from 1.621x to 1.613x.
+
+**Static metrics are again not throughput predictors**: 9.6% fewer instructions and 8.7% less static
+stall bought only +0.53% end to end — the same property as the "4.9x stall difference -> 1.15x
+end-to-end" recorded in 8.105. The gain is positive and reproducible, so it is kept; but do not use
+this instruction/stall reduction to extrapolate the payoff of other count-cutting changes.
+
+### 8.117 IMMA wait-window filling and a dead-instruction sweep: two refutations (2026-12-16)
+
+**Window filling.** The NOP padding after an IMMA carries the 82-cycle result latency in its delay
+field. Replacing a padding NOP with an independent instruction that keeps that delay, and leaving a
+NOP with the instruction's old delay behind, does not move the timeline at all; the payoff can only
+come from a second retime pass, because the moved result is ready early and the NOP left behind can
+then stall for less. Only instructions with no scoreboard involvement, no dependency on anything
+between the slot and their original position, and no access to the IMMA's four-register D window are
+moved, and the window slots are marked unshortenable: the retimer's `lat = 82` branch for IMMA sits
+inside `cls >= 0` while IMMA's class is -1, so that branch is dead code and the cover was only ever
+preserved because window slots were NOPs (class -1, never shortened).
+
+Measured: 166 slots filled across the five hot kernels (`q4k_ffn_an` window NOPs 80→44,
+`q4q6k_gemv3r_rope_an` 85→29, `q6k_gemvr` 45→7), IMMA cover unchanged (min-cover 84, short 0),
+static delay down 0.5%–1.2% (`q4k_ffn_an` 7405→7341, `q4q6k_gemv3r_rope_an` 24946→24842). Gates
+passed: opseq 88 OK / 5 FAIL / 7 SKIP (same identities as the baseline), dialog `text same`.
+
+Throughput, three interleaved rounds, one reset each:
+
+| arm | three rounds tok/s | mean |
+|---|---|---:|
+| `DIV3` | 60.62 / 60.44 / 60.52 | **60.53** |
+| `GAP2` | 58.58 / 58.50 / 58.64 | 58.57 |
+
+**−3.2% with fully disjoint ranges**, while the static delay was lower. Reverted.
+
+**Dead-instruction sweep.** Lowering leaves instructions whose result nobody reads (an address chain
+whose load took the other path, a mask that only ever became a predicate). Deleting pure ALU dead
+instructions before scheduling, under a conservative backward liveness (every register live at the
+end, at every branch, at every barrier and label; any unmodelled opcode makes everything live), takes
+the whole library from 134433 to 130107 instructions (**−3.22%**), `attention_decode_gqa3` 3602→3232
+(−10.3%), and the hot kernels' static delay down a further 0.5%–1.2%.
+
+The gates failed outright: opseq hit `trapped addr=80000000` / `sem timeout` on the first kernel it
+actually runs, `argmax_f32`, and dialog trapped the same way after `silu_mul`. By the model, all three
+instructions deleted from `argmax_f32` are dead (`MOV R4,1` is overwritten by the following ULDC; two
+writes to R7 are overwritten by a later MOV/SEL), so this is not a simple mis-kill: either the liveness
+model (the `s2sets` the scheduler also uses) misses some read, or the index remapping after deletion is
+wrong — neither was pinned down in this investigation. Reverted.
+
+**Lesson.** Both are "static metrics improve, end to end gets worse or breaks", the same property as
+8.116's "9.6% fewer instructions and 8.7% less static stall bought +0.53%". Static instruction counts
+and stall totals neither predict throughput nor argue correctness; only the identity-level opseq and
+dialog comparison can vouch for the latter.
+
+### 8.118 Capping the shared-memory carveout by register occupancy (2026-12-16)
+
+**Problem.** `kuda_qmd_set_smem` sizes the target carveout from `max_warps_per_sm / warps`, i.e. it
+reserves shared memory for the 48 warps (six 256-thread blocks) an SM can host. Registers cap
+residency long before that: GA10B has 65536 32-bit registers per SM, so 88–112 registers per thread
+is only 65536/(regs×32) = 18–23 warps, i.e. two blocks. `q4k_ffn_an` (88 registers, ~17 KB shared)
+therefore got a 132 KB target when 64 KB was all it could use — the extra 68 KB came out of L1.
+
+**Change.** Cap the warp budget by the register limit in `kernel_qmd`:
+
+```c
+uint32_t warps = GA10B_WARPS_PER_SM;
+uint32_t by_regs = k->reg_count ? GA10B_GPRS_PER_SM / (k->reg_count * 32u) : warps;
+if (by_regs < warps) warps = by_regs;
+```
+
+The minimum carveout (the one that fits a single block) is unchanged; only the target drops.
+
+**Measured** (cubin pinned to `DIV3`, only gpud swapped; three interleaved rounds, one reset each):
+
+| arm | three rounds tok/s | mean |
+|---|---|---:|
+| `BASE` (the gpud in the boot image) | 60.63 / 60.53 / 60.49 | 60.55 |
+| `CARVE` (the new gpud over NFS) | 60.65 / 60.86 / 60.68 | **60.73** |
+
+**+0.30% with disjoint ranges** (BASE max 60.63 < CARVE min 60.65). The change is kept in the source;
+the board's boot image still runs the old gpud, so the win only takes effect in normal operation once
+the image is refreshed.
+
+### 8.119 Prefill full-tile specialization (2026-12-16)
+
+**Problem.** `t4_runT` (the batched prefill q4k GEMV) divides by the runtime `ns` in three places per
+tile loop (`j / (ns*8)`, `e / ns`, `e / (ns*16)`), each going through the magic-division sequence. But
+`ns = min(nb - sb0, SEG)` equals the template constant `SEG` on **every** tile but the last, so handing
+the body the literal lets those divisions fold.
+
+**Implementation.** A macro expands the loop body twice (`T4_TILE(SEG)` and `T4_TILE(ns)`). The first
+attempt extracted the body into a `__forceinline__` helper taking the shared arrays as pointers; the
+backend refused to compile it (`vector store to non-float shared array`) — the shared-ness does not
+survive the parameter.
+
+**Effect.** The full-tile copy of `q4k_gemvc8r` drops from 256 ISETPs to 89; the cost is a duplicated
+body, 5339 → 11520 static instructions.
+
+**Measured** (dialog, pass 1, same prompts, two rounds in opposite arm order):
+
+| turn | DIV3 prefill | TILE prefill |
+|---|---:|---:|
+| 0 (ctx 15) | 62 / 62 | 63 / 63 |
+| 1 (ctx 46) | 392 / 392 | 380 / 380 |
+| 2 (ctx 75) | 355 / 355 | 343 / 343 |
+| 3 (ctx 103) | 303 / 303 | 295 / 295 |
+| 4 (ctx 134) | 401 / 401 | 389 / 389 |
+| 5 (ctx 165) | 392 / 392 | 380 / 380 |
+
+**Both orders give identical per-turn deltas**: the five turns with real prefill each save 12 ms
+(**−3.1%**), turn 0 (only 8 new prompt tokens) is unchanged, and both dialog runs report `text same`.
+Decode goes 60.93→60.92 … 59.26→59.18, about **−0.05%** — consistent in sign but inside the ±0.3% A/B
+noise, and the decode path does not execute the kernels that changed. Kept.
+
+### 8.120 Per-kernel gap attribution of the current build and the ffn_an structure (2026-12-16)
+
+**Attribution** (gpud's own timestamps, `min × calls`, current `DIV3` vs nvcc, 32 tokens):
+
+| kernel | calls | nvcc min us | kudacc min us | ratio | share |
+|---|---:|---:|---:|---:|---:|
+| `q4k_ffn_an` | 512 | 208.9 | 360.4 | 1.73 | **42.0%** |
+| `q4k_gemv3r_rope_an` | 256 | 57.3 | 136.2 | 2.38 | 10.9% |
+| `q4q6k_gemv3r_rope_an` | 224 | 67.6 | 153.6 | 2.27 | 10.4% |
+| `q6k_gemvr` | 288 | 157.7 | 224.3 | 1.42 | 10.4% |
+| `q4k_gemvr` | 768 | 37.9 | 54.3 | 1.43 | 6.8% |
+| `attention_decode_gqa3` | 672 | 9.2 | 26.6 | 2.89 | 6.3% |
+| `q4k_gemvc8r` | 96 | 53.2 | 158.7 | 2.98 | 5.5% |
+
+`min×calls` total: nvcc 233.7 ms vs kudacc 418.3 ms (1.790×; end to end it is 1.606×, the difference being
+per-launch fixed overhead).
+
+**ffn_an is not slow because of instruction count or chain length** (largest back-edge loop body in both):
+
+| metric | kudacc | nvcc |
+|---|---:|---:|
+| loop body instructions | 758 | 933 |
+| critical path (instructions) | 71 | 88 |
+| innermost-loop carried cycle | 12 cycles | 250–571 cycles |
+| IMMA | 16 | 16 |
+| BAR inside the loop | 0 | 2 |
+| **stall total inside the loop** | **4388** | **2153** |
+
+The only metric where kudacc is worse is the stall (2.04×). Its composition: NOP padding 80×15 = 1200
+(27%), IADD3 141×5.4 = 762 (17%), IMAD 97×5.4 = 520 (12%), LOP3 156×3.1 = 478 (11%). **The average
+delay per instruction is 5.4 (IADD3/IMAD) against nvcc's 1.6–2.1** — almost every kudacc instruction is
+followed by its consumer, while nvcc's schedule is full of independent work.
+
+Registers are 88–112 against nvcc's 52–80, but the engine launches ffn_an as `launch1d(f, 4096, 512)` =
+8 blocks × 16 warps, so both compilers run 16 warps/SM and the register difference does not change
+residency here.
+
+**Model inference (not measured)**: at 16 warps and 4 schedulers, kudacc's issue capacity is
+16×758/4 = 3032 cycles, below its 4388 stall → **stall-bound**; nvcc's is 16×933/4 = 3732, above 2153 →
+**issue-bound**. The lever is therefore delay density or resident warps, not instruction count: either
+push ffn_an to ≤64 registers (only then does a second 16-warp block fit, 32 warps/SM, capacity 6064 >
+4388), or give the scheduler independent work to fill with — which is exactly the "86.6% of back-to-back
+pairs have no eligible candidate" / register-renaming line that is blocked.
+
+**Methodology correction**: branch offsets are in dwords (`target_instr = instr + 1 + rel/4`). Scripts
+that added `rel` directly misread ffn_an as "a single 148-instruction loop with a 418-cycle carried
+chain"; under the correct decode its two 331-instruction inner loops carry only 12 cycles.
+
+### 8.121 The actual shape of the gap: adjacent-dependency density (2026-12-16)
+
+Instruction count, critical path, carried cycle and occupancy are not where the gap is; **adjacent
+register-dependency density** is. Whole-kernel measure (instruction i+1 reads a register instruction i
+writes):
+
+| kernel | kudacc adjacent RAW | nvcc adjacent RAW |
+|---|---:|---:|
+| `q4k_ffn_an` | 587 / 1400 (41.9%) | 166 / 1528 (10.9%) |
+| `q6k_gemvr` | 714 / 1480 (48.2%) | 189 / 1240 (15.2%) |
+| `q4k_gemvr` | 479 / 1119 (42.8%) | 164 / 1216 (13.5%) |
+| `q4k_gemv3r_rope_an` | 1308 / 3077 (42.5%) | 538 / 3208 (16.8%) |
+
+**Producer-to-first-consumer distance** is clearer (`q4k_ffn_an`): kudacc has 587 producers at distance
+1, 109 at 2, 113 at 3; nvcc has 166 / 155 / 109 / 125 / 80 / 72 — kudacc piles up at distance 1 (62%),
+nvcc spreads over 1–6 (21%). The library-wide delay field agrees: 55% of kudacc's instructions carry
+delay 6 (an adjacent consumer) against 60% of nvcc's at delay 1–2.
+
+**It is not a difference in work**: inside `q4k_ffn_an`'s loop kudacc has 238 IADD3 + IMAD against
+nvcc's 245; kudacc's loop body is 758 instructions with a 71-instruction critical path against nvcc's
+933 and 88. **The same address arithmetic, serialized by kudacc and interleaved by nvcc.**
+
+A representative chain (`q4k_ffn_an`, one SSBO byte address): `IMAD R19=R15*R13 → IADD3 R20=R19+R18 →
+IMAD R19=R20*4 → IMAD R20=R22*16 → IADD3 R21=R19+R20 → LOP3 R20=R21&0xFC → IMAD.WIDE` — six
+instructions, ~32 cycles of latency, reusing R19–R21 throughout. Address arithmetic accounts for
+228 of the 831 adjacent pairs (IMAD→IADD3 86, SHF→LOP3 62, IADD3→IMAD 53, IADD3→LOP3 27), followed by
+PRMT→PRMT 40 (quantization packing).
+
+**Why the scheduler cannot spread them**: `nv_schedule_runs` uses a 6-instruction penalty window for
+non-load producers, so it should push consumers away; but a candidate must not conflict with *any*
+unplaced instruction of lower index, and the address chains reuse the same R19–R21, so anything
+inserted in between collides on WAR/WAW and the consumer has to follow its producer. The schedulable
+runs themselves are not the limit (kudacc median 5 / p90 37, nvcc median 2 / p90 11 — kudacc's runs are
+the longer ones).
+
+**Tension with an existing conclusion**: "spending registers to break WAR" measured inert on ffn_an and
+was reverted. This round's data says the direction is right, but either that experiment did not reduce
+reuse inside the hot loop, or the occupancy it cost cancelled the gain — before redoing it, quantify how
+much adjacent RAW drops if the address-chain temporaries stop being reused.
+
+### 8.122 Quantifying it: how far non-reused address temporaries would move adjacent RAW (2026-12-16, static only)
+
+**Method.** Take every schedulable run of the shipped cubin (class≥0, no branch and no label, the same
+definition `nv_schedule_runs` uses), re-run the same greedy + penalty scheduler changing only the
+conflict model, then apply a shorten-only retime (same shape as `nv_retime_straight`) and measure
+adjacent RAW and the stall total:
+
+- `full`: RAW + WAR + WAW (today)
+- `addr`: WAR/WAW dropped **only on the registers that feed a memory address** (i.e. assume they are
+  renamed and no longer reused)
+- `none`: WAR/WAW dropped entirely (the unlimited-register upper bound)
+
+**Fidelity.** The `full` re-simulation lands at 545 adjacent pairs on `q4k_ffn_an` (shipped 587, stall
+−3.0%) — this model lacks the real scheduler's three extra constraints (LSU address spacing 8, predicate
+spacing 4 slots, scoreboard replay), so it is slightly optimistic.
+
+| kernel | shipped adjacent RAW | `addr` | `none` | stall `addr` | stall `none` |
+|---|---:|---:|---:|---:|---:|
+| `q4k_ffn_an` | 587 (41.9%) | 479 (−18%) | 453 (−23%) | **−8.0%** | −9.5% |
+| `q6k_gemvr` | 714 (48.2%) | 596 (−17%) | 575 (−19%) | **−8.3%** | −9.7% |
+| `q4k_gemvr` | 479 (42.8%) | 414 (−14%) | 374 (−22%) | −6.7% | −9.4% |
+| `q4k_gemv3r_rope_an` | 1308 (42.5%) | 1224 (−6%) | 1171 (−10%) | −5.1% | −7.4% |
+| `q4q6k_gemv3r_rope_an` | 2059 (45.3%) | 1824 (−11%) | 1763 (−14%) | −6.7% | −8.3% |
+| `attention_decode_gqa3` | 1436 (39.9%) | 1330 (−7%) | 1320 (−8%) | −4.2% | −4.7% |
+| `q4k_gemvc8r` | 2847 (53.3%) | 2694 (−5%) | 2636 (−7%) | −1.9% | −2.5% |
+
+**Conclusion.** The address temporaries account for 55%–80% of what is achievable, but **the ceiling
+itself is only 2%–10% of the stall**: even with unlimited registers the adjacent-RAW floor is 32%–50%
+against nvcc's 11%–17%. Most of the "42% vs 11%" gap in 8.121 **is real RAW chains, and renaming cannot
+close it**.
+
+Scaled by share: `q4k_ffn_an` is 42% of the gap, stall −8.0% → an end-to-end ceiling of about **3%**.
+This line is not worth redoing on the expectation that it removes false dependencies; and "hoisting the
+address chains that feed the loads ahead of the loads" was already measured neutral (maxLDGrun 2→16,
+static stall 7030→6717, throughput 52.63/48.65 vs 52.67/48.69).
+
+**What is left is in lowering**: one SSBO byte address takes six serial instructions
+(IMAD→IADD3→IMAD→IMAD→IADD3→LOP3); nvcc emits a similar amount of the same arithmetic but interleaves
+it. What has to come down is "serial steps per address" and "is there independent work between those
+steps", not register reuse.
+
+### 8.123 Can those six be compressed: the missing LEA encoder (2026-12-16, static only)
+
+**What the six actually are** (immediates are 32 bits wide — `alu_src1_imm` writes bits[32:64], which
+earlier scripts misread as 8 bits):
+
+```
+650 IMAD      R19 = R15 * R13          register x register, LEA cannot fold
+651 IADD3     R20 = R19 + R18
+652 IMAD      R19 = R20 * 2304         2304 = 9x256, not a power of two, LEA cannot fold
+653 IMAD      R20 = R22 * 16           16 = 2^4  <- foldable
+654 IADD3     R21 = R19 + R20                     <- merges with 653
+655 LOP3      R20 = R21 & 0xFFFFFFFC   alignment mask
+656 IMAD.WIDE R70:R71 = R20 * c[bank] + (R4 << 2)  64-bit address
+657 IADD3     R20 = R21 + 128          high-half carry
+```
+
+**GA10B's LEA (opcode 0x011) does `(a << k) + b` in one instruction**: destination bits[16:24], src0
+bits[24:32], src1 bits[32:40], src2 bits[64:72], form bits[9:12], shift amount bits[72:76]. nvcc emits
+**3352 of them library-wide (2.92% of its 114696 instructions)**, forms 5: 2281 (**taking the base
+straight from the constant bank**), 1: 770, 4: 249, 6: 52; **kudacc emits none** — the equivalent chains
+are expanded into two instructions.
+
+**The foldable pairs in kudacc** (producer shift/multiplier is a power of two, the consumer is an IADD3
+that reads it, and nothing else reads that destination before the next write): **2831 pairs library-wide
+(2.11%)**, 2739 of them `IMAD(a×2^k) → IADD3` and 92 `SHF → IADD3`. The powers of two: 4 ×1100, 16 ×844,
+8 ×431, 256 ×119, 32 ×117, 2 ×93, 512 ×29, 128 ×5. **What cannot fold**: 1778 `IMAD → IADD3` pairs whose
+multiplier is a register (form 1), and non-power-of-two strides such as ×2304.
+
+**Static effect** (replace each foldable pair with a real LEA word, optionally re-schedule; adjacent RAW
+and the stall after retiming):
+
+| kernel | instructions | adjacency in place | stall in place | adjacency fold+resched | stall fold+resched |
+|---|---:|---:|---:|---:|---:|
+| `q4k_ffn_an` | 1400→1351 | 587→538 (−8.3%) | 5267→4986 (−5.3%) | 494 (−15.8%) | 4839 (−8.1%) |
+| `q6k_gemvr` | 1480→1449 | 714→683 (−4.3%) | 5912→5726 (−3.1%) | 639 (−10.5%) | 5572 (−5.8%) |
+| `q4k_gemvr` | 1119→1089 | 479→448 (−6.5%) | 4220→4049 (−4.1%) | 422 (−11.9%) | 3886 (−7.9%) |
+| `q4k_gemv3r_rope_an` | 3077→3007 | 1308→1234 (−5.7%) | 11423→10995 (−3.7%) | 1161 (−11.2%) | 10644 (−6.8%) |
+| `attention_decode_gqa3` | 3602→3549 | 1436→1383 (−3.7%) | 13118→12802 (−2.4%) | 1290 (−10.2%) | 12468 (−5.0%) |
+| `q4k_gemvc8r` | 5339→5139 | 2847→2647 (−7.0%) | 22976→21776 (−5.2%) | 2608 (−8.4%) | 21654 (−5.8%) |
+
+**Conclusion.** Those six compress to five (653+654 become one LEA); library-wide it is 2.1% fewer
+instructions, 4%–8% less adjacent RAW (8%–16% with a re-schedule) and 2.4%–5.3% less stall. This is the
+**only lowering change found so far that lowers both the instruction count and the adjacent RAW** — the
+"unlimited registers" ceiling in 8.122 is stall −7.4%…−9.7%, and LEA alone reaches about half of it
+while shortening *real* chains, which makes it complementary to renaming (which removes false ones).
+
+**A second difference from the same source**: 2281 of nvcc's LEAs take the base from the constant bank,
+i.e. the buffer base comes from `c[bank][off]`; kudacc keeps the base in a GPR and feeds it through
+every address chain — which both costs registers and puts the base on the dependency chain.
+
+### 8.124 Adding the LEA encoder and folding IMAD+IADD3: encoder lands, the fold is refuted (2026-12-16)
+
+**Encoding** (confirmed with nvdisasm and bit-exact against 24 nvcc reference words)
+
+- `LEA Rd, Ra, Rb, shift` = `(Ra << shift) + Rb`, 9-bit opcode `0x011`.
+- Destination bits[16:24], src0 bits[24:32], src1 bits[32:40], src2 bits[64:72], form bits[9:12].
+- **The shift is bits[75:80)** (5 bits) — it overlaps src2's negate modifier on other ALU forms, so it
+  must be written after `encode_alu`; src2 is always RZ (nvcc only fills it on the `.HI.X` variant).
+- **Bit 80 selects the `.HI` variant**: a plain `LEA` is always 0, `LEA.HI` always 1. Form 4
+  (immediate src1) is mixed with `.HI` on this opcode and nvcc emits both, so the fold only takes
+  form 1.
+- The predicate fields (source bits[87:90], destination bits[81:84]) vary across nvcc's own LEAs
+  (source 0/1/2/3/7, destination 0/1/3/7), so they are not part of the encoding contract; the test
+  masks them and requires every other bit to match.
+
+Landed: `nv_lea` in `nv_sass.c`, `s2class` classifying `0x011` as an ALU op, decode/disasm/execute in
+the host emulator, and `tests/test_lea.c` (24 reference words, 0 failures).
+
+**Three real bugs the fold attempts exposed**
+
+1. The producer's destination sits in the consumer's **src1** in most cases (3860) rather than src0
+   (793) — the first version left the LEA's src1 pointing at a deleted register.
+2. **Bit 80**: patching the IADD3 word in place carried the `.HI` selector across; the LEA is now
+   built from scratch with `nv_lea`.
+3. **The consumer's slot that reads the intermediate can carry a modifier** (31 cases, a negate in
+   the src1 shape) — the merged instruction has nowhere to put it; guarding it removed the trap.
+
+**The liveness predicate** cannot use `s2sets` either: it reads a BCLEAR's barrier index and an
+ULDC's constant-bank source as register definitions/uses. It was replaced by a per-instruction
+predicate (`lea_touch`, including the IMMA windows and SHFL's delta), and the backward scan has to
+walk past readers to find a write that dominates them.
+
+**Result: the fold fails the gates and has been removed.** The best version folded 3677 pairs and
+scored opseq **77 OK / 16 FAIL / 7 SKIP** — 11 new failures on top of the 5 existing ones (`gqa2`
+in three shapes, `q4v_actual`, `q4k_ffn_an` and six c8r variants); dialog `text same`. Statically the
+fold itself is correct: all 3752 folds were checked operand by operand — operands, modifier bits,
+guard, predicate source, shift, src2 and bit 80 all as expected, 0 discrepancies — and its static
+effect is `q4k_ffn_an` adjacent RAW −7.2%, stall −4.2%. The failure is neither the encoding nor the
+construction, and has not been located.
+
+**Kept**: the `nv_lea` encoder, the `s2class` entry, the emulator support and `test_lea.c`. The fold
+pass and `lea_touch` are deleted; a rebuild reproduces the pre-fold baseline md5.
+
+### 8.125 Orin Nano: compact parameters and SASS scheduling in production (2026-12-18)
+
+**Llama performance baseline: compact318** (see §8.126 for the Qwen fix). All runs used the same GA10B boot, inference executable and NVMe `llama.gguf`, with profiling off.
+The arguments were `--gen /nvme/models/llama.gguf --prompt Count --ctx 2048 --temp 0 --tokens 1000 --ignore-eos`;
+only `--cubin` changed. A = safe228, B = compact318, N = nvcc. Each cell shows **decode ms / tok/s** in run order.
+
+| Batch | Run 1 | Run 2 | Run 3 | Run 4 | Run 5 |
+|---|---|---|---|---|---|
+| 1 | A 11080 / 90.16 | B 10955 / 91.19 | N 10743 / 92.99 | B 11056 / 90.36 | A 11083 / 90.14 |
+| 2 | B 11066 / 90.28 | A 11074 / 90.21 | N 10744 / 92.98 | A 11079 / 90.17 | B 10952 / 91.22 |
+
+| Build | Runs | Mean prefill ms | Mean decode ms | Mean tok/s | Raw cubin MD5 (unpadded) |
+|---|---:|---:|---:|---:|---|
+| safe228 | 4 | 171 | 11079 | 90.1700 | `a90ad67398207be56537cf1afbca7a36` |
+| compact318 | 4 | 170 | 11007.25 | 90.7625 | `669f56eea0ba9ffee97cd1276a082c1b` |
+| nvcc | 2 | 140.5 | 10743.5 | 92.9850 | `210480756aea753cc0e0aff9219629ff` |
+
+B averaged 90.775 and 90.750 tok/s in the two batches, above A's 90.150 and 90.190 respectively.
+Overall B gained **0.66%** and saved 71.75 ms per 1000 tokens. It reached **97.61%** of nvcc throughput,
+with 263.75 ms still to close. B's four runs clustered near 90.3 and 91.2 tok/s; the peak is not sustained
+throughput. The comparison measures the combined change, not the contribution of each optimization.
+
+- **Addressing and issue:** `IMAD.WIDE.U32` already reads the full 64-bit CB0 addend. Adding the high word again
+  breaks addresses above 4 GiB. Drop that addition and use six cycles only for matching, adjacent `LDG.E`
+  consumers of the same address. Keep 13 for stores and atomics. Moving independent shifts preserves the wait.
+- **Predicates and control flow:** Remove dead masks using control-flow liveness, keep predicates in P0/P2 for
+  `SEL` in 101 regions and relocate branches after compaction. Independent `FSETP`s issue at cycles 0 and 6;
+  the first `SEL` issues no earlier than cycle 19, preserving the 13-cycle predicate dependency.
+- **Launch parameters:** 72 kernels use `param_base=0x40` and 288-byte CB0. Relocate 3404 wide multiply-adds
+  and 22 `MOV`s in linked pointer order, leaving `0x118..0x11f` zero. The 11 kernels needing NULL bindings
+  keep base zero and all slots in a 640-byte bank.
+- **Static vs measured:** With the fixed Tensor input (MD5 `b7576b0fed4feec42a2cb09fea585ee7`), the 83 kernels
+  went from 113865 to 107536 instructions and from 612677 to 570928 summed delay cycles (−6.81%).
+  This static count does not measure throughput.
+
+**Correctness and artifact identity:** Host emulation matched live-out registers and P0 bit for bit across
+206848 inputs in 101 regions, with 48 additional guard cases. Full board opseq: **97 OK / 7 FAIL / 28 SKIP**.
+All 125 diagnostics matched the baseline, including seven existing failures. The three vocabulary kernels
+matched bit for bit and six dialog turns reported `text same`. All ten runs had 11 prompt tokens, 1000 generated
+tokens and `finish=length`, with 4250 identical output bytes (SHA-256
+`ff87d6da59bb7158529f30aabe49af3441b10d70e6c4124bab158286bb78a37e`). All `83×4 + 83×4 + 87×2 = 838`
+loaded kernel `.text` lengths and FNV-1a hashes matched the corresponding host ELF sections.
+
+**Reproduction:** `make -C projects/kudacc check-ops` passed all 39 coverage checks and kcaps. Its default
+build validates 63 NV kernels. To reproduce the table, separately compile the fixed Tensor input above with
+`kudacc-nv`. The 83-kernel rebuild was 1796320 bytes, byte-identical to the board-tested cubin. Host tests
+also covered the `control-flow`, `imma` and `ssbo` targets of `Makefile.host`.
+
+### 8.126 Orin Nano: Qwen3-4B NULL pointer fix (2026-12-18)
+
+compact318 produced 1000 consecutive `!` characters on Qwen3-4B. The frontend uses `u_null_mask` for pointer tests,
+but the NV backend always read zero. Qwen normalizes Q/K before rotation, so the fused QKV kernel must skip rotation
+when `cs=NULL`. Without a frequency table, `rope_qk` must skip division. Neither correction alone matched nvcc in a
+16-token test; applying both did. **qmask319** reconstructs the mask from full 64-bit addresses in linked slot order,
+without changing the engine or disabling fusion. Pointer tests reserve one SSBO slot, allowing 15 pointers instead of 16.
+
+Same boot, profiling off, `--prompt Count --ctx 2048 --temp 0 --tokens 1000 --ignore-eos`. Only the cubin changed, in run order:
+
+| Qwen3-4B | prefill ms | decode ms | tok/s |
+|---|---:|---:|---:|
+| nvcc | 221 | 36747 | 27.19 |
+| qmask319 | 315 | 40015 | 24.97 |
+| qmask319 | 316 | 39704 | 25.16 |
+| nvcc | 222 | 36771 | 27.17 |
+
+All four outputs matched byte for byte: 4260 bytes, SHA-256 `69f1052bcce73cd4e133f652b3f1c831d23d823201efcfb28b361bae745de97c`.
+Mean throughput was **25.065 vs 27.180 tok/s (92.22%)**. One Llama-3.2-1B run per backend also matched on all 4250 bytes
+with non-NULL `cs` (91.27 vs 92.93 tok/s).
+
+The fixed Tensor input from §8.125 reproduced the board-tested 1797984-byte cubin (MD5 `137070e49b200d26285b070394f6090e`).
+Only the 11 kernels with pointer tests changed `.text`. All eight host cases in `make -C projects/kudacc test-nv-null`
+passed; the previous backend failed with both pointers NULL. A separate graph replay fix preserves the launch state and NULL
+bindings. All 11 passed host graph template tests; the board runs used the original batch driver, not the new graph code.
+
+### 8.127 Orin Nano: Gemma-4-E4B-It output and loading (2026-12-18)
+
+**Incorrect output.** The first sampled mismatch between qmask319 and nvcc was layer 0 GELU, not its gate input.
+For `abs(x) >= 9.010914f`, `tanhf` must select 1 before restoring the sign. The old `SEL` put the immediate in
+`src0`, which cannot encode it, selecting the magnitude in R0 instead. **tanh320** swaps the operands and inverts
+the predicate: `SEL R1, R1, 0x3f800000, !P0`. The host saturation test failed before the fix and now passes.
+All 66 sampled tensor fingerprints from the first prefill batch on the board matched nvcc. With the fixed Tensor
+input from §8.125, only seven instructions across three of 83 kernels changed: `gelu`, `gelu_mul` and
+`attention_decode_gqa_sc`. The cubin is 1797984 bytes, MD5 `4b731e9dfd033eab8cb5f7a5c624956a`.
+
+**Repeated loads.** The per-layer token embedding (PLE) in `gemma-4-E4B-it-Q4_K_M.gguf` occupies 1848 MiB.
+The engine now reads just the requested 7392-byte Q5_K rows, uploads them in one batch and uses the same GPU
+dequantizer. With only this change, one load of the main embedding took 457.885 seconds from `read ok` to
+`dev ok` before inference resumed unaided. The log did not isolate the slow call. The engine now reserves the
+360 MiB Q4_K device buffer first, then reads, repacks and uploads 4096 rows at a time. Host staging for this
+table fell from 720 to 11.25 MiB. All bytes matched a full-table repack. Device residency is 665 tensors, 2.83 GiB.
+
+Same boot, same executable (MD5 `c8f098ce0a9195fd0fae2ffc878a1935`) and flags from §8.126, profiling off. Only the
+cubin changed. Embedding time is the serial interval from `load token_embd.weight` to `dev ok token_embd.weight`,
+not part of decode.
+
+| Gemma-4-E4B-It | Embedding ms | Prefill ms | Decode ms | tok/s |
+|---|---:|---:|---:|---:|
+| nvcc | 661 | 411 | 58136 | 17.18 |
+| tanh320 | 660 | 522 | 85193 | 11.73 |
+| tanh320 | 658 | 522 | 85307 | 11.71 |
+| nvcc | 658 | 410 | 58148 | 17.18 |
+
+All four runs used 10 prompt tokens and generated 1000 tokens. All 3938 bytes matched, SHA-256 `a249b4cbc9855495d4c75f30f5426308c43730ac5fdce5c6553e5f284c2fb1a3`.
+Mean throughput was **11.72 vs 17.18 tok/s (68.22%)**. Both backends repeated end markers after the natural end of
+the reply because `--ignore-eos` forces generation to continue.
+
+<a id="orin-kudacc-nvcc"></a>
+
+### 8.128 Orin Nano: kudacc vs nvcc on three models (2026-12-18)
+
+All runs used the executable from §8.127 with profiling off and `--prompt Count --ctx 2048 --temp 0 --tokens 1000 --ignore-eos`.
+Only the cubin changed within each model: A = nvcc (87 kernels), B = kudacc tanh320 (83 kernels). Llama and Qwen
+ran once per backend in AB order. Gemma uses the four ABBA runs from §8.127. Throughput is `999 / decode seconds`,
+excluding loading and prefill. Repeated measurements use the arithmetic mean of the per-run rates.
+
+| Model | Order | kudacc tok/s | nvcc tok/s | Relative to nvcc | Matching output bytes |
+|---|---|---:|---:|---:|---:|
+| Llama-3.2-1B-Instruct | AB | 91.25 | 92.79 | 98.34% | 4250 |
+| Qwen3-4B-Instruct-2507 | AB | 25.02 | 27.18 | 92.05% | 4260 |
+| Gemma-4-E4B-It | ABBA | 11.72 | 17.18 | 68.22% | 3938 |
+
+All eight runs reported `finish=length`. After removing interleaved GPU driver messages, the generated text matched
+nvcc byte for byte for each model. Gemma had the largest throughput gap, averaging 27.108 seconds more decode time per run.
+
+Only Gemma uses the tiled upload. The first Qwen run paused for 141.847 seconds between `read ok` and `dev ok`
+for the main embedding, then resumed unaided. This was before inference and outside the throughput measurement;
+the log does not establish a compiler cause. Both Llama runs reserved and released 215470080 contiguous bytes of
+physical memory before startup.
+
+<a id="orin-kudacc-decode-abba"></a>
+
+### 8.129 Orin Nano: Gemma and Qwen decode after kernel optimization (2026-12-19)
+
+**What changed.** Gemma's large attention heads use aligned vector loads and accumulate eight value rows at a time.
+Qwen uses a four-head GQA path for head dimension 128. Both models reuse inputs in the 2560-column fused RMSNorm
+kernels. The packed Q4_K path reads activations once per warp and packs them with shuffles. The GA10B backend
+batches independent loads and exponentials and encodes shuffle distances directly, including distance 3.
+`q4k_gemvr` now uses 64 instead of 80 registers per thread and 33920 instead of 35072 bytes of shared memory per block.
+
+**Protocol.** Unlike §8.128, **A = optimized kudacc** and **B = the fixed nvcc reference**. For each model, run
+A → B → B → A on the same board with the §8.127 executable (MD5 `c8f098ce0a9195fd0fae2ffc878a1935`),
+`pipeline=1`, `prof=0` and `--prompt Count --ctx 2048 --temp 0 --tokens 1000 --ignore-eos`. Only the cubin changes.
+This compares two deployed images, not two compilers rebuilding the same optimized source. Llama was not rerun.
+
+| Image | Kernels | Bytes | MD5 |
+|---|---:|---:|---|
+| A · kudacc (`KUDACC_DIV_SHFL=1 KUDACC_TENSOR=1`) | 83 | 1826912 | `56588020d35d2092bf7f61cbf16386f1` |
+| B · nvcc | 87 | 2098848 | `210480756aea753cc0e0aff9219629ff` |
+
+**Rebuild A.** With `projects` at `eb02e1a6` and `hardwares` at `dbda0781`, run from the repository root:
+
+```sh
+make -C projects/kudacc ewokos="$PWD" bin/kudacc bin/kudacc-nv
+KUDACC_DIV_SHFL=1 KUDACC_TENSOR=1 projects/kudacc/bin/kudacc -cubin \
+  --expect projects/kuda/scripts/ops_all.tensor.kernels \
+  -o orin-abba.cubin projects/kuda/scripts/ops_all.cu
+```
+
+Pass the rebuilt image to `llm` with `--cubin <board-path>/orin-abba.cubin`. For B, use the fixed reference
+identified by MD5 above, not the repository's prebuilt `ops.cubin`. The standalone A image matched the NV payload
+of the Tensor dual-GPU build byte for byte. Compared with tanh320 (§8.128), 75 of 83 kernels retained the same
+code size and fingerprint. The eight changes were four GQA, two fused RMSNorm and two packed Q4_K kernels.
+The ledger still flags five kernels for numerical differences; matching text does not prove parity for every operator.
+
+Prefill produces the first token. Pool the remaining 999 tokens per run across the two runs for each image:
+`tok/s = 1998000 / (decode_ms_1 + decode_ms_2)`. The gain is `100 × (sum_B_ms / sum_A_ms − 1)` using decode
+only, not rounded per-run rates. Inference time below is prefill plus decode, excluding startup and model loading.
+
+**Gemma-4-E4B-It** (`gemma-4-E4B-it-Q4_K_M.gguf`, 10 prompt tokens). Decode reached **17.93 vs 17.19 tok/s
+(+4.33%)**. Mean prefill was slower (485.5 vs 410.5 ms), but mean inference time fell from 58537 to 56199.5 ms.
+
+| Run | Image | Prefill ms | Decode ms | Displayed tok/s |
+|---|---|---:|---:|---:|
+| 1 | A · kudacc | 485 | 55687 | 17.94 |
+| 2 | B · nvcc | 410 | 58130 | 17.19 |
+| 3 | B · nvcc | 411 | 58123 | 17.19 |
+| 4 | A · kudacc | 486 | 55741 | 17.92 |
+
+All four runs produced identical text after removing interleaved driver messages: 3938 bytes,
+SHA-256 `a249b4cbc9855495d4c75f30f5426308c43730ac5fdce5c6553e5f284c2fb1a3`.
+
+**Qwen3-4B-Instruct-2507** (`qwen.gguf`, 9 prompt tokens). Decode reached **27.55 vs 27.18 tok/s (+1.34%)**.
+Mean prefill was slower (310.5 vs 221 ms), but mean inference time fell from 36972.5 to 36575 ms.
+
+| Run | Image | Prefill ms | Decode ms | Displayed tok/s |
+|---|---|---:|---:|---:|
+| 1 | A · kudacc | 310 | 36262 | 27.55 |
+| 2 | B · nvcc | 221 | 36757 | 27.18 |
+| 3 | B · nvcc | 221 | 36746 | 27.19 |
+| 4 | A · kudacc | 311 | 36267 | 27.55 |
+
+All four runs produced identical text after removing interleaved driver messages: 4260 bytes,
+SHA-256 `69f1052bcce73cd4e133f652b3f1c831d23d823201efcfb28b361bae745de97c`.
+In run 3 the last loader message was `read ok token_embd.weight` at both 20 and 350 seconds. Loading resumed
+without intervention before prefill. The pause is outside both timing windows and the run is included.
+
+All eight runs ended with `finish=length`. For each model, even the slower kudacc decode beat the faster nvcc decode.
+
+<a id="orin-kudacc-prefill"></a>
+
+### 8.130 Orin Nano: multi-column prefill for Gemma and Qwen (2026-12-19)
+
+**Keep the kernel changes and the original backend timing.** Against a fresh run of the §8.129 kudacc image,
+Gemma-4-E4B-It cut 128-token prefill time by **13.20%** and Qwen3-4B-Instruct-2507 by **17.15%**.
+These times were still 32.78% and 47.73% longer than the fixed nvcc image, respectively.
+
+For repacked Q4_K and Q6_K weights, the 2-, 3-, 6-, 7- and 8-column kernels read 256 activations per warp
+once, then reduce and pack them in registers with shuffles. The int32 quantization and floating-point summation
+order are unchanged. Q6_K uses a shared table base with fixed column offsets. For eight-column Q4_K, shared
+memory per block fell from 35072 to 33920 bytes; for Q6_K it fell from 41536 to 37184. Only these 10 kernels changed
+machine code between B and P; the other 73 were unchanged.
+
+| Image | Kernels | Bytes | MD5 |
+|---|---:|---:|---|
+| P · selected kernel changes | 83 | 1533152 | `3ea5401d426446eca5ce4a3e154fcef3` |
+| B · §8.129 kudacc | 83 | 1826912 | `56588020d35d2092bf7f61cbf16386f1` |
+| N · fixed nvcc | 87 | 2098848 | `210480756aea753cc0e0aff9219629ff` |
+| X · P with shorter IMMA waits (rejected) | 83 | 1511648 | `27d5cffc369a660e94e41fa021d1a16e` |
+
+To reproduce P, start from §8.129's `projects` (`eb02e1a6`, including its GQA and Tensor kernel ledger) and
+`hardwares` (`dbda0781`). Apply only the multi-column changes to `q4k_gemv.cu` and `q6k_gemv.cu` and build
+as in §8.129. Both the isolated cubin build and the NV payload in the dual-GPU container matched the board
+image byte for byte. N was not rebuilt with the new kernels.
+
+**Synthetic 128-token prompt: X → P → B → N → N → B → P → X per model.** The same executable ran
+`llm --bench <model> --cubin <image> --ctx 2048 --pp 128 --tg 16` with token IDs 100 through 227.
+Only `pp128` counts here, excluding loading and the subsequent 15 decode steps. Throughput is
+`128000 / mean_prefill_ms`. These runs are separate from the short prompts below.
+
+| Model | Image | Prefill ms | Mean ms | Prefill tok/s |
+|---|---|---:|---:|---:|
+| Gemma | P | 2941.4 / 2942.7 | 2942.05 | 43.51 |
+| Gemma | B | 3390.5 / 3388.1 | 3389.30 | 37.77 |
+| Gemma | N | 2215.9 / 2215.6 | 2215.75 | 57.77 |
+| Gemma | X | 2975.7 / 2976.0 | 2975.85 | 43.01 |
+| Qwen | P | 2129.2 / 2127.9 | 2128.55 | 60.13 |
+| Qwen | B | 2570.0 / 2568.6 | 2569.30 | 49.82 |
+| Qwen | N | 1441.5 / 1440.2 | 1440.85 | 88.84 |
+| Qwen | X | 2159.8 / 2156.8 | 2158.30 | 59.31 |
+
+X and P have identical kernel sources. Only X shortens waits for GA10B multi-column integer matrix
+multiply-accumulate (IMMA) instructions. Despite fewer NOPs, X was slower in both orders on both models,
+raising mean latency by 1.15% and 1.40%, respectively.
+
+**Short prompt (Count): P → B → N → N → B → P per model.** The runs used the same `llm` (MD5 `c8f098ce0a9195fd0fae2ffc878a1935`),
+`pipeline=1`, `prof=0` and `--prompt Count --ctx 2048 --temp 0 --tokens 1000 --ignore-eos`.
+Gemma had 10 prompt tokens and Qwen had 9. Pairs are in run order and exclude loading. Prefill produces
+the first generated token, so pooled decode throughput is `1998000 / (decode_ms_1 + decode_ms_2)`.
+
+| Model | Image | Prefill ms | Mean ms | Decode ms | Decode tok/s |
+|---|---|---:|---:|---:|---:|
+| Gemma | P | 459 / 458 | 458.5 | 55704 / 55846 | 17.91 |
+| Gemma | B | 485 / 485 | 485.0 | 55735 / 55750 | 17.92 |
+| Gemma | N | 411 / 413 | 412.0 | 58360 / 58244 | 17.13 |
+| Qwen | P | 282 / 282 | 282.0 | 36275 / 36283 | 27.54 |
+| Qwen | B | 310 / 310 | 310.0 | 36257 / 36257 | 27.55 |
+| Qwen | N | 221 / 221 | 221.0 | 36767 / 36765 | 27.17 |
+
+P cut short-prompt prefill latency by **5.46% and 9.03%** versus B but still took 46.5 and 61 ms longer than N.
+Decode throughput was about 0.06% below B on both models and **4.53% and 1.34%** above N, respectively.
+Throughput comparisons use unrounded rates.
+
+All 12 runs ended with `finish=length`. After removing driver messages, all six outputs for each model
+matched §8.129 byte for byte:
+
+- Gemma: 3938 bytes, SHA-256 `a249b4cbc9855495d4c75f30f5426308c43730ac5fdce5c6553e5f284c2fb1a3`.
+- Qwen: 4260 bytes, SHA-256 `69f1052bcce73cd4e133f652b3f1c831d23d823201efcfb28b361bae745de97c`.
+
+**Scope of correctness checks.** On the host, 20203 outputs across 80 launches matched the previous templates
+bit for bit, and 90 scalar fallback cases passed. On the board, P and N matched bit for bit in all 26 targeted
+`opseq` cases (0 failures, 0 skips). P's six-turn Llama dialog reported `text same`. This was not the full
+operator suite and does not resolve the known numerical differences in §8.129.
+
+<a id="orin-kudacc-final-opt"></a>
+
+### 8.131 Orin Nano: trace gating, Gemma attention and decode warp cap (2026-12-19)
+
+**Changes.**
+1. `llm` printed `llm: launch #N ...` for the first 20 launches to the 115200-baud serial
+   console. That stalled prefill by roughly 80 ms (about 900 UART bytes). It is now gated behind
+   `LLM_TRACE=1` and off by default.
+2. Gemma 4's `hd=256` attention now uses the block-per-head vectorized path when `plen <= 64` and
+   keeps the existing large-hd path for longer contexts; the block-per-head output accumulation
+   is unrolled by eight while preserving the sequential FP add order. On the 16-token Gemma
+   profile (`devcmd /dev/gpu prof`) `attention_decode_gqa` dropped from 56371/18432 us
+   (total/min over 1050 calls) to 45576/10240 us. At 256 tokens old/new decode was 19.90/19.86
+   tok/s, so long-context throughput is unchanged.
+3. Decode GEMV launches use `gemv_warp_cap=512` (multi-x prefill keeps 256). Same-executable A/B
+   on Gemma 16 tokens: `KUDA_GEMV_WARPS=256` 19.42 tok/s vs 512 20.25 tok/s (+4.3%); Llama and
+   Qwen were unchanged (93.5/93.7 and 29.26/29.25 tok/s). The experimental F32 `gemv` load
+   unroll gave no gain and was reverted.
+4. `ga10b_client_mem.c` asks `SYS_GET_SYS_INFO` with the legacy 504-byte size first (falling back
+   to the full call). This covers `sys_dma` only; it does not make arbitrary kernel/libc pairs compatible.
+
+**Build from source.** Start at the root of a clean checkout of the parent revision for this section
+(`projects` `c3343100`, `hardwares` `9470118a`). Use Arm GNU Toolchain 15.3.Rel2 without reusing
+objects from another board or SDK. Both builds below use the same cubin. Select it explicitly with
+`--cubin` rather than using the default image on the rootfs.
+
+```sh
+git submodule update --init projects hardwares
+R=$PWD
+make -C projects/kudacc ewokos="$R" bin/kudacc bin/kudacc-nv
+KUDACC_DIV_SHFL=1 KUDACC_TENSOR=1 projects/kudacc/bin/kudacc -cubin \
+  --expect projects/kuda/scripts/ops_all.tensor.kernels \
+  -o ops_final3.cubin projects/kuda/scripts/ops_all.cu
+```
+
+**Current mainline** (cross-compiled, not mixed with the old board OS): upstream `be4c377e3` moved
+fields in `vsyscall_info_t`. Update the kernel, libc and userland together. The executable at
+`system/build_aarch64/orin.nano/rootfs/bin/llm` has a different hash from the old-board measurements.
+
+```sh
+make -j6 -C hardwares/nvidia/orin.nano/system ewokos="$R" basic_sys
+make -C projects/llm ewokos="$R" HW=orin.nano ARCH=aarch64
+```
+
+**Reproduce final3 on the original board OS** (requires full Git history). The measured SDK used the
+system interfaces from `679d335ac`, `vfs_write` from `391415ada` and a 16-core cap. Reconstruct it in
+a temporary directory without changing the checkout. Use only the resulting `llm` and the cubin above
+on the original test OS; do not install this historical SDK over a mainline system.
+
+```sh
+O=$(mktemp -d)
+mkdir "$O/projects" "$O/hardwares"
+git archive 679d335ac kernel system | tar -xf - -C "$O"
+git archive 391415ada system/basic/libc/libewoksys/ewoksys/src/vfs.c | tar -xf - -C "$O"
+git -C projects archive c3343100 make.inc kuda llm | tar -xf - -C "$O/projects"
+git -C hardwares archive 9470118a nvidia/orin.nano | tar -xf - -C "$O/hardwares"
+make -j6 -C "$O/hardwares/nvidia/orin.nano/system" ewokos="$O" \
+  CC='aarch64-none-elf-gcc -DMAX_CORE_NUM=16' basic_sys
+make -C "$O/projects/llm" ewokos="$O" HW=orin.nano ARCH=aarch64
+md5 "$O/system/build_aarch64/orin.nano/rootfs/bin/llm" ops_final3.cubin
+```
+
+**Measured old-board artifacts (rebuilds match byte for byte).** `llm` MD5 `c788efa24448a974d44f00f7bf2f8442` (733472 B);
+kudacc cubin `ops_final3.cubin` MD5 `e437d237598623ea0e32bc01b91d2f6a` (1538912 B, 83 kernels).
+Run: `llm --gen <model.gguf> --cubin ops_final3.cubin --prompt Count --ctx 2048 --temp 0
+--tokens 1000 --ignore-eos`.
+
+| Model | Prompt tok | Prefill ms | Decode ms | Decode tok/s | Output bytes / SHA-256 |
+|---|---:|---:|---:|---:|---|
+| Llama-3.2-1B | 11 | 129 | 10888 | **91.75** | 4250 / `ff87d6da...78a37e` |
+| Qwen3-4B | 9 | 204 | 36252 | **27.56** | 4260 / `69f1052b...5de97c` |
+| Gemma-4-E4B | 10 | 467 | 53708 | **18.60** | 3938 / `a249b4cb...2fb1a3` |
+
+All three output hashes exactly match §8.125/§8.130. Against the §8.129/§8.130 P baseline these
+runs are 91.75 vs 90.76 (Llama), 27.56 vs 27.54 (Qwen) and 18.60 vs 17.91 (Gemma) tok/s; short
+prefill is also lower (Llama 129 vs 170 ms, Qwen 204 vs 282 ms).
+
+**Verification.** This revision passed `test`, `test-nv-null`, `test-coverage` (36/36) and `test-kcaps`.
+The dual-GPU build passed loader checks for 83 NV and 60 Adreno kernels; the Adreno image matched
+§8.130 byte for byte. KUDA host tests under ASan/UBSan passed 46 API and 185 graph checks. RISC-V
+linking was not tested. Board `opseq` with the final cubin: **88 OK, 5 known tolerance FAIL, 7 SKIP**.
+Long-context 256-token Gemma A/B: old 19.90 vs final 19.86 tok/s; 1000-token Gemma output hash
+matches the reference byte for byte.
+
+<a id="orin-kudacc-three-final"></a>
+
+### 8.132 Orin Nano: three-model kudacc / nvcc comparisons and final3 single-run baseline (2026-12-19)
+
+**Existing same-executable comparisons: 1000 tokens from `Count`.** Each row pairs two images from the same
+experiment. The delta is `(kudacc throughput / nvcc throughput − 1) × 100%`. For all three models, the generated
+text matched the corresponding nvcc output byte for byte.
+
+| Model | kudacc build and source | kudacc decode tok/s | nvcc decode tok/s | vs nvcc | kudacc / nvcc prefill tok/s (128 tokens) |
+|---|---|---:|---:|---:|---:|
+| Llama-3.2-1B-Instruct | [tanh320 · §8.128](#orin-kudacc-nvcc) | 91.25 | 92.79 | −1.66% | — |
+| Qwen3-4B-Instruct-2507 | [P · §8.130](#orin-kudacc-prefill) | 27.54 | 27.17 | +1.34% | 60.13 / 88.84 |
+| Gemma-4-E4B-It | [P · §8.130](#orin-kudacc-prefill) | 17.91 | 17.13 | +4.53% | 43.51 / 57.77 |
+
+Llama used one pair. Qwen and Gemma pooled decode time over two runs per image, with deltas calculated before
+rounding throughput. Both decoded faster with kudacc but had slower 128-token prefill. A dash means no paired
+measurement. **These are not final3 deltas**: §8.131 changed the executable, so the older nvcc results cannot
+serve as the denominator for final3.
+
+**Single-run baseline.** These values come from the three §8.131 kudacc logs (05:28–05:31), not averages from
+a new interleaved test. All three `Count` runs ended with `finish=length`. Code sizes and FNV fingerprints
+matched K for all 83 loaded kernels. Prefill produced the first token, leaving 999 decode steps. The total
+is prefill plus decode and excludes model loading.
+
+| Model | Prompt tok | Prefill ms | Decode ms | Total ms | Decode tok/s |
+|---|---:|---:|---:|---:|---:|
+| Llama-3.2-1B-Instruct | 11 | 129 | 10888 | 11017 | 91.75 |
+| Qwen3-4B-Instruct-2507 | 9 | 204 | 36252 | 36456 | 27.56 |
+| Gemma-4-E4B-It | 10 | 467 | 53708 | 54175 | 18.60 |
+
+| 1000-token output | Bytes | SHA-256 |
+|---|---:|---|
+| Llama | 4250 | `ff87d6da59bb7158529f30aabe49af3441b10d70e6c4124bab158286bb78a37e` |
+| Qwen | 4260 | `69f1052bcce73cd4e133f652b3f1c831d23d823201efcfb28b361bae745de97c` |
+| Gemma | 3938 | `a249b4cbc9855495d4c75f30f5426308c43730ac5fdce5c6553e5f284c2fb1a3` |
+
+**Interleaved comparison method (measurements pending).** Use the §8.131 executable for both images and switch
+only the cubin. N is the fixed nvcc reference, not a rebuild of K's updated kernels. This compares two images,
+not the compiler back ends in isolation. The older §8.130 executable is not the baseline here.
+
+| Artifact (board path) | Kernels | Bytes | MD5 |
+|---|---:|---:|---|
+| `/mnt/bin/llm_final` | — | 733472 | `c788efa24448a974d44f00f7bf2f8442` |
+| K · kudacc `/mnt/kudacc/ab87dec17/final3.cubin` | 83 | 1538912 | `e437d237598623ea0e32bc01b91d2f6a` |
+| N · nvcc `/mnt/kudacc/ops_AB_NVNOW1217.cubin` | 87 | 2098848 | `210480756aea753cc0e0aff9219629ff` |
+
+Replace `<model>` with `llama.gguf`, `qwen.gguf` or `gemma-4-E4B-it-Q4_K_M.gguf` and `<image>` with the full path
+above. Run generation first, then prefill separately. For each test and model, run **K → N → N → K** with
+`pipeline=1 prof=0` and launch tracing off. Leave `KUDA_GEMV_WARPS` unset: it overrides both decode
+and multi-column prefill, so even a value of 512 differs from the 512/256 defaults.
+
+```sh
+/mnt/bin/llm_final --gen /nvme/models/<model> --cubin <image> --prompt Count --ctx 2048 --temp 0 --tokens 1000 --ignore-eos
+/mnt/bin/llm_final --bench /nvme/models/<model> --cubin <image> --ctx 2048 --pp 128 --tg 16
+```
+
+### 8.133 Orin Nano: Gemma/Qwen decode fusion and SM-balanced launch geometry (2026-12-19)
+
+**Goal.** Push the three-model decode path closer to the 102.4 GB/s HBM roofline without changing
+greedy outputs. All changes are on the resident decode path; prefill kernels are untouched except
+where they share launch helpers.
+
+**Landed changes.**
+
+- **Qwen K=2560 single-pass AN tables.** `q4k_gemv3r_rope_an_2560` and
+  `q4q6k_gemv3r_rope_an_2560` specialize the super-block segment to `SEG=10` (K=2560 is exactly 10
+  super-blocks), removing the second outer table build/barrier pass previously caused by `SEG=8`.
+- **Dedicated Q6 split-K kernel.** `q6k_gemvrs` implements grid.y=2 split-K for packed Q6_K
+  (`groups` 144..256, i.e. the N=2560 down projections of Gemma/Qwen). The shared partial reduction
+  lives only in this kernel; `t6_run_at_an` is a clean helper used by the fused AN and Q4/Q6 mixed
+  kernels. Keeping split code out of the AN kernels restores their register/occupancy class (the
+  inlined version regressed Llama's `q4q6k_gemv3r_rope_an` by ~0.19 ms/token).
+- **512-thread RMS+residual+scale+norms.** `rms_add` and `rms_add_scale_norm` get an unrolled
+  5-element-per-thread, 512-thread path for `cols=2560` (and a scalar fallback for other
+  multiples of 4). The old 64-thread specialized path is removed; the kernel was single-block on
+  one SM during single-token decode and took ~27 us per call.
+- **Fused per-head RMS sim + rope.** New `rms_rope_qk` kernel fuses query/key per-head RMS norm and
+  NeoX rope in one launch for Qwen (`qk_norm`, including optional freq scaling) and Gemma (q and k
+  producer heads; block sized to the pair count: 256 for hd512, 128 for hd256, 64 for hd128).
+- **Fused Gemma GELU FFN and PLE GELU.** `q4k_ffn_an_2560` selects GELU when `eps < 0`, so Gemma's
+  dense gate/up + silu-mul/FFN norm path runs with the fused AN kernel; `gemv_f32_gelu` fuses Gemma's
+  `inp_gate` F32 GEMV with the PLE GELU-multiply epilogue. F32 `gemv` decode launches use 128-thread
+  blocks capped at 384 warps.
+- **Launch geometry.** FFN AN uses 160 warps / block 320 for `ffg` 576..1024 (Qwen 608, Gemma 640)
+  and the previous 192/256 sizing otherwise; Q4-only QKV AN caps at 192 warps; Gemma attention uses
+  512-thread block-per-head for hd256/512 short contexts (large-hd path retained for plen > 64 after
+  long-context A/B showed the block-per-head path was slower at 1000 tokens). `q6k_rowr` now
+  parallelizes over all K outputs (K threads, block 64) instead of one thread per super-block.
+
+**Decode speed (1000 tokens, prompt Count, ctx2048, temp 0, no profile).**
+
+| Model | Old (§8.132/final3) | New (final4) | Delta | Output SHA-256 |
+|---|---:|---:|---:|---|
+| Llama-3.2-1B | 10888 ms / 91.75 tok/s | **10841 ms / 92.15 tok/s** | +0.4% | 4250 / `ff87d6da...78a37e` |
+| Qwen3-4B | 36252 ms / 27.56 tok/s | **35247 ms / 28.34 tok/s** | +2.8% | 4260 / `69f1052b...5de97c` |
+| Gemma-4-E4B | 53708 ms / 18.60 tok/s | **48430 ms / 20.63 tok/s** | **+10.9%** | 3938 / `a249b4cb...2fb1a3` |
+
+Short-context (32 tokens, ctx512) repeats: Llama ~95.6 tok/s, Qwen ~31.5 tok/s, Gemma ~22.4 tok/s.
+All three 1000-token outputs match the reference SHA-256 exactly (decoded text bytes excluding the
+CLI timing line); Gemma and Qwen long hashes were rechecked after the final cubin rebuild.
+
+**Artifacts.** `llm` MD5 `cefecde118f1a16ef31b7b63dda4ef52` (733696 B); cubin
+`ops_final4.cubin` MD5 `90a6b56bfe0b89430663d2b3a643705f` (1607368 B; `q6k_gemvrs`,
+`rms_rope_qk`, `gemv_f32_gelu` added to the kernel ledger). Board `opseq_pool1218` against the nvcc
+reference: **97 OK / 7 FAIL / 28 SKIP** with the same seven known identities (`idx_scores`, four AN
+fp-residual cases, `gqa3_llama`, `gqa3_llama_w8`); host `test`, `test-nv-null`, `test-coverage`
+39/39 and `test-kcaps` all pass.
+
+**Rejected/rolled back experiments.** Per-layer F32/Gemma tuning knobs left no benefit; Gemma
+block-per-head for all long contexts was 17.9 tok/s vs 20.6 (reverted); splitting the hd256
+attention output into two position groups was slower (19.0 tok/s) and was reverted to the
+single-group vectorized loop; reducing Q6 split to Llama's groups=128 shape regressed Llama and was
+narrowed to groups>=144; q4k_gemv block 640 was slower than 512/320.
+
+### 8.134 Orin Nano: GQA3 occupancy and long-context attention output split (2026-12-19)
+
+**Changes.** `attention_decode_gqa3` now allocates 10240 floats of shared memory on NV (40 KB,
+keeping the QC target at 8192 so the Adreno shader still compiles), letting Qwen hd128/G4 launch
+19 warps (608 threads) per KV head instead of 15; Llama hd64 keeps its previous 16-warp cap.
+Gemma hd256 uses 768-thread attention blocks (24 warps), and the large-context hd path splits
+the output accumulation into contiguous position chunks (one per `blockDim/hd` group) with full
+8-way `gqa_v8` unrolls and a shared partial merge. All three 1000-token reference hashes still
+match.
+
+**Long-context decode (1000 tokens, Count, ctx2048, temp 0).**
+
+| Model | final3 | final4 | final5 | vs final3 | SHA-256 |
+|---|---:|---:|---:|---:|---|
+| Llama-3.2-1B | 91.75 tok/s | 92.15 | 91.4–92.2 | ~same | `ff87d6da...` |
+| Qwen3-4B | 27.56 tok/s | 28.34 | **29.40 tok/s** | +6.7% | `69f1052b...` |
+| Gemma-4-E4B | 18.60 tok/s | 20.63 | **21.00 tok/s** | +12.9% | `a249b4cb...` |
+
+Short-context 32-token decode remains Llama ~95.6, Qwen ~31.4, Gemma ~22.4 tok/s.
+
+**Artifacts.** `llm_final5` MD5 `05be7e73ba28cbcf191307146b6a5d5a` (733696 B);
+`ops_final5.cubin` MD5 `674dc0f8492ff35ea2e1c41c11820b75` (1624264 B). Board
+`opseq_pool1218`: **97 OK / 7 FAIL / 28 SKIP** with the same seven identities; host `test`,
+`test-nv-null`, `test-coverage` 39/39 and `test-kcaps` all pass.
+
+### 8.135 Orin Nano: remove redundant Gemma FFN input norm (2026-12-19)
+
+Gemma's fused FFN branch (`g4_an`) computed the FFN input norm via
+`k_rms_add_scale_norm` and then passed it to `q4k_ffn_an_2560`, whose `an_build`
+already rebuilt the norm from the residual (`bx2`) and `ffn_norm`. The branch now
+uses `k_rms_add` for the post-attention residual only; both the post-FFN residual
+and the layer-end norm remain unchanged. Short decode is 1382 ms / 32 tokens
+(22.43 tok/s), long 1000-token Gemma is 47560 ms (21.00 tok/s), and the
+1000-token SHA-256 `a249b4cb...2fb1a3` still matches. `llm_final6` MD5
+`4d91e2b5465fefa4c79873f06ede1962` (733696 B) replaces `llm_final5`; cubin
+`ops_final5.cubin` is unchanged. Board opseq remains 97 OK / 7 FAIL / 28 SKIP;
+host `test`, `test-nv-null`, `test-coverage` 39/39 and `test-kcaps` pass.
+
+<a id="orin-kudacc-final86-nvcc"></a>
+
+### 8.136 Orin Nano: final 86-kernel artifacts and nvcc comparison (2026-12-19)
+
+The final build uses `llm_final6` with the incoming-phi liveness fix, direct raw Q6 weight-address
+binding and first-segment writes, and single-warp Q4 FFN/QKV table construction. These gains do not
+come from reduced quantization precision or reordered accumulation. The production image has
+86 kernels: only `attention_decode_gqa2w` was added to the validated 85-kernel combination;
+existing kernel code, constants and resource declarations are unchanged.
+
+**Artifact identities.**
+
+| Artifact | Size (B) | Kernels | MD5 |
+|---|---:|---:|---|
+| `llm_final6` (measured in this run) | 733648 | — | `4d91e2b5465fefa4c79873f06ede1962` |
+| Final kudacc `v.cubin` | 1643784 | 86 | `443e29ee00e2420f5143636c35c099c6` |
+| Historical fixed nvcc `ops_AB_NVNOW1217.cubin` (T) | 2098848 | 87 | `210480756aea753cc0e0aff9219629ff` |
+| nvcc rebuilt from the final operators, `t.cubin` (t) | 2168992 | 90 | `baaa077bd12cf10a8e645eb386a72c22` |
+
+The new nvcc image uses CUDA 13.5.37 and
+`nvcc -arch=sm_87 -cubin --resource-usage -o ops.cubin scripts/ops_all.cu`.
+Its source is the frozen final-operator snapshot, with all 86 kudacc entry points plus
+`q4k_gemvc8r2`, `tf32rate_gemm`, `tiled_gemm` and `wmma_gemm`.
+The old and new nvcc images are different artifacts: T's timings must not be reused as t's timings.
+Entry-point sets and target preprocessing still differ, so this compares complete production images,
+not a compiler-only gap between identical kernel paths.
+
+**Final three-model paired comparison (v versus the new nvcc t).** Each model completed both
+`vttv` and `tvvt`: four runs per image, 24 runs overall. All runs use Count, ctx2048, temp 0,
+1000 tokens, `--ignore-eos`, the same `llm_final6`, and `pipeline=1 prof=0`, without `llm --prof`.
+The first token comes from prefill, leaving 999 decode steps. Throughput is
+`3996000 / total decode milliseconds across four runs`; gain is
+`100 × (nvcc total milliseconds / kudacc total milliseconds − 1)`, not an average of rounded rates.
+
+| Model | kudacc mean decode (ms) | nvcc mean decode (ms) | kudacc (tok/s) | nvcc (tok/s) | kudacc vs nvcc |
+|---|---:|---:|---:|---:|---:|
+| Llama-3.2-1B | 10704.25 | 10274.25 | **93.327** | **97.233** | **−4.017%** |
+| Qwen3-4B | 33743.75 | 33814.00 | **29.605** | **29.544** | **+0.208%** |
+| Gemma-4-E4B | 47216.00 | 46967.75 | **21.158** | **21.270** | **−0.526%** |
+
+Llama and Gemma do not yet beat this new reference. Qwen is slightly faster in both groups, but
+0.208% is an observed difference in this run, not a statistical-significance claim. The retained
+“Llama leads by 0.238%” result below applies only to historical T, not the rebuilt t.
+
+**Raw interleaved runs (decode ms, in execution order).**
+
+| Model | Order | Four timings | Group gain |
+|---|---|---|---:|
+| Llama | `vttv` | 10703, 10275, 10273, 10704 | −4.013% |
+| Llama | `tvvt` | 10271, 10706, 10704, 10278 | −4.021% |
+| Qwen | `vttv` | 33750, 33806, 33816, 33738 | +0.199% |
+| Qwen | `tvvt` | 33801, 33744, 33743, 33833 | +0.218% |
+| Gemma | `vttv` | 47179, 46976, 46973, 47194 | −0.449% |
+| Gemma | `tvvt` | 46973, 47300, 47191, 46949 | −0.602% |
+
+The same runs' short-prompt prefill means follow. These are not 128-token prefill benchmarks and
+must not be pooled with the pp128 results in §8.130.
+
+| Model | Prompt tokens | kudacc prefill (ms) | nvcc prefill (ms) |
+|---|---:|---:|---:|
+| Llama | 11 | 78.50 | 66.25 |
+| Qwen | 9 | 227.25 | 194.75 |
+| Gemma | 10 | 354.50 | 313.25 |
+
+All 24 runs passed application/image MD5 checks, loaded-kernel text-length/FNV verification,
+pre/post GPU-idle checks and client release checks. Both images' texts match the fixed references
+byte for byte. No historical T data or incomplete failed quartet enters this table.
+
+| Model | Text bytes | SHA-256 |
+|---|---:|---|
+| Llama | 4250 | `ff87d6da59bb7158529f30aabe49af3441b10d70e6c4124bab158286bb78a37e` |
+| Qwen | 4260 | `69f1052bcce73cd4e133f652b3f1c831d23d823201efcfb28b361bae745de97c` |
+| Gemma | 3938 | `a249b4cbc9855495d4c75f30f5426308c43730ac5fdce5c6553e5f284c2fb1a3` |
+
+**Historical fixed-nvcc comparison and final-image single-run regressions (excluded above).**
+
+| Model | Final kudacc (tok/s) | Historical fixed nvcc T (tok/s) | vs T | Validation scope |
+|---|---:|---:|---:|---|
+| Llama-3.2-1B | **93.323** | 93.101 | **+0.238%** | Two complete forward/reverse quartets, 4 runs per image |
+| Qwen3-4B | 29.61 | — | — | Single final-image regression: 33743 ms, matching text; no valid T comparison |
+| Gemma-4-E4B | 21.18 | — | — | Single final-image regression: 47164 ms, matching text; no valid T comparison |
+
+Raw Llama decode milliseconds: `vTTv = 10702, 10728, 10735, 10712`;
+`TvvT = 10725, 10703, 10702, 10733`. The groups lead by 0.229% / 0.248%,
+with a pooled saving of 25.526 µs per step. The Qwen/Gemma single-run regressions are not pooled
+with these quartets or paired with the older-application numbers in §8.132.
+
+**The old T Qwen attempt is invalid.** `llm_final6` budgets 10240 floats (40 KB) of scratch and
+selects 19 warps for hd128/G4, whereas T's `attention_decode_gqa3` declares only 8192 floats
+(32 KB). The kernel condition `W * G * (hd + 3) + 3 <= GQA3_SMEM` fails, taking the scalar
+fallback; generated text diverged and the runner hit its 230-second total timeout. The board later
+finished naturally and released the GPU, but its 5039-byte text differs from the 4260-byte reference.
+This run is excluded, and its incomplete quartet is not spliced into other groups. The new nvcc GQA3/GQA2
+allocations are verified as 40960/44352 B, matching the final application contract. The abnormal
+slowdown must not be reported as a kudacc gain.
+
+**Correctness scope.** The 85-kernel optimized combination passed 94 targeted numerical cases.
+The final 86-kernel image passed six-turn dialog text equality and all three 1000-token reference
+texts byte for byte; loaded kernel text lengths/FNV fingerprints match the artifact identities.
+This does not erase known failures in historical whole-operator suites. The new nvcc image passed
+the three-model end-to-end validation above; its full numerical operator suite was not rerun.
+
+<a id="orin-kudacc-full-rebuild"></a>
+
+### 8.137 Orin Nano: Full-rebuild checkpoint and decode / MTP K=3 limits (2026-12-19)
+
+**These artifacts are independent of §8.136 and the unclean checkpoint.** The compiler, entire operator aggregation TU, LLM
+GGUF/tokenizer/engine/CLI, KUDA core/BSP and remote GPU client were rebuilt from frozen sources;
+no single-kernel patch image is used. The reference is sbsa CUDA 13.5.37 in an aarch64 environment.
+Userspace retains the SDK matching the running legacy board; the kernel, libc and gpud were not
+upgraded. The GPU client must use that SDK's complete `ewoksys` headers rather than mixing in the
+new mainline `sys_klock_stats` declaration.
+
+| Artifact | Bytes | Kernels | MD5 |
+|---|---:|---:|---|
+| Clean fully rebuilt `llm` | 742288 | — | `e50227c1750efacaa72634c1a29bd82c` |
+| Clean kudacc `kudacc.cubin` | 1621456 | 88 | `99a285a51c9bad6af607f18c65b05f96` |
+| Clean same-source nvcc `nvcc.cubin` | 2229728 | 92 | `ffc6b9c37789da24a61d3c3c8fed6f7b` |
+
+Artifacts, frozen sources/SDK, build logs and per-kernel text size/FNV/SHA-256 manifests are under
+`<artifacts-dir>/final1219-clean/` and `/mnt/kudacc/final1219-clean/` on the board. Repository artifacts are synchronized as
+`projects/kuda/cubin/ops.cubin` (nvcc), `ops.fatbin` (nvcc, 2774664 B, MD5
+`6ab4a7fe285d6f49c522e6c03c4f7659`) and `ops.orin.cubin` (kudacc). The default remains nvcc.
+Tests select explicit files, not directory resolution or the old `ops.kfatbin`. Raw runs keep their
+own artifact identities; previous candidate scores are not reused. The full aggregation exposed an FFN call to `T4_PACK_WARP` after
+an earlier include had undefined it. Calling `T4_PACK_WARP_STRIDE(..., 32)` directly preserves the
+wrapper's default table layout and mathematical path.
+
+**Reproduce the full rebuild.** Extract this checkpoint's source/SDK archive to `R` and use Arm GNU
+Toolchain 15.3.Rel2. Run in a new directory without copying old `.o` files from the working tree.
+The header copy below is confined to this temporary snapshot and does not change mainline APIs.
+
+```sh
+R=/path/to/frozen-source-sdk
+mkdir -p "$R/images"
+cp "$R/system/build_aarch64/orin.nano/include/ewoksys/sys.h" "$R/system/basic/libc/libewoksys/ewoksys/include/ewoksys/sys.h"
+make -j6 -C "$R/projects/kudacc" ewokos="$R" bin/kudacc bin/kudacc-nv
+KUDACC_TENSOR=1 KUDACC_DIV_SHFL=1 "$R/projects/kudacc/bin/kudacc" -cubin --expect "$R/projects/kuda/scripts/ops_all.tensor.kernels" -o "$R/images/kudacc.cubin" "$R/projects/kuda/scripts/ops_all.cu"
+make -C "$R/hardwares/nvidia/orin.nano/system/libs/ga10b" ewokos="$R" HW=orin.nano ARCH=aarch64 "$R/system/build_aarch64/orin.nano/lib/libga10br.a"
+make -C "$R/projects/llm" ewokos="$R" HW=orin.nano ARCH=aarch64
+```
+
+nvcc compiles the same frozen TU with `-arch=sm_87 -cubin --resource-usage`; `-fatbin` is rebuilt
+separately.
+
+**Protocol.** Count, ctx2048, temperature 0, 1000 tokens, `--ignore-eos`, the same rebuilt `llm` on
+both sides. Each model runs `knnk` and `nkkn`, four runs per image. Cold-reset before each model,
+remount NVMe/NFS, warm up with nvcc then kudacc for 32 tokens each (excluded from formal data),
+check no GPU clients before/after, keep `pipeline=1 prof=0`, omit `--prof` and do
+not set `LLM_PHASE`, `LLM_TRACE` or `KUDA_GEMV_WARPS`. Throughput is
+`3996000 / summed decode milliseconds`, not the average of rounded tok/s. Application/image MD5,
+every loaded kernel's text/FNV, natural completion and the full output SHA-256 must pass.
+
+**Clean formal decode comparison.** Four runs per image; all 24 generations finish naturally.
+Every loaded kernel fingerprint and all three 1000-token output SHA-256 values pass. This compares
+complete production images whose entry sets and target preprocessing still differ, not a pure
+compiler difference with identical kernel paths.
+
+| Model | kudacc mean decode (ms) | nvcc mean decode (ms) | kudacc (tok/s) | nvcc (tok/s) | kudacc vs nvcc |
+|---|---:|---:|---:|---:|---:|
+| Llama-3.2-1B | 10477.25 | 10070.00 | **95.349** | **99.206** | **−3.887%** |
+| Qwen3-4B | 33886.25 | 33829.00 | **29.481** | **29.531** | **−0.169%** |
+| Gemma-4-E4B | 47887.50 | 46430.00 | **20.861** | **21.516** | **−3.044%** |
+
+| Model | `knnk` decode ms | `nkkn` decode ms | kudacc / nvcc short-prompt mean prefill (ms) |
+|---|---|---|---|
+| Llama | 10603, 10068, 10074, 10398 | 10067, 10503, 10405, 10071 | 74.25 / 64.25 |
+| Qwen | 33880, 33826, 33830, 33891 | 33831, 33876, 33898, 33829 | 198.00 / 194.00 |
+| Gemma | 47878, 46425, 46431, 47895 | 46417, 47886, 47891, 46447 | 323.00 / 284.50 |
+
+Qwen's four nvcc prefill times are 169, 269, 169, 169 ms; the mean retains that variation rather
+than excluding a single outlier. These are short Count prompts, not pp128. The 0.169% difference
+is an observation, not a statistical-significance claim. None of these artifacts beats the new
+nvcc in this run. The earlier 88-kernel Gemma candidate's 21.486 vs 21.343 tok/s belongs to different
+app/image artifacts and does not replace this full-rebuild result.
+
+**MTP is not a generic three-token verification switch.** There is no CLI `--mtp` flag. Native MTP
+is requested with `export LLM_SPEC=mtp`; drafting requires a qwen35 model with an MTP block.
+These Llama-3.2-1B, Qwen3-4B and Gemma-4-E4B models have no such block. The CLI explicitly prints
+`llm: LLM_SPEC=mtp: the model has no MTP block` and continues with ordinary decode.
+`LLM_SPEC_K` supports one/two drafts only; 3 falls back to 1. Three-token verification means two
+drafts and must not be called K=3. An environment setting without nonzero `spec draft`/`accepted`
+statistics is not evidence of MTP throughput or acceleration.
+
+**Board configuration checks are complete.** Both images were run with `LLM_SPEC=mtp`,
+`LLM_SPEC_K=3`, `LLM_SPEC_FORCE=0`, once per model for 1000 tokens, nvcc then kudacc: six runs.
+Every run prints “the model has no MTP block”, has zero drafts/accepts and matches the ordinary
+decode output SHA-256. Valid MTP throughput and acceleration are therefore **N/A**. These logged
+fallback times are not MTP benchmarks and are not compared against the formal four-run means to
+claim an MTP speedup.
+
+| Model | Actual behavior after requesting MTP | kudacc / nvcc fallback decode (ms) | Drafts / accepts |
+|---|---|---|---|
+| Llama | Ordinary decode; MTP inactive | 10415 / 10080 | 0 / 0 |
+| Qwen | Ordinary decode; MTP inactive | 33883 / 33814 | 0 / 0 |
+| Gemma | Ordinary decode; MTP inactive | 47951 / 46409 | 0 / 0 |
+
+**Six-turn dialog checks are complete.** Each model/image runs six turns in ordinary/lookup passes,
+12 turn records each. All six checks report `text same`; maximum prompt lengths are 390 for Llama,
+388 for Qwen and 387 for Gemma, covering contexts beyond 257 tokens. Drafts/accepts remain zero;
+this does not establish speculative-path activation. Equality is between two passes within each
+image, not a cross-image dialog-output comparison. All 30 1000-token generations (24 formal decode
+plus six MTP requests) match the fixed reference outputs.
+
+**Remnants exposed by the full rebuild and removed.** The unclean checkpoint's app/kudacc/nvcc MD5s
+were `6b36ce231090b3a6a3adfcb1539ff6db` / `a0345c95436d9c279bab522fceb487a9` /
+`980f1f6035fafacfc5af0f10f4bb574b`. Its complete Llama/Qwen groups passed, but cold-boot Gemma
+prefill failed at `rms_add` (`trapped addr=80000000`, `sem timeout`), so no performance is counted.
+The unused 64-thread/40-element RMS specializations raised static resource declarations to 168 GPR
+for `rms_add` and 184 for `rms_add_scale_norm`: 512 threads require 86016/94208 registers, beyond
+65536 per SM. Removing those specializations preserves the actual 512-thread calculations and
+reduction order; the clean kernels use 56/64 GPR and 28672/32768 registers at 512 threads, both legal.
+
+After s17 removes a redundant mask, the old mask-only `pair_byte_rows` matcher missed the address
+pattern, reducing eight paired/unrolled STGs to four. The matcher now also accepts an already
+aligned unmasked address, still requiring `row_increment`'s 512-byte base, 4×iv and iv<32 proof.
+The original six-mode assertions and full control-flow regression pass without relaxing tests.
+Mask removal is restricted to trivial ALU sources, preventing implicit MOV insertion on a false
+return. The s11 and FFN pointer hoists were reverted to loop-local address calculation to avoid
+constructing out-of-bounds pointers on the final increment. Unverified FFN64 launch adaptation was
+removed. The failed checkpoint remains separate and its scores are not mixed into the clean build.
+
+**Validation limits.** The clean full 88-kernel NV coverage gate, relocation-free loader format,
+kmeta contract, eight NULL-pointer launches, 24 SASS golden checks, frontend/codegen/packing/C/RV
+contract host tests and the original control-flow regression pass. NV/QC positive/negative coverage
+checks pass 39/39 and kcaps declaration/ES320 profile checks pass, also rerun with the exact Orin
+frozen snapshot to exclude concurrent gfx1151 entry changes. A main-working-tree NV rebuild
+reproduces the same image byte for byte; concurrent gfx1151 entry changes are outside this Orin commit.
+A second complete rebuild from
+the extracted archive with no old objects reproduces the clean `llm` and kudacc image byte for byte
+with the MD5s above. All 24 formal three-model decode runs, six MTP configuration requests and six
+six-turn dialog checks are complete. Earlier Gemma candidate wins are not reused and historical
+numerical operator differences are not claimed resolved here.
+
+<a id="orin-kudacc-regression-fix"></a>
+
+### 8.138 Orin Nano: Full-rebuild performance regression fix (2026-12-20)
+
+**Isolation.** With the same §8.137 `llm` (MD5 `e50227c1750efacaa72634c1a29bd82c`), the old
+candidate cubin still runs at 21.49 versus 20.86 tok/s for the regressed image, excluding application
+changes and missing kernels as the main cause. Both GPU queue profiles contain 499489 launches and
+zero timestamp errors. Added cumulative queue time is mainly `attention_decode_gqa` 864505 us,
+`q6k_gemvr` 331934 us, `rms_add` 165304 us and `rms_add_scale_norm` 69145 us; FFN time is effectively
+unchanged. Queue times include WFI/gaps and are not pure instruction cycles.
+
+**Two fixes.** Revert context-alignment-driven mask elimination and preserve cheap word-aligned
+address forms: fewer LOP3s had produced more IMAD.WIDE/IADD3 instructions and higher RMS GPR counts.
+That isolated change gives Gemma 20.80→21.03 tok/s. Non-tensor shared-load merging must not cross an
+existing consumer, synchronization or memory side effect; tensor-fragment merging remains intact.
+Replacing only attention, with the other 87 kernel texts unchanged, gives 21.09→21.44 tok/s and
+accounts for the remaining loss. Restoring old IMMA waits has no benefit; changing fragment-prefetch
+gating produces identical bytes. Neither was retained, nor were global shared-merge disabling or an
+unverified phi-coalescing rollback.
+
+**Artifact.** The repaired cubin is 1642096 B, 88 kernels, MD5 `a865df388938a36796734fef5572ade3`;
+a complete main-working-tree rebuild reproduces it byte for byte. The baseline remains §8.137's
+`99a285a51c9bad6af607f18c65b05f96`; nvcc remains `ffc6b9c37789da24a61d3c3c8fed6f7b`. Raw evidence
+is under `<artifacts-dir>/orin-regression1219/`.
+
+| Model | Before tok/s | Repaired tok/s | Same-run gain | Single-run nvcc reference tok/s |
+|---|---:|---:|---:|---:|
+| Llama | 95.965 | 96.183 | +0.226% | 99.127 |
+| Qwen | 29.495 | 29.646 | +0.512% | 29.541 |
+| Gemma | 20.833 | 21.476 | **+3.088%** | 21.430 |
+
+Same application, Count, ctx2048, temperature 0, 1000 tokens, ignore-eos, prof0/pipeline1. Each model
+runs four times per baseline/repaired image in `fkkf`, `kffk` order, followed by one nvcc run. All 27
+full outputs and loaded-kernel fingerprints pass. Throughput uses summed decode milliseconds. nvcc
+is only a single-run reference, not proof of a formal win. These runs are not pooled with §8.137's
+other power cycle. Gemma recovers the old candidate's approximately 21.49 tok/s.
+
+New compiler tests cover mergeable adjacent loads, early consumers, volatile and intervening shared
+writes; original control-flow assertions remain and pass. New GPU fixtures cover Gemma hd256/512 at
+plen1/512/513. Baseline-production versus repaired GPU checks pass 15/15 bit-exact (six Gemma,
+six GQA2, one each for softcap/RMS/Q6 down), with no failures, skips or nondeterminism. This is not
+a whole-operator acceptance test with nvcc as side A. All three six-turn dialog checks report
+`text same` across their two passes. The old softcap fixture omitted cap; its arguments are corrected.
+Repository `projects/kuda/cubin/ops.orin.cubin` now contains this repair's `a865df...`; §8.137's
+`99a285...` is the previous committed checkpoint and this test's baseline, retained in its separate
+evidence directory. Historical whole-suite differences are not claimed resolved. This repair is delivered separately
+from unrelated concurrent changes.
+
+<a id="orin-kudacc-hd64-sequential"></a>
+
+### 8.139 Orin Nano: Delivered HD64 sequential reduction (2026-12-20)
+
+Apply the existing five-term sequential reduction to `HD == 64`: load 15 shared scalars per group,
+then accumulate in the original order. This improves load overlap and loop overhead without changing
+floating-point accumulation order. The following are the final results against repaired baseline `a865df...`.
+
+| Model, four runs per side | Baseline tok/s | Sequential reduction tok/s | Change |
+|---|---:|---:|---:|
+| Llama | 96.164 | 96.681 | +0.537% |
+| Qwen | 29.685 | 29.689 | +0.014% |
+| Gemma | 21.520 | 21.518 | -0.012% |
+
+A separate GPU queue-profile cycle, two runs per side and 16160 HD64 calls per run, gives mean
+cumulative time 724.289→690.513 ms (-4.663%) and minimum time 15.360→13.312 µs. GPRs remain 96
+and text is 13248 B. Original nvcc uses 72 GPRs with different residency and launch geometry;
+static instruction counts alone do not measure the efficiency gap.
+
+All 9728 ordered-access mappings, 9/3/9 GPU checks and three-model six-turn dialogs pass, with no
+failures or skips. The sequential-reduction image is `f3566ac31f51d94906d36d6b7849e250`.
+The current delivered image also includes §8.140's Q4 optimization; the gains are independently
+validated and must not be added together.
+
+### 8.140 Orin Nano: Delivered Q4 optimization and final artifact (2026-12-20)
+
+**Delivered implementation.** The SINGLE path of `t4_packed<32,1>` prefetches two shared digits at a
+time and reuses the temporaries for the next pair. Factored BT addresses keep index live ranges
+separate from post-IMMA X/XS offsets. Integer-MMA and floating-point accumulation order are unchanged;
+no memory or synchronization operations are added. Q4 remains at 64 GPRs, 11584 text bytes and 724 slots.
+
+**Final performance data against `f3566ac...`.** Count, ctx2048, temperature 0, 1000 tokens,
+ignore-eos and pipeline1; every participating image receives a 32-token warmup. All slow samples
+remain. Throughput uses total decode milliseconds without profiling; GPU queue profiles are separate.
+
+| Validation set | Runs per side | Baseline tok/s | Delivered tok/s | Change |
+|---|---:|---:|---:|---:|
+| Llama, three-cycle aggregate | 20 | 96.567 | 96.755 | +0.194% |
+| Qwen, two-cycle aggregate | 10 | 29.479 | 29.496 | +0.059% |
+| Gemma, current application | 2 | 21.492 | 21.517 | +0.117% |
+
+Aggregates describe multiple power cycles, not a single-cycle benchmark. The current-production
+application independently gives Llama 96.606→96.760 tok/s (+0.160%). Qwen includes negative samples;
+Qwen/Gemma changes are small and do not establish stable improvements.
+
+| Q4 GPU queue metric, two runs per side | Baseline | Delivered | Original nvcc |
+|---|---:|---:|---:|
+| Calls per run | 24000 | 24000 | 24000 |
+| Mean cumulative time, ms | 1604.933 | 1584.960 | 1510.777 |
+| Minimum time, µs | 37.888 | 36.864 | 34.816 |
+
+Q4 cumulative time falls **1.245%**, saving 19.974 ms. The same-source nvcc IMMA loop uses 185 slots
+and 35 IMAD instructions, versus kudacc's 194 and 45: address arithmetic and dependency scheduling
+remain efficiency gaps, not a simple whole-kernel-size or GPR deficit. The original-nvcc two-run
+Llama reference is 99.068 tok/s; the delivered version has not caught nvcc.
+
+**Validation.** All 135168 BT-address mappings match. The experimental application's 46 and main
+application's 42 real-GPU checks pass with zero failures/skips, covering random quantized data,
+nonzero scale/min, subnormals, segment boundaries, tail rows, zero inputs and multiple block sizes,
+with original and same-source nvcc references. All 15 complete three-model generations match reference
+body SHA-256 hashes and loaded text/FNV fingerprints. Three-model six-turn, two-pass dialogs produce
+72 complete reply frames with matching hashes. Existing numerical-divergence declarations remain;
+this does not claim historical whole-operator parity.
+
+**Final artifact.** `projects/kuda/cubin/ops.orin.cubin` is **1643632 B, 88 kernels**, MD5
+`adc986f1a5cef82e8949ea295f206e31`. A strict current-source rebuild with a generated three-column
+NV/QC ledger reproduces it byte for byte and satisfies 15 semantic rules. Only `q4k_gemvr` changes
+against §8.139's image; the other 87 kernel texts are identical. Original `ops.cubin` / `ops.fatbin`
+are unchanged. The delivery contains the HD64 and Q4 source optimizations, their numerical tests and
+the rebuilt image, with no experimental NV-compiler or diagnostic code.
+
+### 8.141 Orin Nano: Hardware profile and four-run nvcc comparison (2026-12-20)
+
+**Hardware model.** `kudacc --target orin.nano --hardware-profile` reports GA10B/sm_87 resources,
+timing and scheduling policy, separately from GLSL/semantic capabilities in `--caps`. The model drives
+shared-memory limits, GPR declaration/allocation, loop unrolling, IMMA load grouping, load priority and
+global/shared-memory scheduling windows. The 8-slot LSU-address guard, 4-slot predicate guard and
+13-cycle wide-address high-half bound remain intact; unverified capacity does not relax compiler limits.
+Capability, SASS, control-flow, SSBO and IMMA regressions pass. The default full rebuild is byte-identical
+to the §8.140 delivered image.
+
+**Final comparison.** Both images use the same production application, four interleaved runs per side
+for each model, and equal 32-token warmups. Count, ctx2048, temperature 0, 1000 tokens, ignore-eos,
+pipeline1 and no profiling; every slow sample remains. Throughput uses total decode milliseconds,
+while prefill values are four-run means.
+
+| Model | nvcc tok/s | kudacc profile tok/s | kudacc relative change | Prefill nvcc / kudacc, ms |
+|---|---:|---:|---:|---:|
+| Llama | 99.115 | 96.529 | -2.609% | 64.25 / 76.00 |
+| Qwen | 29.532 | 29.688 | +0.527% | 194.50 / 203.00 |
+| Gemma E4B | 21.473 | 21.510 | +0.172% | 313.25 / 352.00 |
+
+All 24 complete generations pass body SHA-256 and loaded text/FNV checks. Llama has not caught nvcc.
+Qwen/Gemma decode is slightly faster in this cycle, not proof of stable superiority; average prefill is
+slower for all three models. The profile leaves default machine code unchanged: these results compare
+the existing delivery against nvcc, not a new profile speedup. No ineffective tuning or diagnostic code
+is retained.
+
+kudacc image: `adc986f1a5cef82e8949ea295f206e31` (88 kernels); original nvcc image:
+`ffc6b9c37789da24a61d3c3c8fed6f7b` (92 kernels); shared application MD5:
+`1aa8bcf24520c28ac173d425d01d189b`.
+
+<a id="orin-kllm-delivery"></a>
+### 8.142 Orin Nano: kllm default build and fused decode delivery (2026-12-23)
+
+**Default build and artifacts.** `kllm` is registered in `projects/Makefile` `DIRS`, so
+`make -C hardwares/nvidia/orin.nano/system projs` (all default projects, including kllm)
+stages `rootfs/bin/kllm` and `rootfs/models/kllm_ops.cubin`; `... projs kllm` builds only it,
+and `make -C projects/kllm HW=orin.nano ARCH=aarch64` is the direct equivalent. The cubin is
+built offline for sm_87 with `sh projects/kllm/scripts/build_cubins.sh`. Unsupported
+non-KUDA HW targets skip kllm instead of failing the default all-projects build.
+
+| Artifact | Bytes | Entry points | MD5 |
+|---|---:|---:|---|
+| `rootfs/bin/kllm` (staged `/bin/kllm`) | 1023952 | — | `cdd8b1cfd09b31c15c5e8dba1229cca3` |
+| `rootfs/models/kllm_ops.cubin` | 2195168 | 95 | `8446feb8b7c7e49d81a3dc64c36608db` |
+
+**Benchmark protocol.** Orin Nano (GA10B, 8 SM), NVMe models
+`/nvme/models/{llama,qwen,gemma-4-E4B-it-Q4_K_M}.gguf`, command:
+`kllm <model> --raw -p Count -n 64 --temp 0 --ignore-eos --quiet --cubin /models/kllm_ops.cubin`.
+Decode rate is `64 / decode_ms`; effective weight BW divides the active device-uploaded
+weight bytes by decode time.
+
+| Model | Device weights / tensors | Load | Prefill | Decode | Effective BW |
+| --- | --- | ---: | ---: | ---: | ---: |
+| **Llama-3.2-1B Q4_K_M** | 0.745 GiB / 146 | 4.6 s | 2 tok in 36.0 ms (55.5 tok/s) | 64 tok in 649 ms (**98.6 tok/s**, 10.14 ms/tok) | 78.9 GB/s |
+| **Qwen3-4B Q4_K_M** | 2.320 GiB / 398 | 9.3 s | 1 tok in 54.2 ms (18.5 tok/s) | 64 tok in 1928 ms (**33.2 tok/s**, 30.12 ms/tok) | 82.7 GB/s |
+| **Gemma-4-E4B Q4_K_M** | 2.784 GiB / 622 | 11.2 s | 2 tok in 103.9 ms (19.2 tok/s) | 64 tok in 2342 ms (**27.3 tok/s**, 36.60 ms/tok) | 81.7 GB/s |
+
+The GA10B theoretical HBM roofline is 102.4 GB/s (single large GEMV measured ceiling ~97 GB/s);
+the three models reach 77-81% of the theoretical roofline, with the remaining gap in small-matrix
+QKV setup, non-weight attention/norm work and per-launch cost. An interleaved same-boot A/B
+against the preceding kllm build measured 64-token decode 654.0 -> 649.6 ms (Llama),
+1928.7 -> 1927.9 ms (Qwen) and 2386.3 -> 2341.3 ms (Gemma); the gains are from the 384-thread /
+16-block fused `qkv_an`/`ffn_an` geometry, `__launch_bounds__(256,3)` on mixed Q4/Q6
+`q4q6k_gemv3r`, and Gemma's fused post-attention/post-FFN RMSNorm kernels
+(`gemma_ffn_an_2560`, `gemma_ple_gate_2560`). Greedy raw `Count` output for all
+three models matches the previous kllm baseline token for token (Llama
+`ing the number of times a word appears...`, Qwen ` the number of ways to select 3 distinct numbers...`,
+Gemma `CountCount...`).
+
+**Delivered decode path.** The Orin dense path fuses residual add + RMSNorm + packed QKV (+ RoPE)
+into one launch, gate/up + activation + residual norm into one launch, and per-head Q/K/V
+norm + RoPE into one launch (`rms_rope_qk`/`rms_rope_qkv`). It selects `attention_decode_gqa3` /
+`gqa3_hd64` for head_dim <= 128 and block-per-head `attention_decode_gqa` for Gemma head_dim 256/512,
+uses device `argmax_f32`, SM-balanced block sizing for packed `q4k_gemvr`/`q6k_gemvr`, and the packed
+`qkv_an`/`ffn_an` (including negative-eps GELU for Gemma) kernels. Gemma additionally uses native BF16
+GEMV for `per_layer_model_proj`, a device-parallel Q5_K PLE row dequant (`kllm_q5k_row_fast`) with a
+host row cache, fused post-attention RMSNorm + FFN (`gemma_ffn_an_2560`) and fused post-FFN
+RMSNorm + PLE GELU gate (`gemma_ple_gate_2560`). Detailed layout and measured data are kept in
+`projects/kllm/README.md`.
+
+### 8.143 Orin Nano: USB2 mass-storage throughput optimization (2026-12-23)
+
+Scope: the `usbhostd` bulk-only transport path and the `sdfsd` USB rootfs path on the
+onboard USB2 hub (root port 6, high-speed 480 Mbit/s; generic USB2 flash drive `346d:5678`,
+7.5 GiB). The USB2 high-speed bulk interface ceiling is ~53 MiB/s, while this stick's measured
+data-phase ceiling is ~17 MiB/s read and ~7.7 MiB/s write.
+
+**Delivered changes.**
+- xHCI bulk transfers use 64KB, 64KB-aligned DMA slots and a direct cached-DMA path in the Orin
+  BSP: `sys_cache_op` cleans OUT buffers before submission and invalidates IN buffers after
+  completion, removing the uncached bounce copy. AArch64 `memcpy` now has a 128-bit NEON fast
+  path for arbitrary alignment, eliminating the byte-loop IPC/shm copies.
+- Device-safe SCSI phases are used inside one IPC request: READ10 up to 256KB (512 sectors) and
+  WRITE10 32KB (64 sectors; 64KB WRITE10 wedges this bridge). `usbhostd` batches four READ10 /
+  sixteen WRITE10 phases into one `USBMSC_CMD_READ/WRITE` reply/request and advertises
+  `max_read=2048`, `max_write=1024` sectors through `USBMSC_CMD_INFO`. `sdfsd` turns ext3 runs
+  into large contiguous sector requests, halves the write chunk on failure, and no longer
+  writes one 512-byte sector per command. Backends that do not report the optional INFO fields
+  keep the legacy 8-sector limit and bounce-buffer path.
+
+| Measurement (16MiB, same board, USB ext3 rootfs at `/mnt`) | Baseline: 8-sector read / 512B-sector write | Final |
+| --- | ---: | ---: |
+| `filebench /mnt/usb_bench.tmp 16 1024 wr` write | 0.1 MiB/s (135.7 s) | **7.7 MiB/s** (2.09 s) |
+| `filebench ...` read | 4.9 MiB/s (3.28 s) | **15.1 MiB/s** (1.06 s) |
+| Verify pass | MATCHES | **MATCHES (0 bad bytes)** |
+| Raw MSC read (16MiB, 1MB IPC / 256KB READ10) | — | **15.7 MiB/s** (service 17.2 MiB/s) |
+| Raw MSC write + readback (16MiB, 512KB IPC / 32KB WRITE10) | — | **7.14 MiB/s / 14.7 MiB/s, PASS** |
+
+The final close/flush+commit cost is 2.1–3.4 ms with zero USB errors. The xHCI wait-phase
+throughput (host waiting on the device) is ~17.3 MiB/s read and ~7.7 MiB/s write, so the
+delivered file paths reach ~87% (read) and ~91% (write) of the measured device/transport
+ceiling; the remaining gap is the fixed CBW/CSW wait and the remaining `vfsd`/`sdfsd`/IPC
+copy chains. Relative to the baseline the file paths are 3.1x faster on read and ~65x faster
+on write.
+
+### 8.144 Orin Nano: HID/mouse latency during USB mass-storage I/O (2026-12-23)
+
+While an MSC read/write ran, `usbhostd` held the shared `usb_lock` for the whole
+batched request (up to 1MB read / 512KB write, ~65-70ms on this media), blocking
+`usb_step`, HID endpoint drainage/re-arm and consumer reads; xHCI also floored
+interrupt-IN intervals at 8ms.
+
+- Orin xHCI lowers the interrupt-IN interval floor from 8ms to 2ms
+  (`INT_IN_MIN_EXP 4`), matching a 2ms mouse.
+- Direct DMA bulk reads split into 16KB TDs (writes stay one 32KB TD because
+  splitting a WRITE10 data phase fails on this bridge) and call a yield hook
+  after each TD.
+- `usbhostd` registers that hook: it drains/re-arms HID endpoints and wakes
+  their consumers (`bsp_usb_poll` + `usb_poll_inputs`), releases `usb_lock`,
+  calls `SYS_YIELD`, and reacquires the lock. Lock hold is therefore bounded
+  to about 1ms during reads and about 4ms during writes instead of 65-70ms;
+  HID reports are re-armed and consumer read callbacks can run while storage
+  I/O continues.
+
+Fresh 16MiB `filebench` throughput is unchanged (read 14.9 MiB/s vs 15.1,
+write 7.6 MiB/s vs 7.7, `verify MATCHES`); raw MSC write/readback stays
+7.08/14.35 MiB/s with `PASS` and zero USB errors.
+
 ## 9. Troubleshooting
 
 ### 9.1 Build
@@ -7338,12 +9129,13 @@ loop in the operator source would exceed the 16384-instruction assembler limit o
   machine's build can overwrite them (this once left `init.o` without the `rootfs=self` logic and
   hung the boot after `init: /sbin/sdfsd [ok]`). Check the `build_aarch64/<HW>/include` path in the
   `.d` file and `strings` the staged `sbin/init` before packing.
-- **`autoboot.py` does not apply here**: it is PXE/MCP driven (needs the board-pxe MCP on 8899 and
-  the board on PXE) and its `Rig.machine` points at the non-existent `machines/...`.
+- **`autoboot.py` does not apply here**: it relies on a network debug service and its
+  `Rig.machine` points at the non-existent `machines/...`.
 - **cubin reports `invalid cubin image` / kernels not found**: the limits are
-  `KUDA_MAX_KERNELS 64` / `KUBIN_MAX_KERNELS 64`, and entry points must sit inside the GPU branch's
-  `extern "C" {` or the symbols get C++-mangled. SASS analysis must use the baseline cubin on NFS;
-  the committed `projects/kuda/cubin/ops.cubin` is an old artifact.
+  `KUDA_MAX_KERNELS 128` / `KUBIN_MAX_KERNELS 128`, and entry points must sit inside the GPU branch's
+  `extern "C" {` or the symbols get C++-mangled. SASS analysis must verify the run's artifact MD5;
+  §8.137 refreshes repository `ops.cubin`/`ops.orin.cubin`, but historical directories and the old
+  `ops.kfatbin` are not current references.
 - **`KUDACC_TENSOR=0` does not disable tensor**: `driver.c` tests `getenv("KUDACC_TENSOR")` for
   *presence*, not value, so setting it to `0` still selects the IMMA lowering. To build the portable
   or divshfl configuration you must **unset** it (`env -u KUDACC_TENSOR`). Passing `=0` produces a
@@ -7359,9 +9151,11 @@ loop in the operator source would exceed the 16384-instruction assembler limit o
 - **`[uefi] FATAL: KERNEL.BIN not found`**: the only local candidates are `\orin\KERNEL.BIN` /
   `\KERNEL.BIN` / `\EFI\BOOT\KERNEL.BIN` (same shape for the ramfs, `.LZ4` first); FAT is
   case-insensitive but keep the names uppercase.
-- **It boots but never switchroots**: almost certainly one of the three locks in chapter 3 — the
-  machine source `rootfs = self`, `SELF_ROOT ?= 1` rewriting it back at packaging time, or the
-  rootfs having no `/etc/init.rd`.
+- **It boots but never switchroots**: check that staged
+  `system/build_aarch64/etc/kernel/kernel.conf` has an external policy (`rootfs = sd`, `usb` or
+  `auto`, not `self`), that `SELF_ROOT=1` was not used, and that the rootfs has `/etc/init.rd` plus the
+  empty mount-point directories `/boot /dev /tmp ...`; for USB rootfs also confirm `usbhostd`
+  enumerated the MSC and `sdfsd -u` succeeded (see §9.5).
 - **`sdprobe` prints but the rootfs will not mount**: look at the `init:` lines; sdfsd's SD branch
   fails **without printing anything** and just `return -1` (same as Q8B). `bsp_sdmmc.c` marks itself
   hardware-unverified, 25MHz / no UHS.
@@ -7377,30 +9171,23 @@ loop in the operator source would exceed the 16384-instruction assembler limit o
 - **The login prompt scrolls and input is not echoed**: usually a second
   `uartd`/`sessiond`/`session` started by the persistent profile fighting the RAMFS-phase one over
   the same `/dev/tty0`; the serial console must be provided by exactly one place.
-- **Long commands are silently truncated** (the board only reports `not found` and the poller waits
-  until timeout): set `pico_gpio {"action":"set","tx_delay_us":20000}` — **re-set it after every
-  reset** (the firmware setting falls back to 1000) — then verify a full echo with
-  `echo READY_MARKER`.
+- **Long commands are silently truncated** (the board only reports `not found`): confirm the serial
+  link echoes the full line before sending long commands.
 - **The board shell has no `unset`**; an empty `export X=` makes `atoi("")==0` silently change the
   configuration.
 - **After a foreground serial command hangs, reset before running anything else**: once a command
   stalls in the foreground (a GPU launch that never retires, a model load hanging, or a truncated
   command leaving the shell mid-line), both the console and the single GPU instance are left dirty —
-  leftover input gets concatenated with the next command into something neither recognizes, and the
-  `gpud` session / device memory may not have been released. **Do not just type the next command and
-  retry.** Reset the board first (`hw_reset`; physical power cycle if the GPIO pulse does nothing),
-  then re-set `tx_delay_us=20000`, remount `/nvme` and `/mnt`, confirm a full echo with
-  `echo READY_MARKER`, and only then re-run. The tell: if `gpud: client pid N released` never appeared
-  before the reset, the previous run did not exit cleanly.
-- **A 100 ms GPIO reset does not recover a faulted GPU; use 1500 ms**: after a kernel MMU fault
-  (`warp_esr` with the 0x20 bit, `trapped addr=80000000`) the context is destroyed and *every*
-  client then gets `launch/sync rc=709 (CONTEXT_IS_DESTROYED)` — including the nvcc cubin and llm.
-  The tell: if the nvcc control fails too, it is not your artifact. The default
-  `hw_reset {"via":"gpio"}` (100 ms) boots the board and loads modules, but GR still does nothing;
-  restarting gpud reports `GPU bring-up failed` (the ACR runs once per power cycle and the takeover
-  path cannot recover a faulted engine). Measured: `hw_gpio {"action":"pulse","idx":4,"ms":1500}`
-  restores the GPU (nvcc 74.08 tok/s). After resetting, re-set `tx_delay_us` and remount `/nvme`
-  and `/mnt`.
+  leftover input gets concatenated with the next command, and the `gpud` session / device memory may
+  not have been released. **Do not just type the next command and retry.** Reset the board first,
+  remount storage, confirm a full echo, and only then re-run. The tell: if `gpud: client pid N
+  released` never appeared before the reset, the previous run did not exit cleanly.
+- **A short reset may not recover a faulted GPU**: after a kernel MMU fault the context is destroyed
+  and *every* client then gets `launch/sync rc=709 (CONTEXT_IS_DESTROYED)` — including the nvcc
+  cubin and llm. The tell: if the nvcc control fails too, it is not your artifact. A short reset
+  boots the board and loads modules, but GR still does nothing; restarting gpud reports
+  `GPU bring-up failed` (the ACR runs once per power cycle and the takeover path cannot recover a
+  faulted engine). Use a long enough power cycle/reset and remount storage afterwards.
 - **`kuModuleLoad` reports `invalid cubin image` (rc=200) after you overwrite a staged artifact,
   while every host check is green**: the board's NFS client has cached the **previous version's
   file size**. Measured: `DBG imgsize=0 hint=627248` while the new file is 628400 bytes —
@@ -7408,7 +9195,7 @@ loop in the operator source would exceed the 16384-instruction assembler limit o
   the extent exceeds it, which surfaces as INVALID_IMAGE. `md5sum` reads the whole file and matches,
   so it **cannot** rule this out (it does not take the same size path as `kuModuleLoad`'s
   `fseek/ftell`). Remedy: after overwriting an artifact, **remount `/mnt`**
-  (`/bin/ipcserv /drivers/nfsfsd /mnt 192.168.8.1:/`) before loading. To locate it, print
+  (`/bin/ipcserv /drivers/nfsfsd /mnt <host-ip>:/`) before loading. To locate it, print
   `size_hint` / the `cubin_parse` rc / `nkernels` at each INVALID_IMAGE branch in
   `libs/kuda/src/image.c`; one run then separates size vs parse vs kernel-count cap. Note the host
   `verify_multi` only calls `cubin_parse`, never `cubin_image_size`, so a green run does not cover
@@ -7446,25 +9233,24 @@ loop in the operator source would exceed the 16384-instruction assembler limit o
   USB on this board. `start_usb_host()` now returns early when `/dev/usb0` already has an owner and
   logs `init: usb host already running`. Only Orin starts a host from its boot profile, so no other
   machine changes behaviour.
-- **Endless `root port=6 reset` / `xhci attach failed`, plus `xhci up root ports=8` every ~10 s**:
-  root port 6 is an unrouted USB3 port that latches CCS=1 with nothing attached. The scan keeps
-  resetting and re-attaching it, and every failure escalates to `bsp_usb_reinit()`, which tears
-  down the devices that do work. `bsp_usb_root_port_connected()` now reports `false` while a port
-  is quarantined (the scan keys on that, not on the change mask), a port that already proved
-  itself unrouted is re-quarantined after a single failed probe, and the backoff doubles from
-  30 s up to 10 min.
-- **Measured root-port dump** (one-shot, printed at the first scan):
-
-  | port | portsc | ccs | ped |
-  |---|---|---|---|
-  | 1–5, 7, 8 | `000002a0` | 0 | 0 |
-  | 6 | `000202e1` | 1 | 0 |
-
-  Only port 6 claims a connection, and its PORTSC carries the USB3 warm-reset bit while
-  `bsp_xusb.c` powers the USB2-1 pad only — nothing is routed to it.
+- **Endless `root port=N reset` / `xhci attach failed`, plus `xhci up root ports=N` every ~10 s**:
+  unrouted/unpowered ports (e.g. a port showing CCS=1, PED=0 with nothing really attached) make the
+  scan repeatedly reset and re-attach, and every failure escalates to `bsp_usb_reinit()`, tearing
+  down the devices that do work. `bsp_usb_root_port_connected()` now reports `false` while a port is
+  quarantined (the scan keys on that, not on the change mask), a port that already proved itself
+  unrouted is re-quarantined after a single failed probe, and the backoff doubles from 30 s up to
+  10 min. Note: once powered normally, the USB2 root port connected to the onboard hub should log
+  `bsp_usb: attached ...` followed by hub enumeration; do not treat it as permanently empty.
 - **What to check after a boot**: `ps` shows exactly one `usbhostd`, the log contains
   `init: usb host already running` after switchroot, and a plugged-in device enumerates without
   any `xhci up root ports=` re-init line following it.
+- **USB rootfs media requirement**: the medium must enumerate reliably on the USB2 root-port path;
+  if a device drops off after the hub-port reset (`Address Device` returns `code=4`), use another
+  USB2 medium.
+- **USB automount after an SD-rootfs boot**: the boot profile runs `usbhostd` with
+  `--no-msc-mount`; after switchroot for a non-USB root, `init.c` sends `USBMSC_CMD_AUTOMOUNT=1`,
+  `bsp_usb_set_msc_auto_mount()` sets `_msc_mount_pending`, and `bsp_usb_poll()` spawns
+  `usbfat32fsd`, so SD boot still auto-mounts USB sticks.
 
 ### 9.6 Card capacity, the ESP and the bootfs mount
 

@@ -36,12 +36,11 @@
 
 好处立竿见影：
 
-1. **换肤 = 换进程**。仓库里现成四个窗口管理器：
-   [opencde](../../system/xwin/xwm/opencde/)（CDE 风格，系统默认）、
-   [ewokwm](../../system/xwin/xwm/ewokwm/)（圆角+阴影的现代风格）、
-   [misawm](../../system/xwin/xwm/misawm/) 与
-   [openlook](../../system/xwin/xwm/openlook/)（复古 OpenLook 风格）——
-   四个都在 `system/xwin/xwm/` 下。改一行启动脚本就能整体换脸；
+1. **换肤 = 换进程**。仓库里现成三个窗口管理器：
+   [opencde](../../projects/xwm/opencde/)（SGI IRIX 4Dwm/Motif 风格，系统默认）、
+   [ewok](../../system/xwin/xwm/ewok/)（圆角+阴影的现代风格）与
+   [misa](../../system/xwin/xwm/misa/)——
+   三个都在 `system/xwin/xwm/` 下。改一行启动脚本就能整体换脸；
 2. **xwm 崩了，桌面还在**。xserverd 检测到 xwm 死亡后自动退化成
    "无装饰模式"继续跑（20.7 节细讲），新 xwm 一启动立刻恢复——
    这就是微内核哲学在图形系统里的延续；
@@ -54,22 +53,33 @@ EwokOS 用不到 400 行的 [xwm.c](../../system/xwin/libs/x/src/xwm.c)
 
 ## 20.2 注册与发现：xwm 如何"上岗"
 
-xwm 是一个普通用户态进程，由启动脚本
-[xinit.rd](../../system/xwin/etc/x/xinit.rd) 拉起：
+xwm 是一个普通用户态进程，由 `/etc/x/x.json` 里的 `"xwm"` 键选择，
+并由 xserverd 自己拉起：
 
-```sh
-@export XTHEME=opencde
-@/bin/ipcserv /sbin/x/xwm_opencde     # 用 ipcserv 启动，等它注册完毕再继续
-
-@/bin/x/xlauncher &                   # 然后才启动桌面启动器等应用
+```json
+{
+    "theme": "opencde",
+    "xwm": "opencde",
+    ...
+}
 ```
 
-它的 `main` 函数出奇地短（[ewokwm/xwm.cc](../../system/xwin/xwm/ewokwm/xwm.cc)）：
+只写名字（不含 `/`）时默认到 `/sbin/x/xwm/` 目录下找；
+带目录的值则按完整路径使用。空字符串表示不启动窗口管理器
+（桌面保持无装饰模式）。`/dev/x` 挂载并开始服务后，xserverd 的
+`mounted` 钩子立刻用 `fork()` + `proc_detach()` + `proc_exec()`
+把它拉起——发完就走：在 xwm 通过 `X_DCNTL_SET_XWM` 注册之前，
+服务器一直按无装饰模式合成。它使用的主题包同样由同一文件里的
+`"theme"` 键选择，xserverd 启动时读取并加载。会话脚本
+[xinit.rd](../../system/xwin/etc/x/xinit.rd) 只负责启动桌面应用
+（statusbar、launcher 等），不再启动 xwm。
+
+它的 `main` 函数出奇地短（[ewok/xwm.cc](../../system/xwin/xwm/ewok/xwm.cc)）：
 
 ```c
 int main(int argc, char** argv) {
     EwokWM xwm;                       // 构造窗口管理器对象（填好函数表）
-    xwm.loadTheme(getenv("XTHEME"));  // 按 XTHEME 环境变量加载主题
+    xwm.loadTheme();                  // 加载 /etc/x/x.json "theme" 指定的主题
     xwm.run();                        // 进入服务循环，从此等着 xserverd 调用
     return 0;
 }
@@ -336,7 +346,7 @@ xwm 的实现被拆成清晰的三层，你只需要写最上面一层：
 **所以最小的 WM 一行绘制代码都不用写**——全用默认值就是一个方方正正的
 灰色主题。
 
-**第三层**看 [EwokWM](../../system/xwin/xwm/ewokwm/EwokWM.cc) 就够了，
+**第三层**看 [EwokWM](../../system/xwin/xwm/ewok/EwokWM.cc) 就够了，
 它只重载了自己关心的部分：
 
 - `drawTitle`：标题文字居中、按焦点取亮/灰色
@@ -351,14 +361,18 @@ xwm 的实现被拆成清晰的三层，你只需要写最上面一层：
   再减去窗口自身"，用整数 SDF 逐像素算 alpha，圆角处的月牙形
   阴影自然出现，不需要手工拼接直条和圆弧。
 
-对比之下 [OpenCDEWM](../../system/xwin/xwm/opencde/OpenCDEWM.cc)
-只有 114 行——CDE 风格的方角 3D 边框用默认几何就够了。
+对比之下 [OpenCDEWM](../../projects/xwm/opencde/OpenCDEWM.cc)
+（约 400 行）复刻了 SGI IRIX 4Dwm 的外观：黑描边 + 两像素斜面的凸起
+Motif 线脚边框、棋盘格抖动表面、卡其/灰色平涂标题栏配斜切标题、
+黑描边浮雕按钮刻蚀图案——无圆角、无阴影、失焦不半透明。
+全部靠重载 `draw*` 系列加一个锁定 HiDPI 缩放边框宽度的 `updateTheme`
+实现；默认几何原样保留。
 
 ### 跟着做：写一个最小 WM
 
-1. 建目录 `system/xwin/xwm/mywm/`，抄一份 ewokwm 的
-   [Makefile](../../system/xwin/xwm/ewokwm/Makefile)，
-   把目标名改成 `xwm_my`；
+1. 建目录 `system/xwin/xwm/mywm/`，抄一份 ewok 的
+   [Makefile](../../system/xwin/xwm/ewok/Makefile)，
+   把目标名改成 `my`；
 2. 写 `MyWM.h/cc`，先什么都不重载：
 
 ```cpp
@@ -373,18 +387,26 @@ public:
 
 int main(int argc, char** argv) {
     MyWM xwm;
-    xwm.loadTheme(getenv("XTHEME"));
+    xwm.loadTheme();
     xwm.run();
     return 0;
 }
 ```
 
-3. 改 `hardwares/<你的机器>/system/etc/x/xinit.rd`：
+3. 在该机器的 `etc/x/x.json`（部署为 `/etc/x/x.json`）里设置
+`"xwm": "my"` 和 `"theme": "mywm"`：
 
-```sh
-@export XTHEME=mywm
-@/bin/ipcserv /sbin/x/xwm_my
+```json
+{
+    "theme": "mywm",
+    "xwm": "my",
+    ...
+}
 ```
+
+只写名字会解析为 `/sbin/x/xwm/my`（上面的 Makefile 正是装到
+那里）；带目录的值则按完整路径使用。`/dev/x` 一开始服务，
+xserverd 就会把它拉起。
 
 4. `make && make sd && make run`，你的第一个窗口管理器上线了。
    之后想改标题栏，重载 `drawTitle`；想挪按钮，重载 `getClose`——
@@ -392,9 +414,9 @@ int main(int argc, char** argv) {
 
 ### 主题：数据与代码分离
 
-同一个 WM 程序还能通过**主题文件**换参数，路径约定为
-`/usr/x/themes/<主题名>/xwm/theme.json`
-（如 [ewokwm 的 theme.json](../../system/xwin/usr/x/themes/ewokwm/xwm/theme.json)）：
+同一个 WM 程序还能通过**主题文件**换参数。每个 WM 项目自带 `theme/`
+目录，Makefile 会把它安装到 `/usr/x/xwm/<WM 名>/`
+（如 [ewok 的 theme.json](../../system/xwin/xwm/ewok/theme/theme.json)）：
 
 ```json
 {
@@ -408,14 +430,29 @@ int main(int argc, char** argv) {
 }
 ```
 
-加载路径值得注意：xwm 的 `loadTheme()` 并不自己读文件，而是请
-**xserverd** 读（`X_DCNTL_LOAD_XWM_THEME`），再通过
-`XWM_CNTL_SET_THEME` 推回给 xwm。绕这一圈是因为主题里的
-`shadow`、`round`、`frame_alpha` 服务器合成时也要用
-（哪些像素是半透明的、拖动轮廓要缩掉多大的阴影带），
-**主题参数必须两边一致，所以由服务器做唯一权威源**
-（[xtheme.c](../../system/xwin/drivers/xserverd/xtheme.c) 负责解析）。
-光标图案也按主题目录 `<主题>/xwm/cursors/*.json` 加载。
+加载路径值得注意：WM 主题跟随 **WM 自己的名字**（可执行文件的
+basename），与 `/etc/x/x.json` 的 `"theme"` 键无关——后者只选 x 服务器
+主题（字体/颜色）。xserverd 启动时按配置的 `"xwm"` 加载
+`/usr/x/xwm/<名字>/theme.json`，切换或注册不同 WM 时再加载对应包
+（`X_DCNTL_SET_XWM` 会带上 WM 自己的名字）。WM 自己不读文件：
+`run()` 通过 `GET_XWM_THEME` 领用服务器的 live 主题，因此 WM 重生
+不会把 live 调定值重置回磁盘默认。服务器仍是唯一权威源，因为合成时
+也要用 `shadow`、`round`、`frame_alpha`（哪些像素半透明、拖动轮廓
+要缩掉多大的阴影带），由
+[xtheme.c](../../system/xwin/drivers/xserverd/xtheme.c) 负责解析。
+光标图案也从同一个包加载：`/usr/x/xwm/<名字>/cursors/*.json`。
+
+在系统主题之上，**setup** 设置应用
+（[system/xwin/apps/setup/](../../system/xwin/apps/setup/)）让每个用户
+调整外观与 WM 参数，点 Apply 后保存到
+`/home/$USER/.setup/{x,xwm}/theme.json`（与系统主题文件同一 schema，
+尺寸用逻辑像素）。`loadTheme()` 加载完系统主题后，
+[XWM.cc](../../system/xwin/libs/x++/src/XWM.cc) 立刻把这两个用户文件
+叠加到服务器的 x 主题和 xwm 主题上——只覆盖用户文件里实际声明的字段——
+再把合并结果推回 xserverd（`X_DCNTL_SET_THEME` /
+`X_DCNTL_SET_XWM_THEME`），服务器仍是唯一权威源，设置也能延续到之后的
+每个会话。叠加逻辑放在 xwm 而不是 xserverd，是因为 xwm 以登录用户身份
+运行、能读用户的 home 目录，而 xserverd（sys/root）不能。
 
 ## 20.7 容错：xwm 崩了怎么办
 
@@ -448,7 +485,7 @@ xwm 是普通进程，会崩、会被 kill、会升级重启。窗口系统的�
 3. 把 `getClose` 和 `getMax` 的坐标改到标题栏右侧，验证点击热区
    跟着移动（想想这中间发生了几次 IPC、缓存是在哪一步刷新的）；
 4. 跑起系统后 `kill` 掉 xwm 进程，观察窗口变成无装饰但仍可用；
-   再手动 `ipcserv /sbin/x/xwm_ewok`，观察窗口"自动穿回衣服"；
+   再手动 `ipcserv /sbin/x/xwm/ewok`，观察窗口"自动穿回衣服"；
 5. 思考题：为什么 `DRAW_FRAME` 用 `ipc_call_wait`（同步等待）而不是
    发完就走？提示：想想合成器下一步要拿 frame_g 做什么。
 
