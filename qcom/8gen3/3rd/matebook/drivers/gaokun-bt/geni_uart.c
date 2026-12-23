@@ -47,7 +47,7 @@ static int wait_clear(uintptr_t base, unsigned off, uint32_t mask)
     uint64_t end = now_ns() + 100ULL * NSEC_PER_MSEC;
     do {
         if (!(rd(base, off) & mask)) return 0;
-        usleep((100000) / 1000);
+        usleep(500);
     } while (now_ns() < end);
     return -1;
 }
@@ -254,7 +254,7 @@ int gaokun_bt_uart_write(const uint8_t *data, unsigned length)
             return sent == length ? 0 : -1;
         }
         if (irq & (1u << 30)) wr(UART, 0x618, 1u << 30);
-        usleep((100000) / 1000);
+        usleep(500);
     } while (now_ns() < end);
     wr(UART, 0x604, 2);
     (void)wait_clear(UART, 0x40, 1);

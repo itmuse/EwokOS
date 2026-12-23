@@ -7,6 +7,7 @@ CFLAGS += -I$(SDK_DIR)/include -I$(SYS_DIR)/gui/libs/bt/include -I$(SYS_DIR)/gui
 SRCS = geni_uart.c qca_uart_protocol.c uart_transport.c btd.c btd_known.c btd_classic.c btd_l2cap.c btd_hid.c btd_le.c
 OBJS = $(addprefix $(ARCH)/,$(SRCS:.c=.o))
 vpath %.c $(BTD_DIR)
+$(ARCH)/btd.o: CFLAGS += -DGK_BT_INIT_BACKOFF=1
 
 .PHONY: all clean test
 all: $(TARGET)
@@ -22,5 +23,7 @@ clean:
 HOSTCC ?= cc
 test:
 	@set -e; tmp=$$(mktemp -d); trap 'rm -rf "$$tmp"' EXIT; \
+	$(HOSTCC) -std=c99 -Wall -Wextra -Werror test_transport.c qca_uart_protocol.c -o "$$tmp/transport"; \
+	"$$tmp/transport"; \
 	$(HOSTCC) -std=c99 -Wall -Wextra -Werror test_protocol.c qca_uart_protocol.c -o "$$tmp/protocol"; \
 	cd ../../../../firmware/qca && "$$tmp/protocol"

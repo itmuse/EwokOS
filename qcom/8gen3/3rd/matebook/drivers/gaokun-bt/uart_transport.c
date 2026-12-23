@@ -1,9 +1,11 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 #include "geni_uart.h"
 #include "qca_uart_protocol.h"
+#ifndef GK_BT_HOST_TEST
 #include "platform.h"
 #include <bt/bsp_bt.h>
 #include <bsp/pcie.h>
+#endif
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -13,6 +15,10 @@ static qca_h4_s rx;
 static uint8_t events[QUEUE_SIZE][257];
 static unsigned sizes[QUEUE_SIZE], head, count;
 static int ready, awake = 1, failed;
+/* A synchronous TX wake can receive HCI traffic before its ACK. Keep
+ * btd's byte stream in order, including any partially received packet. */
+static uint8_t stream[16384];
+static unsigned first, pending;
 static uint64_t last_rx;
 static const char *stage;
 
@@ -31,7 +37,7 @@ static void log_bootstrap_event(const uint8_t *event, unsigned length)
     slog("gaokun-bt: bootstrap %s response bytes=%u data=%s\n", stage, length, text);
 }
 
-static int pump(void)
+static int pump(int stop_at_event)
 {
     uint8_t byte;
     for (unsigned budget = 0; budget < 1024; budget++) {
@@ -39,7 +45,18 @@ static int pump(void)
         if (result < 0) { failed = 1; return -1; }
         if (!result) break;
         last_rx = now_ns();
+        /* Only packet boundaries can contain IBS. Feed SCO/ISO as well
+         * to skip their entire payloads: btd understands only ACL/events. */
+        unsigned type = rx.type ? rx.type : byte;
         result = qca_h4_feed(&rx, byte);
+        if (ready && (type == 2 || type == 4)) {
+            if (pending == sizeof(stream)) {
+                slog("gaokun-bt: runtime H4 queue overflow\n");
+                return -1;
+            }
+            stream[(first + pending++) % sizeof(stream)] = byte;
+            continue;
+        }
         if (result == 2) {
             byte = 0xfc; /* IBS_WAKE_ACK, never H4-framed */
             if (gaokun_bt_uart_write(&byte, 1)) { failed = 1; return -1; }
@@ -53,6 +70,8 @@ static int pump(void)
             unsigned slot = (head + count++) % QUEUE_SIZE;
             sizes[slot] = rx.used;
             memcpy(events[slot], rx.event, rx.used);
+            /* Leave any bytes after the final bootstrap Reset for btd. */
+            if (stop_at_event) break;
         }
     }
     if (rx.type && now_ns() - last_rx > NSEC_PER_SEC) {
@@ -67,7 +86,7 @@ static int pump(void)
 
 static int read_event(uint8_t *event, unsigned capacity)
 {
-    if (pump()) return -1;
+    if (!count && pump(1)) return -1;
     if (!count) return 0;
     unsigned size = sizes[head];
     if (size > capacity) return -1;
@@ -76,12 +95,9 @@ static int read_event(uint8_t *event, unsigned capacity)
     return (int)size;
 }
 
-static int send_command(const uint8_t *command, unsigned length)
+static int ensure_awake(void)
 {
-    uint8_t packet[259];
-    if (!command || length < 3 || length > 258 || length != command[2] + 3u)
-        return -1;
-    if (pump()) return -1;
+    if (pump(0)) return -1;
     if (!awake) {
         uint64_t end = now_ns() + 2ULL * NSEC_PER_SEC;
         uint64_t next_wake = 0;
@@ -91,11 +107,20 @@ static int send_command(const uint8_t *command, unsigned length)
                 if (gaokun_bt_uart_write(&wake, 1)) return -1;
                 next_wake = now_ns() + 100ULL * NSEC_PER_MSEC;
             }
-            if (pump()) return -1;
+            if (pump(0)) return -1;
             if (!awake) usleep((NSEC_PER_MSEC) / 1000);
         }
         if (!awake) return -1;
     }
+    return 0;
+}
+
+static int send_command(const uint8_t *command, unsigned length)
+{
+    uint8_t packet[259];
+    if (!command || length < 3 || length > 258 || length != command[2] + 3u)
+        return -1;
+    if (ensure_awake()) return -1;
     packet[0] = 1;
     memcpy(packet + 1, command, length);
     return gaokun_bt_uart_write(packet, length + 1);
@@ -198,6 +223,7 @@ static int setup(void)
     stage = "UART2/clock/pinmux";
     if (gaokun_bt_uart_open()) return -1;
     memset(&rx, 0, sizeof(rx)); head = count = failed = 0; awake = 1;
+    first = pending = 0;
     stage = "ROM version";
     subcommand = 0x19;
     int got = command(0xfc00, &subcommand, 1, event);
@@ -252,8 +278,7 @@ static int setup(void)
 }
 
 /* pcied publishes the snapshot after sequencing the common radio rail.
- * Only bootstrap uses the event parser. After NVM disables IBS, pass H4
- * directly to EwokOS btd so ACL frames reach L2CAP as well. */
+ * NVM requests no IBS, but the controller may still send sleep tokens. */
 int bsp_bt_init(bool recovery)
 {
     (void)recovery;
@@ -283,7 +308,7 @@ int bsp_bt_send(uint8_t type, const uint8_t *data, size_t length)
     if (!ready || !data || !length || length >= sizeof(packet)) return -1;
     packet[0] = type;
     memcpy(packet + 1, data, length);
-    if (!gaokun_bt_uart_write(packet, length + 1)) return 0;
+    if (!ensure_awake() && !gaokun_bt_uart_write(packet, length + 1)) return 0;
     ready = 0;
     stage = "TX error";
     return -1;
@@ -291,19 +316,26 @@ int bsp_bt_send(uint8_t type, const uint8_t *data, size_t length)
 
 int bsp_bt_recv(uint32_t timeout_ms)
 {
-    if (!ready) return -1;
     uint64_t end = timeout_ms ? now_ns() + timeout_ms * NSEC_PER_MSEC : 0;
     do {
-        uint8_t byte;
-        int n = gaokun_bt_uart_byte(&byte);
-        if (n > 0) return byte;
-        if (n < 0) {
+        if (!ready) {
+            if (timeout_ms) usleep(500);
+            return -1;
+        }
+        if (!pending && pump(0)) {
             ready = 0;
             stage = "RX error";
-            break;
+            return -1;
+        }
+        if (pending) {
+            int byte = stream[first];
+            first = (first + 1) % sizeof(stream);
+            pending--;
+            return byte;
         }
         if (!timeout_ms) break;
-        usleep(100);
+        /* EwokOS spins for usleep <= 200 us. Park between FIFO polls. */
+        usleep(500);
     } while (now_ns() < end);
     return -1;
 }
