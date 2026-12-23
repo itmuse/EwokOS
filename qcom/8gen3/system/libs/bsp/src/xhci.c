@@ -61,6 +61,7 @@
 /* PORTSC bits */
 #define PORTSC_CCS       (1u << 0)
 #define PORTSC_PED       (1u << 1)  /* RW1C: writing 1 disables the port! */
+#define PORTSC_OCA       (1u << 3)
 #define PORTSC_PR        (1u << 4)
 #define PORTSC_PP        (1u << 9)
 #define PORTSC_SPEED(v)  (((v) >> 10) & 0xfu)
@@ -357,6 +358,19 @@ static void ring_doorbell(xhci_hc_t* hc, uint32_t slot, uint32_t val) {
 
 /* ---------------- event handling ---------------- */
 
+#ifdef GK_RVN_MP7
+static xhci_fs_diag_t *fs3_probe(xhci_dev_t *dev, unsigned dci) {
+    xhci_fs_diag_t *d = &dev->hc->fs3;
+    return d->probing && dci == 1 && dev->hc->id == 0 && dev->root_port == 3 &&
+        !dev->depth && d->slot == dev->slot_id ? d : NULL;
+}
+
+static void fs3_clear_delay(xhci_fs_diag_t *d) {
+    d->retry_ms = 0;
+    d->streak = 0;
+}
+#endif
+
 static void handle_xfer_event(xhci_hc_t* hc, uint32_t d0, uint32_t d1,
         uint32_t d2, uint32_t d3) {
     uint32_t slot = d3 >> 24;
@@ -373,6 +387,37 @@ static void handle_xfer_event(xhci_hc_t* hc, uint32_t d0, uint32_t d1,
         return;
     }
     xhci_ep_t* ep = &dev->eps[dci];
+
+    /* BSR descriptor probe is the first TD on a fresh EP0 ring. Keep
+     * the failing stage before endpoint recovery and slot teardown. */
+    xhci_fs_diag_t *d = &hc->fs3;
+    if (dci == 1 && d->enabled && d->slot == slot && dev->root_port == 3 &&
+            !dev->depth && ep->in_flight && d->stage && !strcmp(d->stage, "descriptor") &&
+            code != CC_SUCCESS && code != CC_SHORT_PKT &&
+#ifdef GK_RVN_MP7
+            (d->recovering || !d->desc_error)) {
+#else
+            !d->desc_error) {
+#endif
+        uint64_t off = trb - ep->ring_phys;
+        const char *stage = off == 0 ? "setup" : off == 16 ? "data" :
+                off == 32 ? "status" : "unknown";
+#ifdef GK_RVN_MP7
+        if (d->recovering) {
+            /* STOP_EP may emit Stopped (26) before its command completion.
+             * Keep that transfer event distinct from the original wait. */
+            if (!d->recovery_stage) {
+                d->recovery_stage = stage;
+                d->recovery_cc = code;
+                d->recovery_residue = residue;
+            }
+        } else
+#endif
+        {
+            d->desc_error = stage;
+            d->desc_residue = residue;
+        }
+    }
 
     if (trb != ep->td_last_phys) {
         /* mid-TD event: a short data stage inside a control TD */
@@ -435,6 +480,20 @@ static bool hc_check_fatal(xhci_hc_t* hc) {
     return true;
 }
 
+static void port_record(xhci_port_history_t *h, uint32_t sc) {
+    if ((sc ^ h->last) & PORTSC_CCS) {
+        if (sc & PORTSC_CCS)
+            ++h->rises;
+        else
+            ++h->falls;
+    }
+    if (((sc ^ h->last) & (PORTSC_CCS | PORTSC_PED | (15u << 5))) ||
+            (sc & PORTSC_CHANGE_BITS))
+        h->last_change = sc;
+    h->seen_flags |= sc & (PORTSC_CHANGE_BITS | PORTSC_CCS | PORTSC_PED | (1u << 3));
+    h->last = sc;
+}
+
 void xhci_process_events(xhci_hc_t* hc) {
     int handled = 0;
 
@@ -484,6 +543,11 @@ void xhci_process_events(xhci_hc_t* hc) {
             uint32_t port = d0 >> 24;
             if (port >= 1 && port <= hc->num_ports) {
                 hc->port_change |= 1u << (port - 1);
+                if (hc->id == 0) {
+                    xhci_port_history_t *h = &hc->history[port - 1];
+                    ++h->psc_events;
+                    port_record(h, get32(hc->op + XHCI_PORTSC(port)));
+                }
             }
         }
         /* other event types (MFINDEX wrap etc.) are ignored */
@@ -591,6 +655,18 @@ static int xhci_cmd(xhci_hc_t* hc, uint32_t d0, uint32_t d1, uint32_t d2,
 
 /* ---------------- controller init ---------------- */
 
+static void program_rings(xhci_hc_t *hc) {
+    xhci_dmb();
+    put32(hc->op + XHCI_CONFIG, hc->max_slots);
+    w64(hc->op + XHCI_DCBAAP, hc->dcbaa_phys);
+    w64(hc->op + XHCI_CRCR, hc->cmd_phys | 1u); /* RCS=1 */
+
+    put32(hc->rt + XHCI_IR0_ERSTSZ, 1);
+    w64(hc->rt + XHCI_IR0_ERDP, hc->evt_phys | ERDP_EHB);
+    w64(hc->rt + XHCI_IR0_ERSTBA, hc->erst_phys);
+    /* IMAN.IE is enabled by the QCOM8GEN3 glue after its user IRQ handler is ready. */
+}
+
 int xhci_init(xhci_hc_t* hc, int id, ewokos_addr_t cap_base) {
     if (id < 0 || id >= XHCI_MAX_CONTROLLERS)
         return -1;
@@ -685,14 +761,7 @@ int xhci_init(xhci_hc_t* hc, int id, ewokos_addr_t cap_base) {
     erst[0] = hc->evt_phys;
     erst[1] = EVT_TRBS; /* size in low 16 bits, rest reserved */
 
-    put32(hc->op + XHCI_CONFIG, hc->max_slots);
-    w64(hc->op + XHCI_DCBAAP, hc->dcbaa_phys);
-    w64(hc->op + XHCI_CRCR, hc->cmd_phys | 1u); /* RCS=1 */
-
-    put32(hc->rt + XHCI_IR0_ERSTSZ, 1);
-    w64(hc->rt + XHCI_IR0_ERDP, hc->evt_phys | ERDP_EHB);
-    w64(hc->rt + XHCI_IR0_ERSTBA, hc->erst_phys);
-    /* IMAN.IE is enabled by the QCOM8GEN3 glue after its user IRQ handler is ready. */
+    program_rings(hc);
 
     put32(hc->op + XHCI_USBCMD, USBCMD_RUN);
     deadline = now_ms() + XHCI_RESET_TIMEOUT_MS;
@@ -713,6 +782,9 @@ int xhci_init(xhci_hc_t* hc, int id, ewokos_addr_t cap_base) {
             put32(hc->op + XHCI_PORTSC(p), (sc & PORTSC_PRESERVE) | PORTSC_PP);
             sc = get32(hc->op + XHCI_PORTSC(p));
         }
+        xhci_port_history_t *h = &hc->history[p - 1];
+        h->last = h->boot = sc;
+        port_record(h, sc);
         if ((sc & PORTSC_CCS) != 0)
             hc->port_change |= 1u << (p - 1);
         slog("xhci%d: port%u sc=%08x connected=%u enabled=%u speed=%u\n",
@@ -725,6 +797,86 @@ int xhci_init(xhci_hc_t* hc, int id, ewokos_addr_t cap_base) {
             id, version >> 8, version & 0xff,
             hc->num_ports, hc->max_slots, hc->csz, n_scratch, scratch_page_size);
     return 0;
+}
+
+/* Preserve DMA rings, interrupter, PP and change latches. Only R/S is
+ * set in USBCMD on this handoff. Do not toggle R/S during reset. */
+bool xhci_mp_set_run(xhci_hc_t* hc, bool run) {
+    if (!hc || hc->id || !hc->present || hc->failed || hc->num_ports != 6)
+        return false;
+    const uint32_t bad = USBSTS_CNR | USBSTS_HSE | USBSTS_HCE;
+    uint32_t sts = get32(hc->op + XHCI_USBSTS);
+    if (get32(hc->op + XHCI_USBCMD) != (run ? 0 : USBCMD_RUN) ||
+            (sts & bad) || (sts & USBSTS_HCH) != (run ? USBSTS_HCH : 0))
+        return false;
+    uint32_t cmd = run ? USBCMD_RUN : 0;
+    put32(hc->op + XHCI_USBCMD, cmd);
+    for (unsigned i = 0; i < 500; i++) {
+        sts = get32(hc->op + XHCI_USBSTS);
+        if (sts & bad) break;
+        if ((sts & USBSTS_HCH) == (run ? 0 : USBSTS_HCH) &&
+                get32(hc->op + XHCI_USBCMD) == cmd)
+            return true;
+        usleep(100);
+    }
+    return false;
+}
+
+/* Only after the one-shot HS2 sequence, still under usb_lock. An
+ * arriving device on port 3 is expected. Leave other new connections
+ * alone. No DMA allocator, slot or IRQ owner changes. */
+int xhci_mp_reset_unused(xhci_hc_t *hc, uint32_t *cmd, uint32_t *sts) {
+    if (!hc || hc->id || !hc->present || hc->failed || hc->num_ports != 6 ||
+            !hc->cmd || !hc->evt || !hc->dcbaa || !hc->erst_phys ||
+            hc->cmd_trb_phys || hc->cmd_enq || hc->evt_deq ||
+            hc->cmd_cycle != 1 || hc->evt_cycle != 1)
+        return 0;
+    for (unsigned i = 1; i <= hc->max_slots; i++)
+        if (hc->dcbaa[i] || hc->slot_dev[i]) return 0;
+    for (unsigned p = 1; p <= 6; p++) {
+        uint32_t sc = xhci_port_status(hc, p);
+        if ((p != 3 && sc != 0x2a0) || !(sc & PORTSC_PP) ||
+                (sc & (PORTSC_PR | PORTSC_OCC | PORTSC_OCA))) return 0;
+    }
+    *cmd = get32(hc->op + XHCI_USBCMD);
+    *sts = get32(hc->op + XHCI_USBSTS);
+    if (*cmd || !(*sts & USBSTS_HCH) ||
+            (*sts & (USBSTS_CNR | USBSTS_HSE | USBSTS_HCE))) return -1;
+    put32(hc->op + XHCI_USBCMD, USBCMD_HCRST);
+    uint64_t deadline = now_ms() + XHCI_RESET_TIMEOUT_MS;
+    do {
+        *cmd = get32(hc->op + XHCI_USBCMD);
+        *sts = get32(hc->op + XHCI_USBSTS);
+        if (!(*cmd & USBCMD_HCRST) && !(*sts & USBSTS_CNR)) {
+            if (*cmd || !(*sts & USBSTS_HCH) ||
+                    (*sts & (USBSTS_HSE | USBSTS_HCE))) return -1;
+            /* Discard any port-change event from the previous generation.
+             * Resample every port after RUN. */
+            memset(hc->evt, 0, EVT_BYTES);
+            program_rings(hc);
+            return 1;
+        }
+        usleep(100);
+    } while (now_ms() < deadline);
+    return -1;
+}
+
+bool xhci_mp_restore_ports(xhci_hc_t *hc) {
+    if (!hc || hc->id || !hc->present || hc->failed || hc->num_ports != 6)
+        return false;
+    for (unsigned p = 1; p <= 6; ++p) {
+        uint32_t sc = xhci_port_status(hc, p);
+        if (sc & (PORTSC_OCC | PORTSC_OCA)) return false;
+        if (!(sc & PORTSC_PP)) {
+            put32(hc->op + XHCI_PORTSC(p), (sc & PORTSC_PRESERVE) | PORTSC_PP);
+            sc = xhci_port_status(hc, p);
+            if (!(sc & PORTSC_PP) || (sc & (PORTSC_OCC | PORTSC_OCA))) return false;
+        }
+        port_record(&hc->history[p-1], sc);
+        if (sc & (PORTSC_CCS | PORTSC_CSC))
+            hc->port_change |= 1u << (p-1);
+    }
+    return true;
 }
 
 /* ---------------- root ports ---------------- */
@@ -743,7 +895,18 @@ uint32_t xhci_port_take_changes(xhci_hc_t* hc) {
 
     for (uint32_t p = 1; p <= hc->num_ports; ++p) {
         uint32_t sc = get32(hc->op + XHCI_PORTSC(p));
+        xhci_port_history_t *h = &hc->history[p - 1];
+        port_record(h, sc);
+        if (hc->fs3.enabled && p == 3 && (!(sc & PORTSC_CCS) || (sc & PORTSC_CSC)))
+            hc->fs3.next_request = 8;
+#ifdef GK_RVN_MP7
+        /* The bridge can signal CSC without a sampled disconnect. Do not
+         * let such noise continuously restart the timeout streak. */
+        if (!hc->id && hc->fs3.enabled && p == 3 && !(sc & PORTSC_CCS))
+            fs3_clear_delay(&hc->fs3);
+#endif
         if (sc & PORTSC_CSC) {
+            ++h->csc_acks;
             changes |= 1u << (p - 1);
             put32(hc->op + XHCI_PORTSC(p),
                     (sc & PORTSC_PRESERVE) | PORTSC_CSC);
@@ -752,7 +915,7 @@ uint32_t xhci_port_take_changes(xhci_hc_t* hc) {
     return changes;
 }
 
-int xhci_port_reset(xhci_hc_t* hc, int port) {
+static int port_reset(xhci_hc_t* hc, int port, bool after_bsr) {
     uint32_t sc = get32(hc->op + XHCI_PORTSC(port));
     if ((sc & PORTSC_CCS) == 0) {
         return -1;
@@ -762,12 +925,28 @@ int xhci_port_reset(xhci_hc_t* hc, int port) {
         return (int)PORTSC_SPEED(sc);
     }
 
+    /* Speed may be unknown until the first reset completes. Do not
+     * consume a disconnect/reconnect here: the scan owns the CSC latch. */
+    bool fs3 = hc->fs3.enabled && hc->id == 0 && port == 3 &&
+            (!PORTSC_SPEED(sc) || PORTSC_SPEED(sc) == XHCI_SPEED_FULL);
+    if (fs3) {
+        if (sc & (PORTSC_PR | PORTSC_CSC))
+            return -1;
+        if (sc & PORTSC_PRC) {
+            put32(hc->op + XHCI_PORTSC(port), (sc & PORTSC_PRESERVE) | PORTSC_PRC);
+            sc = get32(hc->op + XHCI_PORTSC(port));
+            if (!(sc & PORTSC_CCS) || (sc & (PORTSC_PR | PORTSC_PRC | PORTSC_CSC)))
+                return -1;
+        }
+    }
     put32(hc->op + XHCI_PORTSC(port), (sc & PORTSC_PRESERVE) | PORTSC_PR);
     uint64_t deadline = now_ms() + XHCI_RESET_TIMEOUT_MS;
     while (1) {
         xhci_process_events(hc);
         sc = get32(hc->op + XHCI_PORTSC(port));
-        if (sc & PORTSC_PRC) {
+        if (fs3 && (!(sc & PORTSC_CCS) || (sc & PORTSC_CSC)))
+            return -1;
+        if ((sc & PORTSC_PRC) && (!fs3 || !(sc & PORTSC_PR))) {
             put32(hc->op + XHCI_PORTSC(port),
                     (sc & PORTSC_PRESERVE) | PORTSC_PRC | PORTSC_PEC);
             break;
@@ -781,8 +960,23 @@ int xhci_port_reset(xhci_hc_t* hc, int port) {
     if ((sc & PORTSC_PED) == 0 || (sc & PORTSC_CCS) == 0) {
         return -1;
     }
-    usleep(50000);
+    /* Vary recovery on the descriptor-first path, including the reset
+     * before SET_ADDRESS. Retrying once per second otherwise still issues
+     * the first transaction exactly 50 ms after every new reset. */
+    fs3 = fs3 && PORTSC_SPEED(sc) == XHCI_SPEED_FULL;
+    usleep(fs3 && (hc->fs3.next_request || after_bsr) ? 200000 : 50000);
+    if (fs3) {
+        uint32_t end = get32(hc->op + XHCI_PORTSC(port));
+        if (!(end & PORTSC_CCS) || !(end & PORTSC_PED) ||
+                PORTSC_SPEED(end) != XHCI_SPEED_FULL ||
+                (end & (PORTSC_PR | PORTSC_PRC | PORTSC_CSC | PORTSC_PEC)))
+            return -1;
+    }
     return (int)PORTSC_SPEED(sc);
+}
+
+int xhci_port_reset(xhci_hc_t* hc, int port) {
+    return port_reset(hc, port, false);
 }
 
 /* ---------------- contexts ---------------- */
@@ -825,6 +1019,77 @@ static uint16_t default_mps0(int speed) {
     }
 }
 
+/* Like the USB 2.0 descriptor-first scheme in Linux hub_port_init():
+ * enable EP0 at address zero (BSR), learn bMaxPacketSize0, then reset
+ * just the physical port before SET_ADDRESS. This consumes three EP0
+ * TRBs, so reusing the initial dequeue would replay the old request. */
+static int fs3_read_default(xhci_dev_t *dev, uint32_t address_cmd) {
+    xhci_hc_t *hc = dev->hc;
+    xhci_fs_diag_t *d = &hc->fs3;
+    xhci_ep_t *ep0 = &dev->eps[1];
+    uint8_t desc[64];
+    /* The RVN bridge reports USB 1.01, bMaxPacketSize0=8. At address
+     * zero the VID is not yet known. Limit this probe to the gated,
+     * directly attached full-speed MP port and validate the reply. */
+    if (ep0->mps != 8 && ep0->mps != 64) return -1;
+    usb_setup_pkt_t request = {
+        .bmRequestType = USB_REQTYPE_STD_IN,
+        .bRequest = USB_REQ_GET_DESCRIPTOR,
+        .wValue = USB_DESC_DEVICE << 8,
+        .wLength = ep0->mps
+    };
+
+    ++d->bsr_attempts;
+    d->last_request = request.wLength;
+    if (d->last_request == 8) ++d->attempts8;
+    d->stage = "bsr";
+    d->desc_error = NULL;
+    d->desc_residue = 0;
+    d->desc_cc = d->bytes = d->addr_cc = d->mps = 0;
+#ifdef GK_RVN_MP7
+    d->wait_result = d->recovery_stage = NULL;
+    d->recovery_cmd_cc = d->dequeue_cc = 0;
+    d->recovery_cc = d->recovery_residue = 0;
+#endif
+    d->bsr_cc = xhci_cmd(hc, (uint32_t)dev->in_ctx_phys,
+            (uint32_t)(dev->in_ctx_phys >> 32), 0, address_cmd | TRB_BSR, NULL);
+    if (d->bsr_cc != CC_SUCCESS)
+        return -1;
+    d->stage = "descriptor";
+#ifdef GK_RVN_MP7
+    d->probing = true;
+#endif
+    d->bytes = xhci_control_xfer(dev, &request, desc, true);
+#ifdef GK_RVN_MP7
+    d->probing = d->recovering = false;
+    if (d->streak >= 2 && !hc->failed)
+        d->retry_ms = now_ms() + (2000u << (d->streak - 2));
+#else
+    d->desc_cc = ep0->comp_code;
+#endif
+    if (d->bytes < 0) return -1;
+    if (d->bytes < 8 || d->bytes > request.wLength ||
+            desc[0] != 18 || desc[1] != USB_DESC_DEVICE) {
+        d->stage = "invalid-header";
+        return -1;
+    }
+    d->mps = desc[7];
+    if (d->mps != 8 && d->mps != 16 && d->mps != 32 && d->mps != 64) {
+        d->stage = "invalid-mps";
+        return -1;
+    }
+    d->stage = "reset";
+    if (port_reset(hc, dev->root_port, true) != XHCI_SPEED_FULL)
+        return -1;
+    ep0->mps = d->mps;
+    uint32_t *ep = ictx(dev, 2);
+    ep[1] = (ep[1] & 0xffffu) | (d->mps << 16);
+    uint64_t next = (ep0->ring_phys + 16ull * ep0->enq) | ep0->cycle;
+    ep[2] = (uint32_t)next;
+    ep[3] = (uint32_t)(next >> 32);
+    return 0;
+}
+
 int xhci_device_attach(xhci_hc_t* hc, int root_port, int speed,
         const xhci_dev_t* parent_hub, int hub_port, xhci_dev_t* dev) {
     memset(dev, 0, sizeof(*dev));
@@ -853,6 +1118,10 @@ int xhci_device_attach(xhci_hc_t* hc, int root_port, int speed,
         }
     }
 
+    xhci_fs_diag_t *d = hc->fs3.enabled && hc->id == 0 && root_port == 3 &&
+            !parent_hub && speed == XHCI_SPEED_FULL ? &hc->fs3 : NULL;
+    unsigned probe = d ? d->next_request : 0;
+    if (d) d->stage = "arena";
     xhci_arena_t* arena = arena_take(hc);
     if (arena == NULL) {
         slog("xhci%d: out of device arenas\n", hc->id);
@@ -861,6 +1130,10 @@ int xhci_device_attach(xhci_hc_t* hc, int root_port, int speed,
 
     uint8_t slot_id = 0;
     int code = xhci_cmd(hc, 0, 0, 0, TRB_TYPE(TRB_ENABLE_SLOT), &slot_id);
+    if (d) {
+        d->slot = slot_id;
+        d->stage = "enable-slot";
+    }
     if (code != CC_SUCCESS || slot_id == 0 || slot_id > hc->max_slots) {
         slog("xhci%d: enable slot failed code=%d slot=%u\n",
                 hc->id, code, slot_id);
@@ -891,7 +1164,7 @@ int xhci_device_attach(xhci_hc_t* hc, int root_port, int speed,
     ep0->ring_phys = arena->bus + ARENA_OFF_EP0_RING;
     ep0->enq = 0;
     ep0->cycle = 1;
-    ep0->mps = default_mps0(speed);
+    ep0->mps = probe ? probe : default_mps0(speed);
 
     /* input context: address device with slot + EP0 */
     ictx_clear(dev);
@@ -911,9 +1184,45 @@ int xhci_device_attach(xhci_hc_t* hc, int root_port, int speed,
     hc->dcbaa[slot_id] = dev->dev_ctx_phys;
     hc->slot_dev[slot_id] = dev;
 
+    uint32_t addr_cmd = TRB_TYPE(TRB_ADDR_DEV) | ((uint32_t)slot_id << 24);
+    if (probe) {
+        d->next_request = 0;
+        if (fs3_read_default(dev, addr_cmd) < 0) {
+            if (probe == 8) {
+                d->stage8 = d->desc_error ? d->desc_error : d->stage;
+                d->cc8 = d->bsr_cc == CC_SUCCESS ? d->desc_cc : d->bsr_cc;
+            }
+            xhci_device_detach(dev);
+            return -1;
+        }
+    }
     code = xhci_cmd(hc, (uint32_t)dev->in_ctx_phys,
-            (uint32_t)(dev->in_ctx_phys >> 32), 0,
-            TRB_TYPE(TRB_ADDR_DEV) | ((uint32_t)slot_id << 24), NULL);
+            (uint32_t)(dev->in_ctx_phys >> 32), 0, addr_cmd, NULL);
+    if (d) {
+        d->stage = probe ? "address-after-bsr" : "address";
+        if (probe) {
+            d->addr_cc = code;
+            if (probe == 8) {
+                d->stage8 = code == CC_SUCCESS ? "ok" : "address";
+                d->cc8 = code;
+            }
+        } else {
+            ++d->direct_attempts;
+            d->direct_cc = code;
+            /* Use a fresh reset and slot on each scan. Alternate 8 and 64
+             * byte probes on direct transaction errors. A new attachment
+             * always starts at 8 regardless of the last failed attempt. */
+            if (code == CC_TX_ERR)
+                d->next_request = d->last_request == 8 ? 64 : 8;
+        }
+        if (code == CC_SUCCESS) {
+#ifdef GK_RVN_MP7
+            fs3_clear_delay(d);
+#endif
+            d->stage = probe ? "ok-bsr" : "ok";
+            usleep(10000);
+        }
+    }
     if (code != CC_SUCCESS) {
         slog("xhci%d: address device slot=%u failed code=%d\n",
                 hc->id, slot_id, code);
@@ -1067,9 +1376,19 @@ static void ep_recover(xhci_dev_t* dev, uint32_t dci) {
         return;
     }
 
+#ifdef GK_RVN_MP7
+    xhci_fs_diag_t *diag = fs3_probe(dev, dci);
+    if (diag) {
+        diag->recovering = true;
+        ++diag->recoveries;
+    }
+#endif
     code = xhci_cmd(hc, 0, 0, 0,
             TRB_TYPE(was_in_flight ? TRB_STOP_EP : TRB_RESET_EP) |
             (dci << 16) | ((uint32_t)dev->slot_id << 24), NULL);
+#ifdef GK_RVN_MP7
+    if (diag) diag->recovery_cmd_cc = code;
+#endif
     if (code != CC_SUCCESS) {
         slog("xhci%d: %s ep recovery failed slot=%u dci=%u code=%d\n",
                 hc->id, was_in_flight ? "stop" : "reset",
@@ -1093,6 +1412,9 @@ static void ep_recover(xhci_dev_t* dev, uint32_t dci) {
     code = xhci_cmd(hc, (uint32_t)deq, (uint32_t)(deq >> 32), 0,
             TRB_TYPE(TRB_SET_TR_DEQ) |
             (dci << 16) | ((uint32_t)dev->slot_id << 24), NULL);
+#ifdef GK_RVN_MP7
+    if (diag) diag->dequeue_cc = code;
+#endif
     if (code != CC_SUCCESS) {
         slog("xhci%d: set dequeue failed slot=%u dci=%u code=%d\n",
                 hc->id, dev->slot_id, dci, code);
@@ -1148,7 +1470,27 @@ int xhci_control_xfer(xhci_dev_t* dev, const usb_setup_pkt_t* setup,
     ep0->in_flight = true;
     ring_doorbell(dev->hc, dev->slot_id, 1);
 
-    if (ep_wait(dev, ep0, XHCI_CTRL_TIMEOUT_MS) != 0) {
+    int waited = ep_wait(dev, ep0, XHCI_CTRL_TIMEOUT_MS);
+#ifdef GK_RVN_MP7
+    xhci_fs_diag_t *diag = fs3_probe(dev, 1);
+    if (diag) {
+        /* Capture before recovery re-enters the event loop. No completion
+         * on timeout or a dead controller means no original CC (zero). */
+        if (!waited) {
+            diag->wait_result = "event";
+            diag->desc_cc = ep0->comp_code;
+            fs3_clear_delay(diag);
+        } else if (dev->hc->failed) {
+            diag->wait_result = diag->desc_error = "fatal";
+            ++diag->fatals;
+        } else {
+            diag->wait_result = diag->desc_error = "timeout";
+            ++diag->timeouts;
+            if (diag->streak < 4) ++diag->streak;
+        }
+    }
+#endif
+    if (waited != 0) {
         slog("xhci%d: ctrl timeout slot=%u req=%02x/%02x\n", dev->hc->id,
                 dev->slot_id, setup->bmRequestType, setup->bRequest);
         ep_recover(dev, 1);

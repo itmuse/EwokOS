@@ -10,6 +10,7 @@
 #include <bsp/xhci.h>
 #include <bsp/dwc3.h>
 #include <stdlib.h>
+#include <stdio.h>
 #include <stdint.h>
 #include <stdbool.h>
 #include <string.h>
@@ -121,6 +122,15 @@ static bool _inited = false;
 /* xHCI state: present controllers + per-controller activity (see
    bsp_usb_poll: a controller with no attached device and no pending
    teardown is skipped so an idle port does not burn event-ring polls) */
+#ifdef GK_RVN_KB12
+static dwc3_mp_state_t _mp;
+#ifdef GK_RVN_QMP
+static dwc3_qmp_t _qmp;
+#endif
+#ifdef GK_RVN_HS2
+static dwc3_hs2_reset_t _hs2_reset;
+#endif
+#endif
 static xhci_hc_t _xhcs[BSP_USB_NUM_XHC];
 static uint32_t _xhc_dev_count[BSP_USB_NUM_XHC];
 static bool _xhc_dirty[BSP_USB_NUM_XHC];
@@ -308,6 +318,10 @@ static int qcom8gen3_xhci_start(int i) {
     uint32_t cap;
     uint32_t first_port = 1;
 
+#ifdef GK_RVN_KB12
+    if (i == 0)
+        _mp = (dwc3_mp_state_t){0};
+#endif
     /* usb2 is the fixed host block; only the two USB-C cores are DRD. */
     if (i != 0 && dwc3_host_prepare(i, va) != 0)
         return -1;
@@ -318,10 +332,51 @@ static int qcom8gen3_xhci_start(int i) {
         slog("bsp_usb: qcom8gen3 xhci%d unavailable\n", i);
         return -1;
     }
+#ifdef GK_RVN_QMP
+    if (i == 0) {
+        dwc3_qmp_init(&_qmp, va);
+        slog("bsp_usb: qmp stage=%s ok=%u clk=%x rst=%x phy=%x\n",
+                _qmp.stage ? _qmp.stage : "none", _qmp.ok,
+                _qmp.clk_fail, _qmp.rst_fail, _qmp.phy_fail);
+    }
+#endif
     if (xhci_init(&_xhcs[i], i, va) != 0) {
         slog("bsp_usb: qcom8gen3 xhci%d init failed\n", i);
         return -1;
     }
+#ifdef GK_RVN_KB12
+    if (i == 0) {
+        xhci_hc_t *hc = &_xhcs[i];
+#ifdef GK_RVN_HS2
+        dwc3_mp_prepare(va, hc->num_ports, &_mp);
+        hc->fs3.enabled = _mp.source && _mp.stage && !strcmp(_mp.stage, "ready");
+        if (hc->fs3.enabled) hc->fs3.next_request = 8;
+        /* Require PP and RxDetect on every port, with no pending changes,
+         * enable, reset, overcurrent or device. Do not rely on port order. */
+        int idle = _mp.stage && !strcmp(_mp.stage, "ready");
+        for (unsigned p = 0; idle && p < hc->num_ports; ++p) {
+            /* The startup sample can still be transitioning from power-on.
+             * Reject any connection or change there; require idle now. */
+            if ((hc->history[p].boot & 0x00fe001bu) ||
+                    xhci_port_status(hc, p + 1) != 0x2a0u)
+                idle = 0;
+        }
+        dwc3_mp_refclk(&_mp, idle);
+#else
+        /* The dedicated MateBook binary can use the firmware's live host.
+         * No clock votes, PHY writes or controller recovery in this mode. */
+        hc->fs3.enabled = hc->num_ports == 6;
+        if (hc->fs3.enabled) hc->fs3.next_request = 8;
+        _mp.source = "matebook";
+        _mp.stage = "firmware";
+#endif
+#ifdef GK_RVN_QMP
+        dwc3_qmp_post_reset(&_qmp, va);
+        slog("bsp_usb: qmp post-reset pipe=%x/%x\n",
+                _qmp.gusb3pipe[0], _qmp.gusb3pipe[1]);
+#endif
+    }
+#endif
     _xhc_dirty[i] = true;
     _xhc_ports[i] = _xhcs[i].num_ports;
     for (int j = 0; j < i; ++j)
@@ -350,6 +405,14 @@ static int xhci_bring_up(void) {
         }
         _xhc_mapped[i] = true;
         if (qcom8gen3_xhci_start(i) == 0) {
+#ifdef GK_RVN_HS2
+            /* Only the initial RAMFS owner can arm the one-shot. */
+            if (i == 0 && _mp.source && !strcmp(_mp.source, "marker") &&
+                    _mp.before == 15 && !_mp.after && !_mp.skipped &&
+                    _mp.clock_stage && !strcmp(_mp.clock_stage, "unchanged") &&
+                    dwc3_hs2_reset_gate())
+                _hs2_reset.reason = "pending";
+#endif
             ++found;
         }
         else {
@@ -397,6 +460,12 @@ int bsp_usb_reinit(void) {
         return -1;
     }
 
+#ifdef GK_RVN_HS2
+    if (_hs2_reset.reason && !_hs2_reset.consumed) {
+        _hs2_reset.consumed = 1;
+        _hs2_reset.reason = "host-reinit";
+    }
+#endif
     bsp_usb_bt_reset();
 
     (void)uhci_reinit();
@@ -448,6 +517,183 @@ void bsp_usb_poll(void) {
 
 /* ---- root ports (flat 1-based across all controllers) ---- */
 
+#ifdef GK_RVN_KB12
+#ifdef GK_RVN_HS2
+static int hs2_mp_idle(void) {
+    xhci_hc_t *hc = &_xhcs[0];
+    if (!_xhc_mapped[0] || !hc->present || hc->failed || hc->base != XHCI_BAR_VA_BASE ||
+            hc->num_ports != 6 || _xhc_ports[0] != 6 || _xhc_dev_count[0] || hc->port_change)
+        return 0;
+    if (_msc.claimed && (!_msc.dev || !_msc.dev->on_xhci ||
+            (_msc.dev->xdev.hc != &_xhcs[1] && _msc.dev->xdev.hc != &_xhcs[2])))
+        return 0;
+    for (unsigned p = 1; p <= 6; p++) {
+        if (xhci_port_status(hc, p) != 0x2a0u)
+            return 0;
+    }
+    return 1;
+}
+
+static int hs2_reset_idle(void) {
+    xhci_hc_t *hc = &_xhcs[0];
+    if (!hs2_mp_idle() || !hc->dcbaa || !hc->evt || hc->cmd_trb_phys ||
+        hc->cmd_enq || hc->evt_deq || hc->fs3.stage || _mp.hs2.result ||
+        get32(hc->op) != (_hs2_reset.halted ? 0u : 1u) ||
+        get32(hc->op + 4) != (_hs2_reset.halted ? 1u : 0u) ||
+        (__atomic_load_n(&_xhc_irq_pending, __ATOMIC_ACQUIRE) & 1u) ||
+        (*(volatile uint32_t *)(hc->evt + 3) & 1u) == hc->evt_cycle)
+        return 0;
+    for (unsigned i = 1; i <= hc->max_slots; i++)
+        if (hc->slot_dev[i] || hc->dcbaa[i]) return 0;
+    for (unsigned i = 0; i < 6; i++) {
+        const xhci_port_history_t *h = &hc->history[i];
+        if (h->boot != 0x2a0 || h->seen_flags || h->psc_events || h->csc_acks ||
+            h->rises || h->falls || h->last_change) return 0;
+    }
+    return 1;
+}
+
+static int hs2_halt(void) {
+    return xhci_mp_set_run(&_xhcs[0], false);
+}
+
+static int hs2_resume(xhci_hc_t *hc, dwc3_hs2_reset_t *s) {
+    int reset = 0;
+    if (!strcmp(s->reason, "ok")) {
+        reset = xhci_mp_reset_unused(hc, &s->cmd, &s->status);
+        if (reset < 0) {
+            s->reset_stage = "failed";
+            return 0;
+        }
+        s->reset_stage = reset ? "restore" : "skipped";
+        if (reset && !dwc3_mp_after_reset(s, hc->base)) return 0;
+    }
+    if (reset) s->reset_stage = "run";
+    s->resumed = xhci_mp_set_run(hc, true);
+    if (!s->resumed) return 0;
+    if (reset) {
+        s->reset_stage = "ports";
+        if (!xhci_mp_restore_ports(hc)) return 0;
+        if (_xhc_irq_registered[0]) xhci_irq_enable(hc);
+        s->reset_stage = "ok";
+    }
+    return 1;
+}
+
+int bsp_usb_hs2(char *buf, int size, int recover) {
+    if (!buf || size <= 0)
+        return 0;
+    buf[0] = 0;
+    if (recover == 2) {
+        if (!_hs2_reset.consumed && _hs2_reset.reason) {
+            xhci_hc_t *hc = &_xhcs[0];
+            dwc3_hs2_reset_once(&_hs2_reset, XHCI_BAR_VA_BASE, hs2_reset_idle, hs2_halt);
+            if (_hs2_reset.halted) {
+                if (!hs2_resume(hc, &_hs2_reset)) _hs2_reset.reason = "resume";
+                else _xhc_dirty[0] = true;
+            }
+            /* Preserve flat USB-C numbering on an HC0 timeout. */
+            if (!strcmp(_hs2_reset.reason, "halt") ||
+                    !strcmp(_hs2_reset.reason, "resume")) {
+                hc->failed = true;
+                hc->present = false;
+            }
+        }
+        return dwc3_hs2_reset_report(&_hs2_reset, buf, size);
+    }
+    if (recover != 0 && recover != 1)
+        return 0;
+    dwc3_hs2_command(&_mp, XHCI_BAR_VA_BASE, hs2_mp_idle, recover);
+    return dwc3_hs2_report(&_mp.hs2, buf, size);
+}
+#endif
+
+/* Snapshot only. xhci_port_take_changes() would acknowledge CSC and
+ * steal a pending hotplug event from the normal enumeration loop. */
+int bsp_usb_port_status(char *buf, int size) {
+    if (!buf || size <= 0)
+        return 0;
+    int used = 0;
+    unsigned root = 1;
+    buf[0] = 0;
+#define APPEND(...) do { \
+        int n = snprintf(buf + used, size - used, __VA_ARGS__); \
+        if (n < 0) { buf[used] = 0; return used; } \
+        if (n >= size - used) { buf[size - 1] = 0; return size - 1; } \
+        used += n; \
+    } while (0)
+    APPEND("mp=%s usb2_susphy=%x->%x skip=%x source=%s\n", _mp.stage ? _mp.stage : "not-started",
+            _mp.before, _mp.after, _mp.skipped, _mp.source ? _mp.source : "none");
+#ifdef GK_RVN_HS2
+    if (_hs2_reset.reason)
+        used += dwc3_hs2_reset_report(&_hs2_reset, buf + used, size - used);
+    if (_mp.hs2.result) {
+        dwc3_hs2_t cached = _mp.hs2;
+        cached.cached = 1;
+        used += dwc3_hs2_report(&cached, buf + used, size - used);
+    }
+    if (_mp.clock_stage) {
+        APPEND("gcc=%s gdsc=%08x master=%08x utmi=%08x reset=%x req=%x fail=%x invalid=%x\n",
+                _mp.clock_stage, _mp.gdsc, _mp.master, _mp.utmi,
+                _mp.reset, _mp.requested, _mp.failed, _mp.invalid);
+        for (unsigned i = 0; i < 4; i++)
+            APPEND("hs%u_ref=%08x->%08x ", i, _mp.ref_before[i], _mp.ref_after[i]);
+        APPEND("\n");
+    }
+#endif
+#ifdef GK_RVN_QMP
+    if (_qmp.stage) {
+        char qmp[256];
+        int n = dwc3_qmp_report(&_qmp, qmp, sizeof qmp);
+        if (n > 0)
+            APPEND("%s", qmp);
+    }
+#endif
+    for (int i = 0; i < BSP_USB_NUM_XHC; ++i) {
+        xhci_hc_t *hc = &_xhcs[i];
+        APPEND("hc%d %s mapped=%d present=%d failed=%d ports=%u\n",
+                i, QCOM8GEN3_XHCI_NAME[i], _xhc_mapped[i], hc->present,
+                hc->failed, _xhc_ports[i]);
+        const xhci_fs_diag_t *d = &hc->fs3;
+        if (i == 0 && d->stage)
+            APPEND("fs3=%s slot=%u direct=%u direct_cc=%d bsr=%u bsr_cc=%d desc_cc=%d bytes=%d mps=%u addr_cc=%d retry=%u ep0=%s residue=%u request=%u next=%u bsr8=%u stage8=%s cc8=%d\n",
+                    d->stage, d->slot, d->direct_attempts, d->direct_cc,
+                    d->bsr_attempts, d->bsr_cc, d->desc_cc, d->bytes, d->mps,
+                    d->addr_cc, (unsigned)(d->next_request != 0),
+                    d->desc_error ? d->desc_error : "none", d->desc_residue,
+                    d->last_request, d->next_request, d->attempts8,
+                    d->stage8 ? d->stage8 : "none", d->cc8);
+#ifdef GK_RVN_MP7
+        if (i == 0 && d->stage) {
+            uint64_t now = kernel_tic_ms(0);
+            APPEND("fs3-wait=%s timeout=%u fatal=%u recoveries=%u recover_cc=%u recover_ep0=%s recover_residue=%u cmd_cc=%d deq_cc=%d streak=%u defer_ms=%u skipped=%u\n",
+                    d->wait_result ? d->wait_result : "none", d->timeouts, d->fatals,
+                    d->recoveries, d->recovery_cc, d->recovery_stage ? d->recovery_stage : "none",
+                    d->recovery_residue, d->recovery_cmd_cc, d->dequeue_cc, d->streak,
+                    d->retry_ms > now ? (unsigned)(d->retry_ms - now) : 0, d->skipped);
+        }
+#endif
+        for (unsigned p = 1; p <= _xhc_ports[i]; ++p, ++root) {
+            if (!_xhc_mapped[i] || !hc->present || hc->failed || p > hc->num_ports)
+                continue;
+            uint32_t sc = xhci_port_status(hc, p);
+            APPEND("root=%u hc=%d port=%u PORTSC=%08x ccs=%u pp=%u ped=%u pls=%u speed=%u csc=%u oc=%u",
+                    root, i, p, sc, sc & 1, (sc >> 9) & 1, (sc >> 1) & 1,
+                    (sc >> 5) & 15, (sc >> 10) & 15, (sc >> 17) & 1, (sc >> 3) & 1);
+            if (!i) {
+                const xhci_port_history_t *h = &hc->history[p - 1];
+                APPEND(" boot=%08x psc=%u acks=%u up=%u down=%u seen_ccs=%u seen=%08x change=%08x",
+                        h->boot, h->psc_events, h->csc_acks, h->rises, h->falls,
+                        h->seen_flags & 1u, h->seen_flags, h->last_change);
+            }
+            APPEND("\n");
+        }
+    }
+#undef APPEND
+    return used;
+}
+
+#endif
 int bsp_usb_root_port_count(void) {
     return uhci_port_count() + xhci_port_count();
 }
@@ -483,6 +729,13 @@ uint32_t bsp_usb_root_port_changes(void) {
     {
         int shift = count;
         for (int i = 0; i < BSP_USB_NUM_XHC; ++i) {
+#ifdef GK_RVN_KB12
+            /* On an empty MP host the normal poll skips the event ring
+             * unless an IRQ arrived. Drain at scan cadence too: IRQ-less
+             * firmware can post PSC events even for a short-lived attach. */
+            if (!i && _xhcs[0].fs3.enabled && _xhcs[i].present && !_xhc_dev_count[i])
+                xhci_process_events(&_xhcs[i]);
+#endif
             if (_xhcs[i].present)
                 changes |= xhci_port_take_changes(&_xhcs[i]) << shift;
             shift += (int)_xhc_ports[i];
@@ -490,6 +743,19 @@ uint32_t bsp_usb_root_port_changes(void) {
     }
     return changes;
 }
+
+#ifdef GK_RVN_MP7
+/* No delay inside the shared USB service lock. The host loop calls this
+ * only before attempting a fresh root reset, after sampling CCS. */
+bool bsp_usb_root_port_deferred(int port) {
+    int local;
+    if (flat_to_xhc(port, &local) != &_xhcs[0] || local != 3) return false;
+    xhci_fs_diag_t *d = &_xhcs[0].fs3;
+    if (!d->enabled || !d->retry_ms || kernel_tic_ms(0) >= d->retry_ms) return false;
+    ++d->skipped;
+    return true;
+}
+#endif
 
 int bsp_usb_root_port_reset(int port) {
     int hc_port;

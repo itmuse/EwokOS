@@ -24,3 +24,24 @@ For a test image the EFI makefile takes drivers/8gen3/usbhostd from
 qcom/8gen3/system/build_aarch64. Stage the replacement at that path before
 rebuilding the initramfs. Changing only the persistent root does not
 replace the early controller owner retained across switchroot.
+
+## RVN-KB12 internal USB keyboard
+
+Adapted from the Gaokun3 hardwares branch claude/gk-rvn-qmp at b663eaac.
+The MateBook target builds its own xHCI, DWC3 and BSP USB objects.
+Only the six-port internal controller's direct full-speed device on root
+port 3 gets the eight-byte EP0 prefix, descriptor recovery and deferred
+retry policy. The USB-C controllers and external hubs keep their normal
+enumeration path. The default profile relies on firmware for the PHYs.
+Port snapshots use the existing USB lock and leave change bits pending.
+
+The separate experimental build options GK_RVN_HS2=1 and, additionally,
+GK_RVN_QMP=1 compile hardware bring-up paths. HS2 can change suspend
+and clock settings on a matched board. The one-shot HS2 reset and QMP
+initialization retain the source runtime gates. No experiment markers
+are installed by this target. Keep the default firmware profile for normal
+builds. A successful host simulation cannot establish that the internal
+controller clock advances or the keyboard enumerates on a real tablet.
+
+The host-only test target includes simulated controllers, descriptor
+errors, hotplug, delay handling, PHY guards, QMP and MSC regression tests.
