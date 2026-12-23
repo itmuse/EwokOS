@@ -12,7 +12,8 @@ TASK = tjs
 TARGET = $(SDK_DIR)/rootfs/bin/$(TASK)
 
 DEPS_DIR ?= third_party
-QUICKJS_DIR ?= $(DEPS_DIR)/quickjs-ng
+QUICKJS_LIB = $(SDK_DIR)/lib/libquickjs.a
+QUICKJS_H = $(SDK_DIR)/include/quickjs.h
 LIBUV_DIR ?= $(DEPS_DIR)/libuv
 TXIKI_DIR ?= $(DEPS_DIR)/txiki.js
 OBJ_DIR = $(ARCH)/$(HW)/obj
@@ -21,22 +22,18 @@ OBJ_DIR = $(ARCH)/$(HW)/obj
 # types private to this build.
 TJS_CFLAGS = -Icompat/include -Icompat -I$(OBJ_DIR)/txiki $(CFLAGS) \
 	-std=gnu11 -D__ewokos__=1 -DNDEBUG -D_FILE_OFFSET_BITS=64 \
-	-I$(QUICKJS_DIR) -I$(LIBUV_DIR)/include -I$(LIBUV_DIR)/src \
+	-I$(LIBUV_DIR)/include -I$(LIBUV_DIR)/src \
 	-I$(LIBUV_DIR)/src/unix -I$(SDK_DIR)/include
 
 TXIKI_CFLAGS = -Icompat/include -Icompat -I$(OBJ_DIR)/txiki $(CFLAGS) \
 	-std=gnu11 -D__ewokos__=1 -DNDEBUG -D_FILE_OFFSET_BITS=64 \
 	-DWOLFSSL_USER_SETTINGS -DMINIZ_NO_STDIO \
 	-I$(SDK_DIR)/include/libwebsockets-upstream \
-	-I$(TXIKI_DIR)/src -I$(TXIKI_DIR)/deps/ada -I$(TXIKI_DIR)/deps/miniz -I$(QUICKJS_DIR) \
+	-I$(TXIKI_DIR)/src -I$(TXIKI_DIR)/deps/ada -I$(TXIKI_DIR)/deps/miniz \
 	-I$(LIBUV_DIR)/include -I$(SDK_DIR)/include \
 	-ffunction-sections -fdata-sections \
 	-include compat/txiki_ewokos_config.h \
-	-include compat/uv_ewokos_compat.h \
-	-include compat/quickjs_ewokos_shim.h
-
-QJS_SRCS = quickjs.c libregexp.c libunicode.c dtoa.c
-QJS_OBJS = $(addprefix $(OBJ_DIR)/qjs/,$(QJS_SRCS:.c=.o))
+	-include compat/uv_ewokos_compat.h
 
 UV_SRCS = \
 	src/alloc.c \
@@ -171,7 +168,7 @@ ADA_CXXFLAGS = -march=armv8-a -mno-outline-atomics -O2 -std=c++20 \
 	-ffunction-sections -fdata-sections -DNDEBUG \
 	-I$(TXIKI_DIR)/deps/ada
 
-OBJS = $(QJS_OBJS) $(UV_OBJS) $(COMPAT_OBJS) $(TXIKI_OBJS) $(NET_OBJS) \
+OBJS = $(UV_OBJS) $(COMPAT_OBJS) $(TXIKI_OBJS) $(NET_OBJS) \
 	$(ADA_OBJ) $(TXIKI_STUB_OBJ)
 
 LIBGCC := $(shell $(CC) -print-libgcc-file-name)
@@ -180,8 +177,8 @@ LIBSTDCXX := $(shell $(CXX) -print-file-name=libstdc++.a)
 all: deps-check $(TARGET)
 
 deps-check:
-	@if [ ! -f "$(QUICKJS_DIR)/quickjs.c" ]; then \
-		echo "missing $(QUICKJS_DIR); run ./scripts/fetch_deps.sh"; exit 1; \
+	@if [ ! -f "$(QUICKJS_LIB)" ] || [ ! -f "$(QUICKJS_H)" ]; then \
+		echo "missing QuickJS-ng in $(SDK_DIR); rebuild the target x_sys first"; exit 1; \
 	fi
 	@if [ ! -f "$(LIBUV_DIR)/include/uv.h" ]; then \
 		echo "missing $(LIBUV_DIR); run ./scripts/fetch_deps.sh"; exit 1; \
@@ -212,11 +209,11 @@ deps-check:
 		echo "missing wolfSSL in $(SDK_DIR); build the SDK network libs (e.g. make -C porting.qemu/system x_sys)"; exit 1; \
 	fi
 
-$(TARGET): $(OBJS)
+$(TARGET): $(OBJS) $(QUICKJS_LIB)
 	@mkdir -p $(dir $(TARGET))
 	$(LD) -Ttext=100 --gc-sections $(OBJS) -o $(TARGET) \
 		$(LDFLAGS) \
-		--start-group -lsocket -lewoksys -lc -lgloss -lm -lwolfssl -lwebsockets-upstream \
+		--start-group $(QUICKJS_LIB) -lsocket -lewoksys -lc -lgloss -lm -lwolfssl -lwebsockets-upstream \
 		-lx -ltinyjson $(EWOK_LIB_GRAPH) \
 		$(LIBSTDCXX) --end-group \
 		$(LIBGCC)
@@ -230,9 +227,7 @@ $(TXIKI_VERSION_H): $(TXIKI_DIR)/src/version.h.in
 
 $(TXIKI_OBJS): $(TXIKI_VERSION_H)
 
-$(OBJ_DIR)/qjs/%.o: $(QUICKJS_DIR)/%.c
-	@mkdir -p $(dir $@)
-	$(CC) $(TJS_CFLAGS) -include compat/quickjs_ewokos_shim.h -c $< -o $@
+$(TXIKI_OBJS) $(NET_OBJS) $(TXIKI_STUB_OBJ): $(QUICKJS_H) Makefile
 
 $(OBJ_DIR)/uv/%.o: $(LIBUV_DIR)/%.c
 	@mkdir -p $(dir $@)

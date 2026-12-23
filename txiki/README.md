@@ -10,7 +10,8 @@ in the parent EwokOS checkout for the networking configuration.
 
 A static `/bin/tjs` assembled from:
 
-- **QuickJS-ng** at `7b5f588e` (the revision txiki.js pins)
+- **QuickJS-ng 0.17.0** at `7b5f588e` from the EwokOS SDK. Both `nsh` and
+  `tjs` link `libquickjs.a` from `system/basic/libs/quickjs`.
 - **libuv** at `dd9f081c` (the revision txiki.js pins), with the EwokOS
   platform patch in `patches/libuv-ewokos.patch`
 - **txiki.js** at `4cf1ecce`, with patches for stack sizing, decompression, file watching and XWin in
@@ -65,7 +66,7 @@ progress while libuv has several fds polled.
 ## Build
 
 Run these commands from the EwokOS root with the AArch64 bare-metal GCC
-toolchain on PATH. The first step downloads three pinned Git checkouts into
+toolchain on PATH. The first step downloads two pinned Git checkouts into
 `projects/txiki/third_party/` and applies the EwokOS patches. Re-running the
 script checks the pins and leaves unrelated or mismatched directories intact.
 
@@ -93,9 +94,9 @@ The binaries are staged under `system/build_aarch64/<HW>/rootfs/bin`.
 Use the board's normal packaging steps after staging. The two targets keep
 separate objects under `projects/txiki/aarch64/<HW>/`.
 
-For an existing SDK with libwebsockets already installed, use
+For an existing SDK with QuickJS-ng and libwebsockets already installed, use
 `make -C projects/txiki HW=virt` directly. To use pre-patched dependencies,
-set `DEPS_DIR` or `QUICKJS_DIR`, `LIBUV_DIR` and `TXIKI_DIR` on the make
+set `DEPS_DIR` or both `LIBUV_DIR` and `TXIKI_DIR` on the make
 command line.
 
 ## Run in QEMU
@@ -376,14 +377,13 @@ against them directly instead of a socket header overlay:
 
 ```text
 Makefile                 EwokOS build rules
-scripts/fetch_deps.sh    pinned dependency fetch (quickjs-ng, libuv, txiki.js)
+scripts/fetch_deps.sh    pinned dependency fetch (libuv, txiki.js)
 third_party/             ignored checkouts of the pinned dependencies
 patches/
   libuv-ewokos.patch     libuv platform branches
   txiki-ewokos.patch     stack size, decompression, file watching and XWin
 compat/                  EwokOS <-> POSIX compatibility layer
   include/               statfs/ifaddrs/spawn overlays
-  quickjs_ewokos_shim.h  alloca / expm1 / log1p / signbit declarations
   uv_ewokos_compat.h     missing POSIX declarations + errno sign fix
   uv_ewokos_glue.c       uv_exepath, uv__random_ewokos, memory/CPU/uptime
   uv_ewokos_stubs.c      libc/pthread/C++ runtime stubs

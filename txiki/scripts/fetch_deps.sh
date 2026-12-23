@@ -1,17 +1,13 @@
 #!/bin/sh
 # Fetch the pinned dependencies for the EwokOS txiki.js build.
 #
-# The dependencies are deliberately not vendored: QuickJS-ng and libuv are
-# large upstream trees.  This script pins the exact revisions txiki.js uses
-# and applies the EwokOS patches to libuv and txiki.js.
+# QuickJS-ng is built with the EwokOS SDK. Only libuv and txiki.js
+# require external checkouts and EwokOS patches.
 
 set -eu
 
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 DEPS_DIR=${DEPS_DIR:-"$ROOT/third_party"}
-
-QUICKJS_URL=https://github.com/quickjs-ng/quickjs.git
-QUICKJS_REV=7b5f588e0f9b643e2996f291bfc861abeaceddc2
 
 LIBUV_URL=https://github.com/libuv/libuv.git
 LIBUV_REV=dd9f081cc55a4d83e2a976848d074f28ee5f34eb
@@ -42,7 +38,6 @@ fetch_repo() {
 }
 
 mkdir -p "$DEPS_DIR"
-fetch_repo "$DEPS_DIR/quickjs-ng" "$QUICKJS_URL" "$QUICKJS_REV"
 fetch_repo "$DEPS_DIR/libuv" "$LIBUV_URL" "$LIBUV_REV"
 fetch_repo "$DEPS_DIR/txiki.js" "$TXIKI_URL" "$TXIKI_REV"
 
