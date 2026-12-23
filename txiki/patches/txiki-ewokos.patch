@@ -1,0 +1,128 @@
+diff --git a/src/mod_fswatch.c b/src/mod_fswatch.c
+index 4e25912..bb5e405 100644
+--- a/src/mod_fswatch.c
++++ b/src/mod_fswatch.c
+@@ -202,7 +202,7 @@ static JSValue tjs_fs_watch(JSContext *ctx, JSValue this_val, int argc, JSValue
+         JS_FreeCString(ctx, path);
+         JS_FreeValue(ctx, obj);
+         tjs__free(fw);
+-        return JS_ThrowPlainError(ctx, "couldn't initialize handle");
++        return tjs_throw_errno(ctx, r);
+     }
+
+     r = uv_fs_event_start(&fw->handle, uv__fs_event_cb, path, UV_FS_EVENT_RECURSIVE);
+diff --git a/src/vm.c b/src/vm.c
+index e917391..c2105b2 100644
+--- a/src/vm.c
++++ b/src/vm.c
+@@ -39,7 +39,10 @@
+ #include <windows.h>
+ #endif
+
+-#ifdef NDEBUG
++#ifdef __ewokos__
++/* EwokOS runs the main thread on a 512 KiB stack (16K pages x 32). */
++#define TJS__DEFAULT_STACK_SIZE (384 * 1024)
++#elif defined(NDEBUG)
+ #define TJS__DEFAULT_STACK_SIZE (1024 * 1024)
+ #else
+ #define TJS__DEFAULT_STACK_SIZE (2 * 1024 * 1024)
+diff --git a/src/mod_miniz.c b/src/mod_miniz.c
+index 88718f7..49badc2 100644
+--- a/src/mod_miniz.c
++++ b/src/mod_miniz.c
+@@ -322,6 +322,8 @@ struct TJSDecompressor {
+     int gzip_state;
+     TBuf header_buf;
+     TBuf trailer_buf;
++    bool deflate_detect;
++    TBuf probe_buf;
+     mz_ulong crc32;
+     mz_ulong total_out;
+ };
+@@ -429,19 +431,14 @@ TJSDecompressor *tjs__decompressor_create(JSContext *ctx, const char *format) {
+         d->gzip_state = GZIP_STATE_HEADER;
+         tbuf_init(ctx, &d->header_buf);
+         tbuf_init(ctx, &d->trailer_buf);
++    } else if (fmt == FORMAT_DEFLATE) {
++        /* HTTP "deflate" is specified as zlib-wrapped, but raw-deflate
++         * servers exist.  Defer the choice until the first two bytes are
++         * available. */
++        d->deflate_detect = true;
++        tbuf_init(ctx, &d->probe_buf);
+     } else {
+-        int window_bits;
+-        switch (fmt) {
+-            case FORMAT_DEFLATE_RAW:
+-                window_bits = -MZ_DEFAULT_WINDOW_BITS;
+-                break;
+-            case FORMAT_DEFLATE:
+-            default:
+-                window_bits = MZ_DEFAULT_WINDOW_BITS;
+-                break;
+-        }
+-
+-        int ret = mz_inflateInit2(&d->stream, window_bits);
++        int ret = mz_inflateInit2(&d->stream, -MZ_DEFAULT_WINDOW_BITS);
+         if (ret != MZ_OK) {
+             js_free(ctx, d);
+             return NULL;
+@@ -510,6 +507,28 @@ int tjs__decompressor_decompress(TJSDecompressor *d, const uint8_t *in, size_t i
+             d->gzip_state = GZIP_STATE_DONE;
+         }
+     } else {
++        if (d->deflate_detect) {
++            if (tbuf_put(&d->probe_buf, in, in_len) != 0) {
++                return -1;
++            }
++            if (d->probe_buf.size < 2) {
++                return 0;
++            }
++
++            const uint8_t *p = d->probe_buf.buf;
++            bool zlib_wrapped = (p[0] & 0x0f) == 8 && ((((unsigned int) p[0] << 8) | p[1]) % 31) == 0;
++            int ret = mz_inflateInit2(&d->stream,
++                                      zlib_wrapped ? MZ_DEFAULT_WINDOW_BITS : -MZ_DEFAULT_WINDOW_BITS);
++            if (ret != MZ_OK) {
++                return -1;
++            }
++            d->initialized = true;
++            d->deflate_detect = false;
++            ret = tjs_decompressor_inflate(d, d->probe_buf.buf, d->probe_buf.size, out);
++            tbuf_free(&d->probe_buf);
++            return ret;
++        }
++
+         if (!d->initialized) {
+             return -1;
+         }
+@@ -528,5 +547,6 @@ void tjs__decompressor_destroy(TJSDecompressor *d, JSRuntime *rt) {
+     }
+     tbuf_free(&d->header_buf);
+     tbuf_free(&d->trailer_buf);
++    tbuf_free(&d->probe_buf);
+     js_free_rt(rt, d);
+ }
+diff --git a/src/private.h b/src/private.h
+index 2a9fd4b..9f3fda9 100644
+--- a/src/private.h
++++ b/src/private.h
+@@ -287,6 +287,7 @@ void tjs__mod_worker_init(JSContext *ctx, JSValue ns);
+ void tjs__webcrypto_init(JSContext *ctx, JSValue ns);
+ void tjs__mod_ws_init(JSContext *ctx, JSValue ns);
+ void tjs__mod_httpserver_init(JSContext *ctx, JSValue ns);
++void tjs__mod_xwin_init(JSContext *ctx, JSValue ns);
+ void tjs__mod_url_init(JSContext *ctx, JSValue ns);
+ #ifndef _WIN32
+ void tjs__mod_posix_socket_init(JSContext *ctx, JSValue ns);
+diff --git a/src/vm.c b/src/vm.c
+--- a/src/vm.c
++++ b/src/vm.c
+@@ -274,6 +274,7 @@ static void tjs__bootstrap_core(JSContext *ctx, JSValue ns) {
+     tjs__webcrypto_init(ctx, ns);
+     tjs__mod_ws_init(ctx, ns);
+     tjs__mod_httpserver_init(ctx, ns);
++    tjs__mod_xwin_init(ctx, ns);
+ #ifndef _WIN32
+     tjs__mod_posix_socket_init(ctx, ns);
+ #endif

@@ -1,0 +1,382 @@
+diff --git a/include/uv.h b/include/uv.h
+index fab0c84..7b09a12 100644
+--- a/include/uv.h
++++ b/include/uv.h
+@@ -93,6 +93,7 @@ struct uv__queue {
+       defined(__HAIKU__) ||                                                   \
+       defined(__MVS__) ||                                                     \
+       defined(__sun) ||                                                       \
++      defined(__ewokos__) ||                                                  \
+       defined(__unix__)
+ # include "uv/unix.h"
+ #else
+diff --git a/include/uv/posix.h b/include/uv/posix.h
+index 9a96634..db62289 100644
+--- a/include/uv/posix.h
++++ b/include/uv/posix.h
+@@ -22,10 +22,21 @@
+ #ifndef UV_POSIX_H
+ #define UV_POSIX_H
+
+-#define UV_PLATFORM_LOOP_FIELDS                                               \
++#if defined(__ewokos__)
++/* EwokOS does not deliver SIGCHLD; process.c polls waitpid() from this
++ * internal timer instead of the child_watcher signal handle. */
++# define UV_PLATFORM_LOOP_FIELDS                                              \
+   struct pollfd* poll_fds;                                                    \
+   size_t poll_fds_used;                                                       \
+   size_t poll_fds_size;                                                       \
+   unsigned char poll_fds_iterating;                                           \
++  uv_timer_t child_reaper;
++#else
++# define UV_PLATFORM_LOOP_FIELDS                                              \
++  struct pollfd* poll_fds;                                                    \
++  size_t poll_fds_used;                                                       \
++  size_t poll_fds_size;                                                       \
++  unsigned char poll_fds_iterating;
++#endif
+
+ #endif /* UV_POSIX_H */
+diff --git a/include/uv/unix.h b/include/uv/unix.h
+index 4d5a958..fedf107 100644
+--- a/include/uv/unix.h
++++ b/include/uv/unix.h
+@@ -66,6 +66,7 @@
+       defined(__MSYS__)   || \
+       defined(__HAIKU__)  || \
+       defined(__QNX__)    || \
++      defined(__ewokos__) || \
+       defined(__GNU__)
+ # include "uv/posix.h"
+ #endif
+diff --git a/src/random.c b/src/random.c
+index ba7286f..01ec273 100644
+--- a/src/random.c
++++ b/src/random.c
+@@ -59,6 +59,8 @@ static int uv__random(void* buf, size_t buflen) {
+       break;
+   }
+ # endif
++#elif defined(__ewokos__)
++  rc = uv__random_ewokos(buf, buflen);
+ #elif defined(_WIN32)
+   uv__once_init();
+   rc = uv__random_winrandom(buf, buflen);
+diff --git a/src/unix/fs.c b/src/unix/fs.c
+index 68babbf..5e9d743 100644
+--- a/src/unix/fs.c
++++ b/src/unix/fs.c
+@@ -1273,6 +1273,13 @@ static int uv__fs_copyfile(uv_fs_t* req) {
+   /* If the file is not being opened exclusively, verify that the source and
+      destination are not the same file. If they are the same, bail out early. */
+   if ((req->flags & UV_FS_COPYFILE_EXCL) == 0) {
++    /* EwokOS stat does not expose stable inode numbers, so detect the
++     * common same-path case directly. */
++#if defined(__ewokos__)
++    if (strcmp(req->path, req->new_path) == 0)
++      goto out;
++#endif
++
+     /* Get the destination file's mode. */
+     if (uv__fstat(dstfd, &dst_statsbuf)) {
+       err = UV__ERR(errno);
+@@ -1281,7 +1288,13 @@ static int uv__fs_copyfile(uv_fs_t* req) {
+
+     /* Check if srcfd and dstfd refer to the same file */
+     if (src_statsbuf.st_dev == dst_statsbuf.st_dev &&
+-        src_statsbuf.st_ino == dst_statsbuf.st_ino) {
++        src_statsbuf.st_ino == dst_statsbuf.st_ino
++#if defined(__ewokos__)
++        /* EwokOS's stat leaves st_ino as 0 for regular files; two distinct
++         * files would otherwise look identical and copyfile would no-op. */
++        && src_statsbuf.st_ino != 0
++#endif
++        ) {
+       goto out;
+     }
+
+@@ -1289,13 +1302,34 @@ static int uv__fs_copyfile(uv_fs_t* req) {
+     if (ftruncate(dstfd, 0) != 0) {
+       err = UV__ERR(errno);
+
+-      /* ftruncate() on ceph-fuse fails with EACCES when the file is created
+-       * with read only permissions. Since ftruncate() on a newly created
+-       * file is a meaningless operation anyway, detect that condition
+-       * and squelch the error.
+-       */
+-      if (err != UV_EACCES)
++#if defined(__ewokos__)
++      /* The EwokOS VFS has no shrink protocol; reopen the destination with
++       * O_TRUNC instead (the open path supports truncation). */
++      if (err == UV_ENOSYS) {
++        uv__close(dstfd);
++        dstfd = uv_fs_open(NULL,
++                           &fs_req,
++                           req->new_path,
++                           dst_flags | O_TRUNC,
++                           src_statsbuf.st_mode,
++                           NULL);
++        uv_fs_req_cleanup(&fs_req);
++        if (dstfd < 0) {
++          err = dstfd;
++          goto out;
++        }
++        dst_statsbuf.st_size = 0;
++        err = 0;
++      } else
++#endif
++      if (err != UV_EACCES) {
++        /* ftruncate() on ceph-fuse fails with EACCES when the file is created
++         * with read only permissions. Since ftruncate() on a newly created
++         * file is a meaningless operation anyway, detect that condition
++         * and squelch the error.
++         */
+         goto out;
++      }
+
+       if (dst_statsbuf.st_size > 0)
+         goto out;
+@@ -1315,6 +1349,11 @@ static int uv__fs_copyfile(uv_fs_t* req) {
+   times[0].tv_nsec = src_statsbuf.st_atime_n;
+   times[1].tv_sec = src_statsbuf.st_mtime;
+   times[1].tv_nsec = src_statsbuf.st_mtime_n;
++#elif defined(__ewokos__)
++  times[0].tv_sec = src_statsbuf.st_atime;
++  times[0].tv_nsec = 0;
++  times[1].tv_sec = src_statsbuf.st_mtime;
++  times[1].tv_nsec = 0;
+ #else
+   times[0] = src_statsbuf.st_atim;
+   times[1] = src_statsbuf.st_mtim;
+@@ -1458,6 +1497,17 @@ static void uv__to_stat(struct stat* src, uv_stat_t* dst) {
+   dst->st_birthtim.tv_nsec = src->st_ctimensec;
+   dst->st_flags = 0;
+   dst->st_gen = 0;
++#elif defined(__ewokos__)
++  dst->st_atim.tv_sec = src->st_atime;
++  dst->st_atim.tv_nsec = 0;
++  dst->st_mtim.tv_sec = src->st_mtime;
++  dst->st_mtim.tv_nsec = 0;
++  dst->st_ctim.tv_sec = src->st_ctime;
++  dst->st_ctim.tv_nsec = 0;
++  dst->st_birthtim.tv_sec = src->st_ctime;
++  dst->st_birthtim.tv_nsec = 0;
++  dst->st_flags = 0;
++  dst->st_gen = 0;
+ #elif !defined(_AIX) &&         \
+     !defined(__MVS__) && (      \
+     defined(__DragonFly__)   || \
+diff --git a/src/unix/internal.h b/src/unix/internal.h
+index 70592bc..3746b3e 100644
+--- a/src/unix/internal.h
++++ b/src/unix/internal.h
+@@ -416,6 +416,9 @@ int uv__random_getrandom(void* buf, size_t buflen);
+ int uv__random_getentropy(void* buf, size_t buflen);
+ int uv__random_readpath(const char* path, void* buf, size_t buflen);
+ int uv__random_sysctl(void* buf, size_t buflen);
++#if defined(__ewokos__)
++int uv__random_ewokos(void* buf, size_t buflen);
++#endif
+
+ /* io_uring */
+ #ifdef __linux__
+diff --git a/src/unix/process.c b/src/unix/process.c
+index 6426a12..362c468 100644
+--- a/src/unix/process.c
++++ b/src/unix/process.c
+@@ -103,6 +103,28 @@ static struct uv__posix_spawn_fncs_s {
+ } posix_spawn_fncs;
+
+ #ifdef UV_USE_SIGCHLD
++#if defined(__ewokos__)
++/* EwokOS has no SIGCHLD: the kernel exposes only SYS_SIG_STOP/SYS_SIG_KILL and
++ * does not queue child-exit notifications.  Poll waitpid(WNOHANG) from an
++ * internal timer while process handles are active instead. */
++static void uv__child_reaper_cb(uv_timer_t* timer) {
++  uv__wait_children(timer->loop);
++}
++
++
++int uv__process_init(uv_loop_t* loop) {
++  int err;
++
++  err = uv_timer_init(loop, &loop->child_reaper);
++  if (err)
++    return err;
++  uv__handle_unref(&loop->child_reaper);
++  loop->child_reaper.flags |= UV_HANDLE_INTERNAL;
++  return 0;
++}
++
++
++#else
+ static void uv__chld(uv_signal_t* handle, int signum) {
+   assert(signum == SIGCHLD);
+   uv__wait_children(handle->loop);
+@@ -121,6 +143,7 @@ int uv__process_init(uv_loop_t* loop) {
+ }
+
+
++#endif /* __ewokos__ */
+ #else
+ int uv__process_init(uv_loop_t* loop) {
+   memset(&loop->child_watcher, 0, sizeof(loop->child_watcher));
+@@ -182,6 +205,11 @@ void uv__wait_children(uv_loop_t* loop) {
+     uv__queue_insert_tail(&pending, &process->queue);
+   }
+
++#if defined(__ewokos__)
++  if (uv__queue_empty(&loop->process_handles))
++    uv_timer_stop(&loop->child_reaper);
++#endif
++
+   h = &pending;
+   q = uv__queue_head(h);
+   while (q != h) {
+@@ -216,9 +244,12 @@ void uv__wait_children(uv_loop_t* loop) {
+  * avoided. Since this isn't called on those targets, the function
+  * doesn't even need to be defined for them.
+  */
++#if !defined(__ewokos__)
+ /* Raise a socket buffer to at least `size` bytes but never shrink it: the
+  * defaults differ wildly between platforms (8 KiB on macOS, ~208 KiB on Linux)
+  * and a smaller buffer means more wake-ups per bulk transfer over stdio.
++ * EwokOS stdio pipes are plain pipes, not sockets, so there is nothing to
++ * tune and this helper is unused there.
+  */
+ static void uv__process_stdio_bufsize(int fd, int opt, int size) {
+   socklen_t len;
+@@ -231,17 +262,22 @@ static void uv__process_stdio_bufsize(int fd, int opt, int size) {
+   if (cur < size)
+     setsockopt(fd, SOL_SOCKET, opt, &size, sizeof(size));
+ }
++#endif
+
+
+ static int uv__process_init_stdio(uv_stdio_container_t* container, int fds[2]) {
+   int mask;
+   int fd;
+   int ret;
++#if !defined(__ewokos__)
+   int size;
+   int i;
++#endif
+
+   mask = UV_IGNORE | UV_CREATE_PIPE | UV_INHERIT_FD | UV_INHERIT_STREAM;
++#if !defined(__ewokos__)
+   size = 64 * 1024;
++#endif
+
+   switch (container->flags & mask) {
+   case UV_IGNORE:
+@@ -251,15 +287,25 @@ static int uv__process_init_stdio(uv_stdio_container_t* container, int fds[2]) {
+     assert(container->data.stream != NULL);
+     if (container->data.stream->type != UV_NAMED_PIPE)
+       return UV_EINVAL;
+-    else {
+-      ret = uv_socketpair(SOCK_STREAM, 0, fds, 0, 0);
+-
+-      if (ret == 0)
+-        for (i = 0; i < 2; i++) {
+-          uv__process_stdio_bufsize(fds[i], SO_RCVBUF, size);
+-          uv__process_stdio_bufsize(fds[i], SO_SNDBUF, size);
+-        }
++#if defined(__ewokos__)
++    /* EwokOS has no AF_UNIX socketpair().  Stdio pipes are unidirectional,
++     * so a plain pipe pair is enough: fds[0] is the parent end and fds[1]
++     * the child end.  For stdin the child needs the read end, so swap. */
++    ret = uv__make_pipe(fds, UV_NONBLOCK_PIPE);
++    if (ret == 0 && (container->flags & UV_READABLE_PIPE)) {
++      int tmp = fds[0];
++      fds[0] = fds[1];
++      fds[1] = tmp;
+     }
++#else
++    ret = uv_socketpair(SOCK_STREAM, 0, fds, 0, 0);
++
++    if (ret == 0)
++      for (i = 0; i < 2; i++) {
++        uv__process_stdio_bufsize(fds[i], SO_RCVBUF, size);
++        uv__process_stdio_bufsize(fds[i], SO_SNDBUF, size);
++      }
++#endif
+
+     return ret;
+
+@@ -348,6 +394,12 @@ static void uv__process_child_init(const uv_process_options_t* options,
+    * are enabled. We are not allowed to touch RT signal handlers, glibc uses
+    * them internally.
+    */
++#if defined(__ewokos__)
++  /* EwokOS only has SYS_SIG_STOP/SYS_SIG_KILL and signal() rejects every
++   * other POSIX number, so the generic loop below would report a stale errno
++   * and abort every spawn.  exec loads a fresh process image anyway. */
++  (void) n;
++#else
+   for (n = 1; n < 32; n += 1) {
+     if (n == SIGKILL || n == SIGSTOP)
+       continue;  /* Can't be changed. */
+@@ -362,6 +414,7 @@ static void uv__process_child_init(const uv_process_options_t* options,
+
+     uv__write_errno(error_fd);
+   }
++#endif
+
+   if (options->flags & UV_PROCESS_DETACHED)
+     setsid();
+@@ -500,6 +553,11 @@ static int uv__spawn_probe_clone_vm(void* arg) {
+ #endif
+
+ static void uv__spawn_init_posix_spawn(void) {
++#if defined(__ewokos__)
++  /* compat/spawn.h provides ENOSYS stubs only; leave posix_spawn_works at 0
++   * so uv__spawn_and_init_child() goes straight to fork()/execve(). */
++  return;
++#endif
+ #if defined(__OpenBSD__)
+   /* Always use fork(). Its posix_spawn() works different from other
+    * Unices in that it returns 0 instead of EACCES or ENOENT for paths
+@@ -1183,7 +1241,9 @@ int uv_spawn(uv_loop_t* loop,
+       goto error;
+   }
+
+-#ifdef UV_USE_SIGCHLD
++#if defined(__ewokos__)
++  uv_timer_start(&loop->child_reaper, uv__child_reaper_cb, 20, 20);
++#elif defined(UV_USE_SIGCHLD)
+   uv_signal_start(&loop->child_watcher, uv__chld, SIGCHLD);
+ #endif
+
+@@ -1289,7 +1349,10 @@ void uv__process_close(uv_process_t* handle) {
+    * user will be wise and cleanup later. */
+   uv__queue_remove(&handle->queue);
+   uv__handle_stop(handle);
+-#ifdef UV_USE_SIGCHLD
++#if defined(__ewokos__)
++  if (uv__queue_empty(&handle->loop->process_handles))
++    uv_timer_stop(&handle->loop->child_reaper);
++#elif defined(UV_USE_SIGCHLD)
+   if (uv__queue_empty(&handle->loop->process_handles))
+     uv_signal_stop(&handle->loop->child_watcher);
+ #endif
+diff --git a/src/unix/signal.c b/src/unix/signal.c
+index 91fb149..520179c 100644
+--- a/src/unix/signal.c
++++ b/src/unix/signal.c
+@@ -381,6 +381,16 @@ static int uv__signal_start(uv_signal_t* handle,
+
+   assert(!uv__is_closing(handle));
+
++#if defined(__ewokos__)
++  /* EwokOS delivers only SYS_SIG_STOP/SYS_SIG_KILL to a process-wide entry
++   * point and has no sigaction-based POSIX delivery for libuv's signal pipe.
++   * Report that explicitly instead of failing with EINVAL from sigaction(). */
++  (void) signal_cb;
++  (void) signum;
++  (void) oneshot;
++  return UV_ENOSYS;
++#endif
++
+   /* If the user supplies signum == 0, then return an error already. If the
+    * signum is otherwise invalid then uv__signal_register will find out
+    * eventually.
