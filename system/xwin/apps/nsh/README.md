@@ -114,7 +114,12 @@ From the repository root, put the EwokOS AArch64 cross tools
 (`aarch64-none-elf-*`), Python 3, Cargo and Rust on PATH. The tested environment
 uses GCC 14.2.1, Rust 1.96.0 and 16 KiB guest pages. Cargo fetches the
 locked dependencies on the first build. The compiler is checked in, so
-only rebuilding [compiler.js](qjs/README.md) requires Node and npm.
+only rebuilding [compiler.js](compiler/README.md) requires Node and npm.
+
+NSH uses the SDK's `quickjs.h` and links `libquickjs.a` from
+[the system QuickJS-ng library](../../../basic/libs/quickjs). The shell
+runs its own single-threaded VM and installs the engine license in
+`/apps/nsh/res/LICENSE-QUICKJS`.
 
 ```sh
 git submodule update --init projects
