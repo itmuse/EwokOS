@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Build the two A210 test executables in an initialized EwokOS SDK."""
+"""Build the A210 RVV test executables in an initialized EwokOS SDK."""
 import os
 from pathlib import Path
 import shlex
@@ -53,6 +53,7 @@ tile_cpp = [
     "elementwise/add_f32_f32/addvv_f32_f32_f32/tqt_addvv_f32_f32_f32_8vl_rvv.cpp",
     "elementwise/mul_f32_f32/mulvv_f32_f32_f32/tqt_mulvv_f32_f32_f32_8vl_rvv.cpp",
     "activation/silu_f32_f32/silu_f32_f32/tqt_silu_f32_f32_1x4vl_rvv.cpp",
+    "gemm/gemm_f32_f32/sgemm_f32_f32_f32/tqt_sgemm_f32_f32_f32_8x3vl_rvv.cpp",
     "gemm/gemm_f32_f32/sgemm_f32_f32_f32t/tqt_sgemm_f32_f32_f32t_8x3vl_rvv.cpp",
     "gemm/gemm_i8_u4/gemm_1xnbias_clamp_f32_qsi8d256p_qau4c32p/"
     "tqt_gemm_1xnbias_clamp_f32_qsi8d256p_qau4c32p_4x1vl_rvv.cpp",
@@ -60,8 +61,15 @@ tile_cpp = [
     "tqt_gemm_1xnbias_clamp_f32_qsi8d256p_qsi6c16p_4x1vl_rvv.cpp",
 ]
 cpp_flags = [*tile_flags, "-std=c++17", "-fno-exceptions", "-fno-rtti"]
-common = [obj(Path(name).stem, tile / "src" / name, cpp_flags, vector=True)
-          for name in tile_cpp]
+common = []
+for name in tile_cpp:
+    extra = cpp_flags
+    # Specialize only the inner panel kernels of the pinned Q4_K and Q6_K drivers.
+    if "qau4c32p" in name:
+        extra = [*extra, "-include", here / "tile_q4_rvv.h"]
+    elif "qsi6c16p" in name:
+        extra = [*extra, "-include", here / "tile_q6_rvv.h"]
+    common.append(obj(Path(name).stem, tile / "src" / name, extra, vector=True))
 common.extend(obj(name, here / (name + ".c"), [*tile_flags, "-DKUDA_SIM"], vector=True)
               for name in ("llama_ops_rvv", "quant_gemv_rvv"))
 common.append(obj("tile_attention_rvv", here / "tile_attention_rvv.c", tile_flags, vector=True))
@@ -86,8 +94,8 @@ math_names = ("e_exp", "e_expf", "e_pow", "e_powf", "s_copysign", "s_copysignf",
 math_flags = ["-I" + str(math / "include"), "-I" + str(math / "src")]
 math_objs = [obj(n, math / "src" / (n + ".c"), math_flags) for n in math_names]
 link("a210-rvv-check", common + math_objs + [obj("check", here / "check.c")])
-link("a210-rvv-graph", common + math_objs + [obj("graph", here / "graph.c")])
-bench = [obj(n, here / (n + ".c")) for n in ("bench", "check_quant_gemv")]
+link("a210-rvv-graph", common + math_objs + [obj("check_graph", here / "graph.c")])
+bench = [obj(n, here / (n + ".c")) for n in ("bench", "check_quant_gemv", "check_gqa")]
 link("a210-rvv-bench", common + engine + math_objs + bench)
 for obsolete in ("toqr-check", "toqr-bench"):
     (stage / "bin" / obsolete).unlink(missing_ok=True)

@@ -2,7 +2,7 @@
  * EwokOS AArch64 linker script for machines with DRAM not based at 0.
  *
  * Tegra234 DRAM starts at 0x80000000, therefore:
- *   - .init is linked at its physical load address (0x90080000) so the
+ *   - .init is linked at its physical load address (0x80080000) so the
  *     pre-MMU code (adr/literal stack references) works unchanged;
  *   - the rest of the kernel is linked in the high half at
  *     KERNEL_BASE + (physical - RAM_BASE), which is what V2P/P2V expect.
@@ -79,8 +79,14 @@ SECTIONS
 
 	. = . + 0x4000;
 	_svc_stack = .;
-	/* One private SVC stack per additional core (see boot.S slave_core). */
-	. = . + (0x4000 * 7);
+	/* All APs enter on ONE shared static 16K entry stack (_ap_boot_stack);
+	 * bring-up is serialized by the boot core's actived wait, and each AP
+	 * hands off to a per-core SVC stack kmalloc'd at runtime for the ACTUAL
+	 * core count (kernel.c _core_svc_stacks) once the full kernel VM is
+	 * active.  Keep the slot INSIDE the image: AP bootstrap tables only map
+	 * early kernel memory; past _kernel_end lie vsyscall/page-table memory. */
+	. = . + 0x4000;
+	_ap_boot_stack = .;
 	PROVIDE(_kernel_sp = .);
 
 	. = ALIGN(page_align_size);

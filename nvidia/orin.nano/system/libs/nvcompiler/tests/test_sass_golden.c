@@ -58,7 +58,39 @@ static void check(const char* name, const uint32_t out[4],
 /* ISETP unused GPR dst [16:24] is don't-care */
 #define DC_ISETP { 0x00ff0000u, 0, 0, 0 }
 
+static void test_hw_profile(void) {
+    const struct nv_hw_profile *p = nv_hw_ga10b();
+    int ok = !strcmp(p->name, "ga10b") && p->version == 1 && p->sm == 87 &&
+             p->resources.warp_lanes == 32 && p->resources.static_shared_bytes == 49152 &&
+             p->resources.allocatable_gprs == 253 && p->resources.reserved_gprs == 2 &&
+             p->resources.declared_gpr_granule == 8 && p->resources.min_declared_gprs == 32 &&
+             p->timing.alu_cycles == 6 && p->timing.predicate_cycles == 13 &&
+             p->timing.conversion_cycles == 17 && p->timing.wide_high_cycles == 13 &&
+             p->timing.imma_cycles == 82 && p->timing.issue_cycles == 1 &&
+             p->timing.lsu_address_slots == 8 && p->timing.predicate_guard_slots == 4 &&
+             p->policy.run_slots == NV_GA10B_SCHEDULE_RUN_SLOTS &&
+             p->policy.load_shadow_slots == 64 && p->policy.shared_load_shadow_slots == 64 &&
+             p->policy.imma_load_pairs == 8 && p->policy.compact_imma_load_pairs == 4 &&
+             p->resources.registers_per_sm == 65536 && p->resources.registers_per_block == 65536 &&
+             p->resources.registers_per_warp_unit == 256 && p->resources.sm_subpartitions == 4 &&
+             p->resources.max_threads_per_block == 1024 && p->resources.max_warps_per_sm == 48 &&
+             p->policy.max_unroll_iterations == NV_GA10B_MAX_UNROLL &&
+             p->policy.max_unroll_iterations_aggressive == NV_GA10B_MAX_UNROLL_AGGRESSIVE;
+    struct nv_hw_profile tuned = *p;
+    tuned.policy.shared_load_shadow_slots = 16;
+    if (nv_hw_load_shadow_slots(&tuned, 0) != 64 ||
+        nv_hw_load_shadow_slots(&tuned, 1) != 16) ok = 0;
+    for (uint32_t r = 0; r <= 253; r++) {
+        uint32_t expected = (r + 2 + 7) & ~7u;
+        if (expected < 32) expected = 32;
+        if (nv_hw_declared_gprs(p, r) != expected) ok = 0;
+    }
+    if (ok) { g_pass++; printf("  PASS GA10B profile and all GPR declaration boundaries\n"); }
+    else { g_fail++; printf("  FAIL GA10B hardware profile\n"); }
+}
+
 int main(void) {
+    test_hw_profile();
     uint32_t w[4];
     uint32_t dc_none[4] = DC_NONE;
     uint32_t dc_isetp[4] = DC_ISETP;
@@ -164,6 +196,63 @@ int main(void) {
         uint64_t hi = 0x000fc00000000000ull, lo = 0x0000000000007918ull;
         nv_nop(w, ctrl_from(hi, lo));
         check("NOP", w, hi, lo, dc_none);
+    }
+
+    {
+        uint64_t hi = 0x004e2800000e0000ull, lo = 0x0c001f0702077589ull;
+        nv_shfl(w, 7, 2, 3, nv_gpr(7), 31, ctrl_from(hi, lo));
+        check("SHFL.BFLY register", w, hi, lo, dc_none);
+    }
+    {
+        uint64_t hi = 0x004e2800000e0000ull, lo = 0x0c801f0002077f89ull;
+        nv_shfl(w, 7, 2, 3, nv_imm(4), 31, ctrl_from(hi, lo));
+        check("SHFL.BFLY immediate", w, hi, lo, dc_none);
+    }
+    {
+        uint64_t hi = 0x004e2800000e0000ull, lo = 0x0c601f0002077f89ull;
+        nv_shfl(w, 7, 2, 3, nv_imm(3), 31, ctrl_from(hi, lo));
+        check("SHFL.BFLY delta 3", w, hi, lo, dc_none);
+    }
+
+    {
+        uint64_t hi = 0x100fe20000004100ull, lo = 0x20000008ff0f7230ull;
+        nv_hadd2_f32(w, 15, 8, 0, ctrl_from(hi, lo));
+        check("HADD2.F32 low half", w, hi, lo, dc_none);
+    }
+    {
+        uint64_t hi = 0x000fe20000004100ull, lo = 0x30000008ff087230ull;
+        nv_hadd2_f32(w, 8, 8, 1, ctrl_from(hi, lo));
+        check("HADD2.F32 high half", w, hi, lo, dc_none);
+    }
+
+    for (int variant = 0; variant < 4; variant++) {
+        nv_asm a;
+        nv_asm_init(&a);
+        nv_ctrl c = { .delay = 6, .wr_bar = 7, .rd_bar = 7 };
+        nv_imad_wide(w, 8, nv_gpr(12), nv_gpr(4), nv_cb(0, 0x180), variant == 3, c);
+        nv_asm_emit(&a, w);
+        if (variant == 2) {
+            nv_mov(w, 22, nv_imm(0), c);
+            nv_asm_emit(&a, w);
+        }
+        nv_ldg(w, 16, nv_gpr(8), 1, nv_ugpr(4), 0, NV_MT_B32,
+               NV_ORD_WEAK, NV_EV_NORMAL, 0, c);
+        nv_asm_emit(&a, w);
+        unsigned at = a.n;
+        for (int k = 0; k < 3; k++) {
+            nv_mov(w, (uint8_t)(20 + k), variant == 1 && k == 0 ? nv_gpr(9) : nv_imm(0), c);
+            nv_asm_emit(&a, w);
+        }
+        nv_retime_straight(&a);
+        unsigned delay = (unsigned)nv_get_field(a.w[at], 105, 109);
+        unsigned want = variant == 0 ? 1 : 6;
+        if (delay == want) {
+            g_pass++;
+            printf("  PASS address bypass variant %d\n", variant);
+        } else {
+            g_fail++;
+            printf("  FAIL address bypass variant %d delay=%u want=%u\n", variant, delay, want);
+        }
     }
 
     printf("\n%d passed, %d failed\n", g_pass, g_fail);

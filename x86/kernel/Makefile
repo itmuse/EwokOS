@@ -1,3 +1,6 @@
+# Capture this Makefile's dir before any include (MAKEFILE_LIST's last word
+# changes once config.mk is pulled in).
+KERNEL_DIR := $(dir $(abspath $(lastword $(MAKEFILE_LIST))))
 include config.mk
 
 LDS = mkos.lds.S
@@ -70,8 +73,11 @@ QEMU_ARGS_XHCI += -device usb-kbd,bus=xhci0.0 -device usb-mouse,bus=xhci0.0
 
 MACHINE = x86
 
+# Absolute root derivation: a literal '~/work/ewokos' fallback breaks
+# '-I$(DIR)/...' flags (no space after -I), since the shell only
+# tilde-expands at word start.
 ifeq ($(ewokos),)
-ewokos=~/work/ewokos
+ewokos := $(shell cd $(KERNEL_DIR)/../../.. && pwd)
 endif
 EWOKOS_ROOT_DIR = $(ewokos)
 
@@ -87,6 +93,10 @@ include $(EWOKOS_ROOT_DIR)/kernel/platform/$(ARCH)/make.rule
 
 
 ARCH_LD_FLAGS = --defsym=start_address=$(LOAD_ADDRESS)
+
+# Per-core AP SVC stacks are kmalloc'd at runtime for the ACTUAL probed
+# core count (kernel.c _core_svc_stacks); the lds only keeps the shared
+# _ap_boot_stack entry slot, so no cpu_cores defsym is needed here.
 
 
 $(BOOT_DIR):

@@ -16,12 +16,12 @@
  */
 
 #define ORIN_RAM_BASE        0x80000000ULL
-#define ORIN_KERNEL_PHYS     0x90080000ULL   /* RAM base + 256MB */
-#define ORIN_BOOTINFO_PHYS   0x90070000ULL   /* 64KB reserved below kernel */
+#define ORIN_KERNEL_PHYS     0x80080000ULL   /* RAM base + 512KB (Linux convention) */
+#define ORIN_BOOTINFO_PHYS   0x80070000ULL   /* 64KB reserved below kernel */
 #define ORIN_BOOTINFO_SIZE   0x10000ULL
 
 /* Early boot maps a 64MB window around the kernel. */
-#define ORIN_EARLY_WIN_BASE  0x90000000ULL
+#define ORIN_EARLY_WIN_BASE  0x80000000ULL
 #define ORIN_EARLY_WIN_SIZE  (64*MB)
 #define ORIN_EARLY_WIN_VOFF  (ORIN_EARLY_WIN_BASE - ORIN_RAM_BASE)
 
@@ -71,7 +71,9 @@
  * Tegra234 MPIDR affinity is Aff2=cluster, Aff1=core-in-cluster, Aff0=0;
  * the generic Aff0|Aff1 merge drops Aff2 and collides, so logical ids come
  * from the table (logical id == table index, index 0 == boot core).
- * ORIN_MAX_CORES only sizes the tables; MAX_CORE_NUM (sysinfo.h) is 8. */
+ * ORIN_MAX_CORES only sizes the MPIDR tables (bootinfo hand-off layout,
+ * mirrored by the literal 8 in early_vectors.S); per-core capacity arrays
+ * and index bounds use CPU_MAX_CORES (= MAX_CORE_NUM in sysinfo.h). */
 #define ORIN_MAX_CORES       8
 
 /* 8GB module (p3767-0003/-0005).  Firmware-owned holes are filtered

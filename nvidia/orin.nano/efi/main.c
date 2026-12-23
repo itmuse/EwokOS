@@ -21,9 +21,9 @@
 /* Must match machines/nvidia/orin.nano/kernel/config.mk, mkos.lds.S and
  * bsp/hw_arch.h. */
 #define ORIN_RAM_BASE        0x80000000ULL
-#define ORIN_KERNEL_PHYS     0x90080000ULL
-#define ORIN_BOOTINFO_PHYS   0x90070000ULL
-#define ORIN_KERNEL_RESERVE  (4ULL * 1024 * 1024)
+#define ORIN_KERNEL_PHYS     0x80080000ULL
+#define ORIN_BOOTINFO_PHYS   0x80070000ULL
+#define ORIN_KERNEL_RESERVE  (16ULL * 1024 * 1024)
 #define ORIN_BOOTINFO_SIZE   0x10000ULL
 #define ORIN_USABLE_LIMIT    (8ULL * 1024 * 1024 * 1024)
 
@@ -406,9 +406,12 @@ static int fdt_parse_hex(const char* s, uint64_t* out) {
     return 1;
 }
 
-/* MPIDR affinity of every /cpus/cpu@* node, in firmware order.  Linux puts
- * the affinity in the node name (cpu@10000 == MPIDR 0x10000), which avoids
- * depending on the cpus node's #address-cells. */
+/* MPIDR affinity of every /cpus/cpu@* node, in firmware order.  The
+ * CPU binding puts the MPIDR in the node's reg property; the unit-address
+ * (cpu@10000) follows it on most DTBs, so the name is only a fallback.
+ * Reading reg explicitly keeps this working when firmware numbers the
+ * nodes sequentially (cpu@0..cpu@7) while still handing over the real
+ * affinity in reg. */
 static uint32_t fdt_cores(uint64_t dtb, uint64_t* out, uint32_t cap) {
     uint32_t n = 0;
     if (!dtb || !cap)
@@ -425,9 +428,13 @@ static uint32_t fdt_cores(uint64_t dtb, uint64_t* out, uint32_t cap) {
     if (off_struct + 4 > totalsize || off_str > totalsize ||
             size_str > totalsize || off_str + size_str > totalsize)
         return 0;
+    const uint8_t* strblk = f + off_str;
     const uint8_t* st = f + off_struct;
     uint32_t p = 0;
     int depth = 0, in_cpus = 0;
+    uint32_t addr_cells = 1;
+    uint64_t name_mpidr = 0;
+    int have_name = 0, have_reg = 0;
     char namebuf[48];
     while (p + 4 <= totalsize - off_struct) {
         uint32_t tok = fdt_be32(st + p);
@@ -444,21 +451,58 @@ static uint32_t fdt_cores(uint64_t dtb, uint64_t* out, uint32_t cap) {
             p = (q + 1 + 3) & ~3u;
             depth++;
             /* root is depth 1, so /cpus is depth 2 and its cpu nodes depth 3 */
-            if (depth == 2)
+            if (depth == 2) {
                 in_cpus = fdt_str_eq(namebuf, "cpus");
-            else if (in_cpus && depth == 3 &&
-                    fdt_str_prefix(namebuf, "cpu@")) {
-                uint64_t mpidr = 0;
-                if (fdt_parse_hex(namebuf + 4, &mpidr) && n < cap)
-                    out[n++] = mpidr & 0xFFFFFFULL;
+                addr_cells = 1;
+            } else if (in_cpus && depth == 3) {
+                have_name = 0;
+                have_reg = 0;
+                name_mpidr = 0;
+                if (fdt_str_eq(namebuf, "cpu") ||
+                        fdt_str_prefix(namebuf, "cpu@")) {
+                    if (fdt_str_prefix(namebuf, "cpu@")) {
+                        uint64_t m = 0;
+                        if (fdt_parse_hex(namebuf + 4, &m)) {
+                            name_mpidr = m & 0xFFFFFFULL;
+                            have_name = 1;
+                        }
+                    }
+                }
             }
         } else if (tok == 3) {                /* FDT_PROP */
             if (p + 8 > totalsize - off_struct)
                 break;
             uint32_t len = fdt_be32(st + p);
-            p = (uint32_t)(p + 8 + len);
+            uint32_t nameoff = fdt_be32(st + p + 4);
+            uint64_t data = (uint64_t)p + 8;
+            p = (uint32_t)(data + len);
             p = (p + 3) & ~3u;
+            if (nameoff >= size_str)
+                continue;
+            const char* pn = (const char*)(strblk + nameoff);
+            if (in_cpus && depth == 2 && len >= 4 &&
+                    fdt_str_eq(pn, "#address-cells")) {
+                uint32_t ac = fdt_be32(st + data);
+                if (ac == 1 || ac == 2)
+                    addr_cells = ac;
+            } else if (in_cpus && depth == 3 && len >= 4 &&
+                    fdt_str_eq(pn, "reg")) {
+                uint64_t m;
+                (void)addr_cells;
+                if (len >= 8)
+                    m = ((uint64_t)fdt_be32(st + data) << 32) |
+                            fdt_be32(st + data + 4);
+                else
+                    m = fdt_be32(st + data);
+                if (!have_reg) {
+                    if (n < cap)
+                        out[n++] = m & 0xFFFFFFULL;
+                    have_reg = 1;
+                }
+            }
         } else if (tok == 2) {                /* FDT_END_NODE */
+            if (in_cpus && depth == 3 && !have_reg && have_name && n < cap)
+                out[n++] = name_mpidr;
             if (depth == 2)
                 in_cpus = 0;
             depth--;
@@ -470,6 +514,41 @@ static uint32_t fdt_cores(uint64_t dtb, uint64_t* out, uint32_t cap) {
     }
     return n;
 }
+
+static int mpidr_in_list(const uint64_t* list, uint32_t count, uint64_t mpidr) {
+    for (uint32_t i = 0; i < count; i++)
+        if (list[i] == mpidr)
+            return 1;
+    return 0;
+}
+
+/* Tegra234 CPU affinities have Aff0 == 0, Aff1 in 0..3 (core in cluster)
+ * and Aff2 in 0..2 (cluster).  CPU node indexes are not affinities: a
+ * sequential cpu@0..cpu@7 numbering would put 1..7 in Aff0 and must not be
+ * accepted as an MPIDR table. */
+static int mpidr_shape_ok(uint64_t m) {
+    if (m & ~0xFFFFFFULL)
+        return 0;
+    if ((m & 0xFFULL) != 0)
+        return 0;
+    if (((m >> 8) & 0xFFULL) > 3)
+        return 0;
+    if (((m >> 16) & 0xFFULL) > 2)
+        return 0;
+    return 1;
+}
+
+/* Fallback layouts for the two board-verified Tegra234 modules, used only
+ * when the firmware DTB does not yield a complete table.  Orin Nano is
+ * cluster0's four cores plus cluster1 cores 2..3; Orin NX 16GB is clusters
+ * 1 and 2 (boot core 0x10000). */
+static const uint64_t g_orin_nano_mpidr[6] = {
+    0x0ULL, 0x100ULL, 0x200ULL, 0x300ULL, 0x10200ULL, 0x10300ULL,
+};
+static const uint64_t g_orin_nx_hi_mpidr[8] = {
+    0x10000ULL, 0x10100ULL, 0x10200ULL, 0x10300ULL,
+    0x20000ULL, 0x20100ULL, 0x20200ULL, 0x20300ULL,
+};
 
 /* Affinity of the core this loader runs on: the kernel needs it as logical
  * id 0, whatever core UEFI picked. */
@@ -1458,27 +1537,7 @@ static void* net_try(const char* path, uint64_t max_size, uint64_t* size) {
     return p;
 }
 
-static void* read_first(int which, uint64_t* size) {
-    /* Network first: the local ESP copy cannot be verified or refreshed
-     * without a working board-side FAT32 driver, and a stale kernel there
-     * silently outranks whatever the server is offering.  Local stays as the
-     * fallback so a board with no network still boots. */
-    uint64_t max_size = (which == 0) ? (4ULL * 1024 * 1024)
-                                     : (128ULL * 1024 * 1024);
-    for (int i = 0; pxe_path_name(which, i); i++) {
-        const char* path = pxe_path_name(which, i);
-        con_puts("[uefi] try net ");
-        con_puts(path);
-        con_puts("\n");
-        void* p = net_try(path, max_size, size);
-        if (!p)
-            continue;
-        if (!path_is_lz4(path))
-            return p;
-        void* u = lz4_unwrap(p, size);
-        if (u)
-            return u;
-    }
+static void* read_local(int which, uint64_t* size) {
     /* Local compressed candidates (same OLZ4 packing as the network path); a
      * bad/missing .LZ4 falls through to the plain image. */
     for (int i = 0; sfs_lz4_name(which, i); i++) {
@@ -1503,6 +1562,45 @@ static void* read_first(int which, uint64_t* size) {
             return p;
     }
     return 0;
+}
+
+static void* read_net(int which, uint64_t* size) {
+    uint64_t max_size = (which == 0) ? (4ULL * 1024 * 1024)
+                                     : (128ULL * 1024 * 1024);
+    for (int i = 0; pxe_path_name(which, i); i++) {
+        const char* path = pxe_path_name(which, i);
+        con_puts("[uefi] try net ");
+        con_puts(path);
+        con_puts("\n");
+        void* p = net_try(path, max_size, size);
+        if (!p)
+            continue;
+        if (!path_is_lz4(path))
+            return p;
+        void* u = lz4_unwrap(p, size);
+        if (u)
+            return u;
+    }
+    return 0;
+}
+
+static void* read_first(int which, uint64_t* size) {
+    /* The medium that launched this image is authoritative: a USB/SD/NVMe
+     * boot must load its kernel and ramfs from the local ESP (the same bundle
+     * the user just flashed) and only fall back to the network when the local
+     * copy is absent.  A PXE/HTTP boot has no local ESP, so it keeps the
+     * network-first order. */
+    int net_first = (g_boot_source == ORIN_BOOT_SOURCE_NET);
+    if (net_first) {
+        void* p = read_net(which, size);
+        if (p)
+            return p;
+        return read_local(which, size);
+    }
+    void* p = read_local(which, size);
+    if (p)
+        return p;
+    return read_net(which, size);
 }
 
 /* ------------------------------------------------------------------ */
@@ -1558,9 +1656,9 @@ static uint64_t memory_ram_size(void) {
         EFI_MEMORY_DESCRIPTOR* d =
             (EFI_MEMORY_DESCRIPTOR*)((uint8_t*)g_memmap + i * g_memmap_dsize);
         uint64_t start = d->PhysicalStart;
-        uint64_t end = start + d->NumberOfPages * EFI_PAGE_SIZE;
         if (start < ORIN_RAM_BASE || start >= (1ULL << 40))
             continue;
+        uint64_t end = start + d->NumberOfPages * EFI_PAGE_SIZE;
         if (mem_usable(d->Type) && end > max_end)
             max_end = end;
     }
@@ -1857,21 +1955,47 @@ uint64_t efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE* SystemTable) {
         uint64_t boot_mpidr = read_mpidr();
         uint64_t dtb_mpidr[ORIN_MAX_CORES];
         uint32_t dtb_n = fdt_cores(dtb_addr, dtb_mpidr, ORIN_MAX_CORES);
-        int boot_listed = 0;
-
-        core_mpidr[core_count++] = boot_mpidr;
-        for (uint32_t i = 0; i < dtb_n && core_count < ORIN_MAX_CORES; i++) {
-            if (dtb_mpidr[i] == boot_mpidr) {
-                boot_listed = 1;
-                continue;
+        int nx_layout = str_has_nx(board_model) || boot_mpidr >= 0x10000ULL;
+        const uint64_t* known = nx_layout ? g_orin_nx_hi_mpidr :
+                g_orin_nano_mpidr;
+        uint32_t known_n = nx_layout ? 8u : 6u;
+        int use_dtb = (dtb_n > 0 &&
+                mpidr_in_list(dtb_mpidr, dtb_n, boot_mpidr));
+        if (use_dtb) {
+            for (uint32_t i = 0; i < dtb_n && use_dtb; i++) {
+                if (!mpidr_shape_ok(dtb_mpidr[i]))
+                    use_dtb = 0;
+                for (uint32_t j = 0; j < i; j++)
+                    if (dtb_mpidr[j] == dtb_mpidr[i])
+                        use_dtb = 0;
             }
-            core_mpidr[core_count++] = dtb_mpidr[i];
+        }
+        int boot_listed = 0;
+        core_mpidr[core_count++] = boot_mpidr;
+        if (use_dtb) {
+            for (uint32_t i = 0; i < dtb_n && core_count < ORIN_MAX_CORES; i++) {
+                if (dtb_mpidr[i] == boot_mpidr) {
+                    boot_listed = 1;
+                    continue;
+                }
+                core_mpidr[core_count++] = dtb_mpidr[i];
+            }
+        } else {
+            for (uint32_t i = 0; i < known_n && core_count < ORIN_MAX_CORES; i++) {
+                if (known[i] == boot_mpidr) {
+                    boot_listed = 1;
+                    continue;
+                }
+                core_mpidr[core_count++] = known[i];
+            }
         }
         con_puts("[uefi] cores=");
         con_dec(core_count);
         con_puts(" boot-mpidr=");
         con_hex(boot_mpidr);
-        if (!boot_listed)
+        if (!use_dtb)
+            con_puts(" (known board layout)");
+        else if (!boot_listed)
             con_puts(" (boot core not listed in DTB /cpus)");
         con_puts("\n");
         for (uint32_t i = 0; i < core_count; i++) {
@@ -1929,12 +2053,10 @@ uint64_t efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE* SystemTable) {
          * sides share one FB.  EfiReservedMemoryType keeps it out of kernel
          * RAM reclaim (the kernel also ADD_EXCLs the orin_fb range).
          * Allocated before the final GetMemoryMap so the reservation is
-         * present in the handed-over map.  Headless boots (no GOP and no
-         * provider FB) skip this and keep fb_addr=0.  On Orin the GOP is a
-         * BltOnly proxy (FrameBufferBase=0), so the real scan-out FB is the
-         * provider iface FB (g_prov_fb_phys) -- treat its presence as
-         * "display attached" too. */
-        if (fb_addr != 0 || g_prov_fb_phys != 0) {
+         * present in the handed-over map.  Reserve it on headless boots too
+         * (no GOP/provider FB): fbdisplayd still brings up the display stack
+         * and renders into this buffer without scanning it out. */
+        {
             UINTN pages4k = (UINTN)((15360ULL * 2160ULL + EFI_PAGE_SIZE - 1) /
                     EFI_PAGE_SIZE);
             EFI_PHYSICAL_ADDRESS fb4k = 0;

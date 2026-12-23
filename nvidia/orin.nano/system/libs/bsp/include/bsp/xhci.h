@@ -57,9 +57,10 @@ typedef struct {
 	uint32_t* ring;
 	uint32_t enq;
 	uint32_t cycle;
-	/* DMA data buffer for interrupt IN */
+	/* DMA data buffer for interrupt IN / bulk bounce */
 	uint64_t data_phys;
 	uint8_t* data;
+	uint32_t buf_cap;
 	uint64_t armed_ms;
 	/* isochronous IN: multi-TD ring state (NULL unless isoc) */
 	struct xhci_isoc* isoc;
@@ -124,6 +125,8 @@ struct xhci_hc {
 	uint8_t  cmd_slot;
 	/* root port connect-status-change latch, bit(port-1) */
 	uint32_t port_change;
+	/* root ports whose previous attach failed and need a real SS reset */
+	uint32_t port_retry_mask;
 	/* slot id -> device backref for event routing */
 	xhci_dev_t* slot_dev[XHCI_MAX_SLOTS + 1];
 };
@@ -159,7 +162,8 @@ void xhci_device_detach(xhci_dev_t* dev);
 /* update EP0 MPS after reading the device descriptor */
 int  xhci_update_mps0(xhci_dev_t* dev, uint8_t mps0);
 /* mark the slot as a hub (needed before addressing children behind it) */
-int  xhci_configure_hub(xhci_dev_t* dev, int num_ports);
+int  xhci_configure_hub(xhci_dev_t* dev, int num_ports,
+        uint8_t tt_think_time, bool multi_tt);
 
 /* transfers */
 int  xhci_control_xfer(xhci_dev_t* dev, const usb_setup_pkt_t* setup,
@@ -173,6 +177,13 @@ int  xhci_int_in_poll(xhci_dev_t* dev, uint8_t ep_addr, void* buf, int size);
 int  xhci_bulk_open(xhci_dev_t* dev, uint8_t ep_addr, uint16_t mps);
 int  xhci_bulk_xfer(xhci_dev_t* dev, uint8_t ep_addr, void* data,
 		uint32_t len, bool dir_in, uint32_t timeout_ms);
+/* Single-TD transfer directly from/to caller-owned DMA memory at data_phys
+ * (64KB-boundary safe, caller owns cache maintenance). */
+int   xhci_bulk_xfer_dma(xhci_dev_t* dev, uint8_t ep_addr, void* data,
+		uint64_t data_phys, uint32_t len, bool dir_in, uint32_t timeout_ms);
+/* Cooperative hook called between direct bulk chunks so the policy layer can
+ * pump HID input and let consumers run during long mass-storage transfers. */
+void xhci_set_yield_hook(void (*fn)(void));
 
 /* isochronous IN (UVC video). mps is the FULL wMaxPacketSize including
    the HS additional-transactions bits; bInterval is the raw descriptor

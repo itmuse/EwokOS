@@ -1,3 +1,6 @@
+# Capture this Makefile's dir before any include (MAKEFILE_LIST's last word
+# changes once config.mk is pulled in).
+KERNEL_DIR := $(dir $(abspath $(lastword $(MAKEFILE_LIST))))
 include config.mk
 
 LDS_QEMU = mkos.lds.qemu.S
@@ -18,8 +21,11 @@ else
 	#QEMU_ARGS += -device loader,file=$(OS_IMG),addr=$(LOAD_ADDRESS)
 endif
 
+# Absolute root derivation: a literal '~/work/ewokos' fallback breaks
+# '-I$(DIR)/...' flags (no space after -I), since the shell only
+# tilde-expands at word start.
 ifeq ($(ewokos),)
-ewokos=~/work/ewokos
+ewokos := $(shell cd $(KERNEL_DIR)/../../.. && pwd)
 endif
 EWOKOS_ROOT_DIR = $(ewokos)
 MACHINE = raspix
@@ -39,6 +45,12 @@ ARCH_LD_FLAGS += --defsym=page_align_size=0x10000
 else
 ARCH_LD_FLAGS += --defsym=page_align_size=0x1000
 endif
+
+# Per-core SVC stacks are kmalloc'd at runtime for the ACTUAL core count
+# (kernel.c _core_svc_stacks); the lds only keeps the shared _ap_boot_stack
+# (arm v7 secondaries keep stacking downward inside the existing slots).
+# RASPIX_CPU_CORES is the physical count reported by get_cpu_cores().
+CFLAGS += -DRASPIX_CPU_CORES=$(CPU_CORES)
 
 include make.bsp
 include $(EWOKOS_ROOT_DIR)/kernel/platform/${ARCH}/make.rule

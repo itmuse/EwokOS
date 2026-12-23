@@ -5,7 +5,7 @@
 #include <mm/mmu.h>
 
 /*
- * NVIDIA Jetson Orin NX / Tegra234 (T234) hardware map.
+ * NVIDIA Jetson Orin Nano / Tegra234 (T234) hardware map.
  *
  * Boot chain: MB1/MB2 -> TF-A BL31 (EL3, PSCI) -> NVIDIA EDK2 UEFI (EL2)
  * -> BOOTAA64.EFI (our stub) -> kernel.bin copied to ORIN_KERNEL_PHYS.
@@ -71,8 +71,11 @@
  * 0x0000010000", /proc/device-tree/cpus/cpu@*).  The generic Aff0|Aff1
  * core-id merge drops Aff2 and collides, so the BSP resolves logical ids
  * through this table.  Logical core id == table index.  Orin NX 8GB has
- * 6 cores (DS-10712-001 v1.7 p8); not tested on it. */
+ * 6 cores (DS-10712-001 v1.7 p8); not tested on it.
+ * ORIN_CORES is the physical core count / MPIDR table size only; per-core
+ * capacity arrays and bounds use CPU_MAX_CORES (= MAX_CORE_NUM). */
 #define ORIN_CORES           8
+#define ORIN_MAX_CORES       8
 
 /* Same 8GB cap as orin.nano: on the 16GB module the kernel publishes
  * 8GB (sysinfo "usable 8.0G").  Firmware-owned holes are filtered
@@ -95,7 +98,18 @@
  * qcom8gen3_platform.h) consumes it unchanged.  Keep in sync with ../efi/main.c.
  */
 #define ORIN_BOOTINFO_MAGIC   0x4e524f45u   /* "EORN" little-endian */
-#define ORIN_BOOTINFO_VERSION 1
+#define ORIN_BOOTINFO_VERSION 2
+
+/* board_flags */
+#define ORIN_BOARD_FLAG_SCANOUT_ADOPTED (1u << 0)
+
+/* Byte offsets early_vectors.S reads with the MMU off.  gic_v3.c static-
+ * asserts them against the struct, so a layout change cannot silently
+ * desync the resolver from the C side. */
+#define ORIN_BOOTINFO_OFF_MAGIC      0
+#define ORIN_BOOTINFO_OFF_VERSION    4
+#define ORIN_BOOTINFO_OFF_CORE_COUNT 680
+#define ORIN_BOOTINFO_OFF_CORE_MPIDR 688
 
 typedef struct {
     uint32_t type;
@@ -153,10 +167,19 @@ typedef struct {
 
     /* Device model from the firmware DTB /model. */
     char model[32];
+
+    /* Core topology from the firmware DTB /cpus/cpu@* nodes, boot core
+     * first: index == logical core id, so core_mpidr[0] is the core UEFI
+     * started on (boot.S treats logical id 0 as the boot core). */
+    uint32_t core_count;      /* valid entries in core_mpidr[] */
+    uint32_t board_flags;     /* ORIN_BOARD_FLAG_* */
+    uint64_t core_mpidr[ORIN_MAX_CORES];
 } orin_bootinfo_t;
 
-/* MPIDR affinity per logical core (index == logical core id). */
-extern const uint64_t orin_core_mpidr[ORIN_CORES];
+/* Runtime core table (gic_v3.c), filled from the bootinfo on first use. */
+void orin_cores_init(void);
+uint32_t orin_core_count(void);
+uint64_t orin_core_mpidr(uint32_t core);
 
 /* Logical core id of the calling CPU (MPIDR table lookup). */
 uint32_t orin_core_id(void);

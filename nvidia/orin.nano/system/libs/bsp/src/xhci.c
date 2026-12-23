@@ -74,8 +74,11 @@
 #define PORTSC_CEC       (1u << 23)
 #define PORTSC_CHANGE_BITS (PORTSC_CSC | PORTSC_PEC | PORTSC_WRC | \
         PORTSC_OCC | PORTSC_PRC | PORTSC_PLC | PORTSC_CEC)
-/* bits safe to write back unchanged (RW, not RW1C, not reserved-preserve) */
-#define PORTSC_PRESERVE  (PORTSC_PP | (3u << 14) | (7u << 25))
+/* Read-only status plus RWS bits (PLS, PP, indicator, wake enables) that a
+ * write must preserve; change bits stay out so a 1 clears them as needed. */
+#define PORTSC_RO_MASK   (PORTSC_CCS | (1u << 3) | (0xfu << 10) | (1u << 30))
+#define PORTSC_RWS_MASK  ((0xfu << 5) | PORTSC_PP | (3u << 14) | (7u << 25))
+#define PORTSC_PRESERVE  (PORTSC_RO_MASK | PORTSC_RWS_MASK)
 
 /* runtime registers: interrupter 0 register set */
 #define XHCI_IR0_IMAN    0x20
@@ -182,6 +185,17 @@
 #error "xHCI video DMA region exceeds the pool"
 #endif
 
+/* Bulk bounce pool: one 64KB, 64KB-aligned slot per open bulk endpoint so a
+ * 64KB MSC data phase is a single TRB (a TRB must not cross a 64KB boundary).
+ * It sits in the unused gap between the video region and the device arenas. */
+#define XHCI_BULK_POOL_OFF   0x180000u
+#define XHCI_BULK_BUF_SIZE   (64u * 1024u)
+#define XHCI_BULK_POOL_SLOTS 8u
+#define XHCI_BULK_POOL_SIZE  (XHCI_BULK_POOL_SLOTS * XHCI_BULK_BUF_SIZE)
+#if XHCI_BULK_POOL_OFF + XHCI_BULK_POOL_SIZE > XHCI_DMA_POOL_SIZE - XHCI_ARENA_COUNT * XHCI_ARENA_SIZE
+#error "xHCI bulk DMA pool overlaps the device arenas"
+#endif
+
 /* fixed offsets inside a device arena */
 #define ARENA_OFF_DEVCTX    0x0000 /* <= 2048 (csz 64 * 32 entries) */
 #define ARENA_OFF_INCTX     0x1000 /* <= 2112 (csz 64 * 33 entries) */
@@ -204,6 +218,7 @@ static struct {
 } _pool;
 
 static xhci_arena_t _arenas[XHCI_ARENA_COUNT];
+static bool _bulk_slot_used[XHCI_BULK_POOL_SLOTS];
 static uint32_t _hc_dma_used[XHCI_MAX_CONTROLLERS];
 
 static inline uint64_t now_ms(void) {
@@ -264,6 +279,7 @@ int xhci_dma_init(void) {
     _pool.bus = (uint64_t)(phy + pad) + XHCI_DMA_BUS_OFFSET;
     memset(_pool.virt, 0, XHCI_DMA_POOL_SIZE);
     memset(_arenas, 0, sizeof(_arenas));
+    memset(_bulk_slot_used, 0, sizeof(_bulk_slot_used));
     memset(_hc_dma_used, 0, sizeof(_hc_dma_used));
     slog("xhci: dma pool bus=%llx size=%u\n",
             (unsigned long long)_pool.bus, XHCI_DMA_POOL_SIZE);
@@ -282,6 +298,7 @@ static void xhci_dma_reset(xhci_hc_t* hc) {
             _arenas[i].owner = NULL;
         }
     }
+    memset(_bulk_slot_used, 0, sizeof(_bulk_slot_used));
 }
 
 static void* xhci_dma_alloc(xhci_hc_t* hc, uint32_t size, uint32_t align,
@@ -336,6 +353,35 @@ static void* arena_alloc(xhci_arena_t* a, uint32_t size, uint32_t align,
         *bus = a->bus + off;
     }
     return a->virt + off;
+}
+
+static void* bulk_buf_alloc(uint64_t* bus) {
+    for (uint32_t i = 0; i < XHCI_BULK_POOL_SLOTS; ++i) {
+        if (_bulk_slot_used[i])
+            continue;
+        _bulk_slot_used[i] = true;
+        uint32_t off = XHCI_BULK_POOL_OFF + i * XHCI_BULK_BUF_SIZE;
+        if (bus != NULL)
+            *bus = _pool.bus + off;
+        return _pool.virt + off;
+    }
+    return NULL;
+}
+
+static void bulk_buf_free(const void* p) {
+    uintptr_t base, addr;
+    if (p == NULL)
+        return;
+    base = (uintptr_t)_pool.virt;
+    addr = (uintptr_t)p;
+    if (addr < base + XHCI_BULK_POOL_OFF)
+        return;
+    uint32_t rel = (uint32_t)(addr - base - XHCI_BULK_POOL_OFF);
+    if (rel % XHCI_BULK_BUF_SIZE != 0)
+        return;
+    uint32_t slot = rel / XHCI_BULK_BUF_SIZE;
+    if (slot < XHCI_BULK_POOL_SLOTS)
+        _bulk_slot_used[slot] = false;
 }
 
 /*
@@ -727,6 +773,30 @@ static int xhci_cmd(xhci_hc_t* hc, uint32_t d0, uint32_t d1, uint32_t d2,
 
 /* ---------------- controller init ---------------- */
 
+/* Log xHCI Supported Protocol capabilities so the USB3/USB2 root-port split
+ * is visible in the board log (Tegra234: USB3 ports 1..4, USB2 ports 5..8). */
+static void xhci_log_protocols(xhci_hc_t* hc, uint32_t hcc) {
+    uint32_t off = ((hcc >> 16) & 0xffffu) << 2;
+    for (int guard = 0; guard < 50 && off >= 0x40 && off < 0x10000; guard++) {
+        uint32_t d0 = get32(hc->base + off);
+        if (d0 == 0xffffffffu)
+            break;
+        uint8_t id = (uint8_t)(d0 & 0xffu);
+        uint8_t next = (uint8_t)((d0 >> 8) & 0xffu);
+        if (id == 2) {
+            uint32_t d2 = get32(hc->base + off + 8);
+            uint32_t first = d2 & 0xffu;
+            uint32_t count = (d2 >> 8) & 0xffu;
+            slog("xhci%d: proto USB%x.%02x ports %u..%u\n", hc->id,
+                    (d0 >> 24) & 0xffu, (d0 >> 16) & 0xffu,
+                    first, count ? first + count - 1u : first);
+        }
+        if (next == 0)
+            break;
+        off += (uint32_t)next << 2;
+    }
+}
+
 int xhci_init(xhci_hc_t* hc, int id, ewokos_addr_t cap_base) {
     if (id < 0 || id >= XHCI_MAX_CONTROLLERS)
         return -1;
@@ -753,7 +823,9 @@ int xhci_init(xhci_hc_t* hc, int id, ewokos_addr_t cap_base) {
     if (hc->max_slots > XHCI_MAX_SLOTS) {
         hc->max_slots = XHCI_MAX_SLOTS;
     }
-    hc->csz = (get32(cap_base + XHCI_HCCPARAMS1) & (1u << 2)) ? 64 : 32;
+    uint32_t hcc = get32(cap_base + XHCI_HCCPARAMS1);
+    hc->csz = (hcc & (1u << 2)) ? 64 : 32;
+    xhci_log_protocols(hc, hcc);
 
     /* halt, then reset */
     uint64_t deadline = now_ms() + XHCI_RESET_TIMEOUT_MS;
@@ -890,13 +962,20 @@ uint32_t xhci_port_take_changes(xhci_hc_t* hc) {
 
 int xhci_port_reset(xhci_hc_t* hc, int port) {
     uint32_t sc = get32(hc->op + XHCI_PORTSC(port));
+    uint32_t bit = (port >= 1 && port <= 32) ? (1u << (port - 1)) : 0;
     if ((sc & PORTSC_CCS) == 0) {
+        hc->port_retry_mask &= ~bit;
         return -1;
     }
-    /* SS ports train by themselves; a hot reset would just bounce them */
-    if ((sc & PORTSC_PED) != 0 && PORTSC_SPEED(sc) >= XHCI_SPEED_SUPER) {
+    /* SS ports train by themselves; only skip the hot reset while the port
+     * has never failed an attach.  After a failed enumerate the device may
+     * still be addressed, so Address Device would fail (code 4) unless we
+     * reset the port back to Default state. */
+    if ((sc & PORTSC_PED) != 0 && PORTSC_SPEED(sc) >= XHCI_SPEED_SUPER &&
+            (hc->port_retry_mask & bit) == 0) {
         return (int)PORTSC_SPEED(sc);
     }
+    hc->port_retry_mask &= ~bit;
 
     put32(hc->op + XHCI_PORTSC(port), (sc & PORTSC_PRESERVE) | PORTSC_PR);
     uint64_t deadline = now_ms() + XHCI_RESET_TIMEOUT_MS;
@@ -913,9 +992,15 @@ int xhci_port_reset(xhci_hc_t* hc, int port) {
         }
         usleep(1000);
     }
-    sc = get32(hc->op + XHCI_PORTSC(port));
-    if ((sc & PORTSC_PED) == 0 || (sc & PORTSC_CCS) == 0) {
-        return -1;
+    /* Give SuperSpeed link training a bounded window to report PED+CCS. */
+    deadline = now_ms() + XHCI_RESET_TIMEOUT_MS;
+    while (1) {
+        sc = get32(hc->op + XHCI_PORTSC(port));
+        if ((sc & PORTSC_PED) != 0 && (sc & PORTSC_CCS) != 0)
+            break;
+        if (now_ms() > deadline)
+            return -1;
+        usleep(1000);
     }
     usleep(50000);
     return (int)PORTSC_SPEED(sc);
@@ -1051,8 +1136,10 @@ int xhci_device_attach(xhci_hc_t* hc, int root_port, int speed,
             (uint32_t)(dev->in_ctx_phys >> 32), 0,
             TRB_TYPE(TRB_ADDR_DEV) | ((uint32_t)slot_id << 24), NULL);
     if (code != CC_SUCCESS) {
-        slog("xhci%d: address device slot=%u failed code=%d\n",
+        klog("xhci%d: address device slot=%u failed code=%d\n",
                 hc->id, slot_id, code);
+        if (parent_hub == NULL && root_port >= 1 && root_port <= 32)
+            hc->port_retry_mask |= 1u << (root_port - 1);
         xhci_device_detach(dev);
         return -1;
     }
@@ -1075,6 +1162,8 @@ void xhci_device_detach(xhci_dev_t* dev) {
             TRB_TYPE(TRB_DISABLE_SLOT) | ((uint32_t)dev->slot_id << 24), NULL);
     hc->dcbaa[dev->slot_id] = 0;
     hc->slot_dev[dev->slot_id] = NULL;
+    for (uint32_t dci = 0; dci < XHCI_MAX_EPS; ++dci)
+        bulk_buf_free(dev->eps[dci].data);
     arena_free((xhci_arena_t*)dev->arena);
     video_free(dev);
     memset(dev, 0, sizeof(*dev));
@@ -1119,14 +1208,19 @@ int xhci_update_mps0(xhci_dev_t* dev, uint8_t mps0) {
     return 0;
 }
 
-int xhci_configure_hub(xhci_dev_t* dev, int num_ports) {
+int xhci_configure_hub(xhci_dev_t* dev, int num_ports,
+        uint8_t tt_think_time, bool multi_tt) {
     ictx_clear(dev);
     ictx(dev, 0)[1] = 0x1; /* update slot context only */
     ictx_copy_slot(dev);
     uint32_t* slot = ictx(dev, 1);
     slot[0] |= 1u << 26; /* hub */
+    if (multi_tt)
+        slot[0] |= 1u << 25; /* multi-TT hub */
     slot[1] = (slot[1] & 0x00ffffffu) | ((uint32_t)num_ports << 24);
-    /* TTT stays 0 (8 FS bit times) and MTT 0 for a single-TT HS hub */
+    slot[2] = (slot[2] & ~(3u << 16)) |
+            ((uint32_t)(tt_think_time & 3u) << 16);
+    slot[3] = 0; /* xHC-owned dev_state/address must be zero in input ctx */
 
     int code = xhci_cmd(dev->hc, (uint32_t)dev->in_ctx_phys,
             (uint32_t)(dev->in_ctx_phys >> 32), 0,
@@ -1157,12 +1251,6 @@ static int ep_wait(xhci_dev_t* dev, xhci_ep_t* ep, uint32_t timeout_ms) {
         if (ep->done) {
             break;
         }
-        /* see xhci_cmd(): fatal errors without events are only visible
-           through an explicit USBSTS check */
-        if (hc_check_fatal(dev->hc)) {
-            ret = -1;
-            break;
-        }
         if (now_ms() > deadline) {
             ret = -1;
             break;
@@ -1171,11 +1259,18 @@ static int ep_wait(xhci_dev_t* dev, xhci_ep_t* ep, uint32_t timeout_ms) {
          * microseconds. Sleeping on the first miss adds a scheduler round
          * trip to every CBW, DATA and CSW. Spin briefly, then retain the
          * old bounded sleep for a stalled device so unplug/timeouts remain
-         * CPU-friendly. */
+         * CPU-friendly.  USBSTS is also a non-posted MMIO read, so the
+         * fatal-error probe rides the slow path instead of every spin. */
         uint64_t now_ns = 0;
         kernel_tic_nsec(&now_ns);
         if (now_ns - poll_mark < 80000ULL)
             continue;
+        /* see xhci_cmd(): fatal errors without events are only visible
+           through an explicit USBSTS check */
+        if (hc_check_fatal(dev->hc)) {
+            ret = -1;
+            break;
+        }
         _wait_pauses++;
         usleep(100);
         poll_mark = now_ns;
@@ -1314,15 +1409,11 @@ int xhci_control_xfer(xhci_dev_t* dev, const usb_setup_pkt_t* setup,
 }
 
 /*
- * On Pi 5 the xHCI shares RP1's single PCIe master port with the display
- * scan-out DMA and the I2C touch path. An interrupt-IN endpoint armed at
- * 1ms (bInterval=1 on HS/SS, common on gaming mice) generates a steady
- * stream of TRB/event DMA that contends with the display fetch and
- * starves it. hid_moused coalesces reports to <=100Hz anyway, so floor
- * the polling period at 8ms (125Hz): no perceptible latency, ~8x fewer
- * transactions on the shared link.
+ * Interrupt-IN interval floor.  Orin's onboard USB2 hub carries the mouse
+ * on a shared periodic schedule; floor at 2ms (125us * 2^4) instead of
+ * 8ms so a 2ms mouse is not quantized to 8ms while mass storage runs.
  */
-#define INT_IN_MIN_EXP 6u /* 125us * 2^6 = 8ms */
+#define INT_IN_MIN_EXP 4u /* 125us * 2^4 = 2ms */
 
 /* interrupt interval -> xHCI EP context interval exponent (125us * 2^n) */
 static uint32_t int_interval(int speed, uint8_t bInterval) {
@@ -1484,8 +1575,6 @@ int xhci_int_in_poll(xhci_dev_t* dev, uint8_t ep_addr, void* buf, int size) {
 
 /* ---------------- bulk endpoints ---------------- */
 
-#define XHCI_BULK_BUF_SIZE 4096u
-
 int xhci_bulk_open(xhci_dev_t* dev, uint8_t ep_addr, uint16_t mps) {
     uint32_t ep_num = ep_addr & 0x0fu;
     bool dir_in = (ep_addr & USB_ENDPOINT_IN) != 0;
@@ -1502,18 +1591,22 @@ int xhci_bulk_open(xhci_dev_t* dev, uint8_t ep_addr, uint16_t mps) {
 
     arena = (xhci_arena_t*)dev->arena;
     ep = &dev->eps[dci];
+    bulk_buf_free(ep->data);
     memset(ep, 0, sizeof(*ep));
     ep->ring = arena_alloc(arena, RING_BYTES, RING_BYTES, &ep->ring_phys);
-    ep->data = arena_alloc(arena, XHCI_BULK_BUF_SIZE, 64, &ep->data_phys);
+    ep->data = bulk_buf_alloc(&ep->data_phys);
     if (ep->ring == NULL || ep->data == NULL) {
         slog("xhci%d: arena full for slot=%u bulk ep=%02x\n",
                 dev->hc->id, dev->slot_id, ep_addr);
+        bulk_buf_free(ep->data);
+        memset(ep, 0, sizeof(*ep));
         return -1;
     }
     memset(ep->ring, 0, RING_BYTES);
     ep->enq = 0;
     ep->cycle = 1;
     ep->mps = mps;
+    ep->buf_cap = XHCI_BULK_BUF_SIZE;
 
     ictx_clear(dev);
     ictx(dev, 0)[1] = 0x1u | (1u << dci);
@@ -1538,10 +1631,51 @@ int xhci_bulk_open(xhci_dev_t* dev, uint8_t ep_addr, uint16_t mps) {
     if (code != CC_SUCCESS) {
         slog("xhci%d: config bulk ep slot=%u dci=%u failed code=%d\n",
                 dev->hc->id, dev->slot_id, dci, code);
+        bulk_buf_free(ep->data);
+        memset(ep, 0, sizeof(*ep));
         return -1;
     }
     ep->open = true;
     return 0;
+}
+
+static int bulk_td(xhci_dev_t* dev, xhci_ep_t* ep, uint32_t dci,
+        uint64_t trb_phys, uint32_t chunk, bool dir_in, uint32_t timeout_ms) {
+    ep->done = false;
+    ep->short_left = 0;
+    ep->comp_code = 0;
+    ep->buf_len = chunk;
+    ep->td_last_phys = ring_push(ep->ring, ep->ring_phys,
+            &ep->enq, &ep->cycle, RING_TRBS, false,
+            (uint32_t)trb_phys, (uint32_t)(trb_phys >> 32),
+            chunk, TRB_TYPE(TRB_NORMAL) | TRB_ISP | TRB_IOC);
+    ep->in_flight = true;
+    ring_doorbell(dev->hc, dev->slot_id, dci);
+
+    if (ep_wait(dev, ep, timeout_ms) != 0 ||
+            (ep->comp_code != CC_SUCCESS &&
+             ep->comp_code != CC_SHORT_PKT)) {
+        slog("xhci%d: bulk %s failed slot=%u dci=%u code=%u\n",
+                dev->hc->id, dir_in ? "in" : "out", dev->slot_id,
+                dci, ep->comp_code);
+        /* A disconnect can race the transfer completion.  Do not submit
+         * STOP_EP/SET_TR_DEQ after the link is gone: those commands can
+         * wait for a slot that the controller has already lost. */
+        if (!xhci_port_connected(dev->hc, dev->root_port)) {
+            ep->in_flight = false;
+            ep->done = false;
+            ep->short_left = 0;
+            return -1;
+        }
+        ep_recover(dev, dci);
+        return -1;
+    }
+    if (!dir_in && ep->xfer_len != chunk) {
+        slog("xhci%d: short bulk out slot=%u dci=%u got=%u want=%u\n",
+                dev->hc->id, dev->slot_id, dci, ep->xfer_len, chunk);
+        return -1;
+    }
+    return (int)ep->xfer_len;
 }
 
 int xhci_bulk_xfer(xhci_dev_t* dev, uint8_t ep_addr, void* data,
@@ -1562,50 +1696,66 @@ int xhci_bulk_xfer(xhci_dev_t* dev, uint8_t ep_addr, void* data,
         return -1;
 
     while (done < len) {
+        uint32_t cap = ep->buf_cap ? ep->buf_cap : XHCI_BULK_BUF_SIZE;
         uint32_t chunk = len - done;
-        if (chunk > XHCI_BULK_BUF_SIZE)
-            chunk = XHCI_BULK_BUF_SIZE;
+        if (chunk > cap)
+            chunk = cap;
         if (!dir_in)
             memcpy(ep->data, p + done, chunk);
 
-        ep->done = false;
-        ep->short_left = 0;
-        ep->comp_code = 0;
-        ep->buf_len = chunk;
-        ep->td_last_phys = ring_push(ep->ring, ep->ring_phys,
-                &ep->enq, &ep->cycle, RING_TRBS, false,
-                (uint32_t)ep->data_phys, (uint32_t)(ep->data_phys >> 32),
-                chunk, TRB_TYPE(TRB_NORMAL) | TRB_ISP | TRB_IOC);
-        ep->in_flight = true;
-        ring_doorbell(dev->hc, dev->slot_id, dci);
-
-        if (ep_wait(dev, ep, timeout_ms) != 0 ||
-                (ep->comp_code != CC_SUCCESS &&
-                 ep->comp_code != CC_SHORT_PKT)) {
-            slog("xhci%d: bulk %s failed slot=%u dci=%u code=%u\n",
-                    dev->hc->id, dir_in ? "in" : "out", dev->slot_id,
-                    dci, ep->comp_code);
-            /* A disconnect can race the transfer completion.  Do not submit
-             * STOP_EP/SET_TR_DEQ after the link is gone: those commands can
-             * wait for a slot that the controller has already lost. */
-            if (!xhci_port_connected(dev->hc, dev->root_port)) {
-                ep->in_flight = false;
-                ep->done = false;
-                ep->short_left = 0;
-                return -1;
-            }
-            ep_recover(dev, dci);
+        int n = bulk_td(dev, ep, dci, ep->data_phys, chunk, dir_in, timeout_ms);
+        if (n < 0)
             return -1;
-        }
-        if (!dir_in && ep->xfer_len != chunk) {
-            slog("xhci%d: short bulk out slot=%u dci=%u got=%u want=%u\n",
-                    dev->hc->id, dev->slot_id, dci, ep->xfer_len, chunk);
-            return -1;
-        }
         if (dir_in)
-            memcpy(p + done, ep->data, ep->xfer_len);
-        done += ep->xfer_len;
-        if (ep->xfer_len < chunk)
+            memcpy(p + done, ep->data, (uint32_t)n);
+        done += (uint32_t)n;
+        if ((uint32_t)n < chunk)
+            break;
+    }
+    return (int)done;
+}
+
+static void (*_bulk_yield)(void);
+
+void xhci_set_yield_hook(void (*fn)(void)) {
+    _bulk_yield = fn;
+}
+
+#define XHCI_BULK_DMA_CHUNK (16u * 1024u)
+
+int xhci_bulk_xfer_dma(xhci_dev_t* dev, uint8_t ep_addr, void* data,
+        uint64_t data_phys, uint32_t len, bool dir_in, uint32_t timeout_ms) {
+    uint32_t ep_num = ep_addr & 0x0fu;
+    uint32_t dci = ep_num * 2u + (dir_in ? 1u : 0u);
+
+    if (ep_num == 0 || dci >= XHCI_MAX_EPS || !dev->eps[dci].open ||
+            data == NULL || data_phys == 0 || len == 0 ||
+            (((ep_addr & USB_ENDPOINT_IN) != 0) != dir_in))
+        return -1;
+
+    xhci_ep_t* ep = &dev->eps[dci];
+    if (ep->in_flight)
+        return -1;
+
+    uint32_t done = 0;
+    while (done < len) {
+        uint32_t chunk = len - done;
+        uint32_t off = (uint32_t)((data_phys + done) &
+                (XHCI_BULK_BUF_SIZE - 1u));
+        uint32_t room = XHCI_BULK_BUF_SIZE - off;
+        if (chunk > room)
+            chunk = room;
+        uint32_t cap = dir_in ? XHCI_BULK_DMA_CHUNK : XHCI_BULK_BUF_SIZE;
+        if (chunk > cap)
+            chunk = cap;
+        int n = bulk_td(dev, ep, dci, data_phys + done, chunk, dir_in,
+                timeout_ms);
+        if (n < 0)
+            return -1;
+        done += (uint32_t)n;
+        if (_bulk_yield != NULL)
+            _bulk_yield();
+        if ((uint32_t)n < chunk)
             break;
     }
     return (int)done;

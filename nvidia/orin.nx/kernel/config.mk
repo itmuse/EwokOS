@@ -1,4 +1,4 @@
-#----- NVIDIA Jetson Orin NX 16GB (Tegra234 / T234, Cortex-A78AE) -----
+#----- NVIDIA Jetson Orin NX / Orin Nano (Tegra234 / T234, Cortex-A78AE) -----
 ARCH        = aarch64
 ARCH_VER    = v8
 
