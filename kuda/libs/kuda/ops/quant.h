@@ -10,6 +10,7 @@
 #include <stdint.h>
 #ifdef KUDA_SIM
 #include "kuda_sim_shim.h"
+#include "fp16.h"
 #else
 #include <cuda_fp16.h>
 /* block-scale decode on the GPU hot path: one F2F, no divergence */
@@ -18,9 +19,8 @@
 
 __device__ static inline float qk_h2f(uint16_t h)
 {
-#ifdef KUDACC_PORTABLE
-    return qk_h2f_hw(h);
-#else
+#ifdef KUDA_SIM
+    /* the sim shim has no cuda_fp16, so it keeps the reference bit arithmetic */
     uint32_t sign = (uint32_t)(h & 0x8000u) << 16;
     uint32_t exp = (h >> 10) & 0x1fu;
     uint32_t mant = h & 0x3ffu;
@@ -41,6 +41,10 @@ __device__ static inline float qk_h2f(uint16_t h)
     union { uint32_t u; float f; } cvt;
     cvt.u = x;
     return cvt.f;
+#else
+    /* every device compiler here lowers __half2float to one hardware
+     * conversion (nvcc HADD2.F32, kudacc HADD2.F32 via nir_intrinsic_h2f) */
+    return qk_h2f_hw(h);
 #endif
 }
 
@@ -53,24 +57,23 @@ __device__ static inline uint16_t qk_rd16(const uint8_t *p)
 #endif
 }
 
+__device__ static inline void qk_store_f16(float *y, int idx, float v, int half)
+{
+#ifdef KUDA_SIM
+    if (half) ((uint16_t *)y)[idx] = f2h(v);
+    else y[idx] = v;
+#else
+    if (half) ((__half *)y)[idx] = __float2half_rn(v);
+    else y[idx] = v;
+#endif
+}
+
 __device__ static inline float qk_packed_h2f(uint16_t h)
 {
 #ifdef KUDA_SIM
     return qk_h2f(h);
-#elif defined(__NVCC__)
-    return qk_h2f_hw(h);
 #else
-    /* kudacc's portable path avoids a normalization loop and the
-     * vector half-unpack operation unsupported by the sm_87 backend. */
-    uint32_t exp = (h >> 10) & 31u, fraction = h & 1023u;
-    uint32_t sign = (uint32_t)(h & 32768u) << 16;
-    uint32_t normal_mask = 0u - (uint32_t)(exp != 0);
-    uint32_t wide_exp = exp + 112u + 112u * (uint32_t)(exp == 31);
-    union { uint32_t u; float f; } value, subnormal;
-    subnormal.f = (float)fraction * 5.9604644775390625e-8f;  /* 2^-24 */
-    value.u = sign | ((((wide_exp << 23) | (fraction << 13)) & normal_mask) |
-                      (subnormal.u & ~normal_mask));
-    return value.f;
+    return qk_h2f_hw(h);
 #endif
 }
 

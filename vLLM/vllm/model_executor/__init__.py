@@ -1,1 +1,1 @@
-"""Model executor: layer primitives, Llama-family runner, loaders."""
+"""Model executor: layer primitives, dense-family runner, loaders."""

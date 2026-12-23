@@ -208,6 +208,7 @@ typedef struct vk_device_memory {
                                     * tiled into the TMU layout once, not per draw */
     void         *mapped;        /* non-NULL while mapped                      */
     VkDeviceSize  map_offset, map_size;
+    int           image_bound;   /* a VkImage is bound to this memory          */
 } vk_device_memory;
 
 typedef struct vk_buffer {

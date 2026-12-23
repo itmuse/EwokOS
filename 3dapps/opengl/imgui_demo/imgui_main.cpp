@@ -945,7 +945,6 @@ static void loop(void* p)
         return;
     }
     render_frame();
-    usleep(1000);
 }
 
 static int init_egl(xwin_t* xwin)

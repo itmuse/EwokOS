@@ -200,6 +200,8 @@ struct kfe_function {
     int         reqd_wg[3];      /* 0 when unspecified; __launch_bounds__    */
     int         has_reqd_wg;
     int         rows_per_group;  /* "// q8b_rows_per_group N" pragma, 0=none */
+    char        rows_param[32];  /* optional row-count param name in the
+                                  * pragma; codegen flags it KMETA_PARAM_ROWS */
     int         grid_stride;     /* "// v3d_grid_stride" pragma: launcher may
                                   * collapse the dispatch grid (kernel loops
                                   * over its output with a gridDim stride)   */
@@ -217,6 +219,13 @@ typedef struct kfe_global {
 } kfe_global;
 
 /* ---- program (translation unit) ----------------------------------------- */
+/* A __global__ declaration the frontend could not parse.  Coverage accounting
+ * needs the kernel name, not just a line number in a warning string. */
+typedef struct kfe_dropped {
+    char *name;
+    char *reason;
+} kfe_dropped;
+
 struct kfe_program {
     kfe_function **funcs;
     int            nfuncs;
@@ -226,6 +235,8 @@ struct kfe_program {
     int            nglobals;
     /* constant expressions folded at parse time are baked into the AST */
     char          *warnings;   /* skipped out-of-subset declarations, or NULL */
+    kfe_dropped   *dropped;    /* __global__ declarations lost in the frontend */
+    int            ndropped;
 };
 
 /* ---- value model (interpreter temporaries) ------------------------------ */

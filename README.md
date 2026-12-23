@@ -15,6 +15,13 @@ Highlights:
   OpenAI-compatible HTTP server (`python3 -m
   vllm.entrypoints.openai.api_server`, SSE streaming); guest suite in
   `data/test/vllm/`
+- **SGLang** (`SGLang/`) — milestone: an SGLang-compatible serving subset
+  on the vLLM subset — RadixAttention radix-tree KV prefix cache (LRU
+  eviction, lock refs, dedup), cache-aware LPM continuous-batching
+  scheduler with retract preemption, offline `sglang.Engine` and
+  `python3 -m sglang.launch_server` (native `/generate` + OpenAI routes,
+  SSE streaming); pure Python, no C module of its own (imports `vllm`);
+  guest suite in `data/test/sglang/`
 - **python** (`python/3.12/`) — static CPython 3.12 port; builds the plain
   interpreter + stdlib extensions only. PyTorch/vLLM drive its explicit
   `torch-ext`/`vllm-ext` targets to install `_torch`/`_vllm` as dlopen'd
@@ -22,6 +29,9 @@ Highlights:
 - **kuda** (`kuda/`) — CUDA-driver-API-compatible compute layer (CPU sim +
   per-machine BSP back ends)
 - **llm** (`llm/`) — on-device quantized LLM inference over KUDA
+- **kllm** (`kllm/`) — ported q4o dense/legacy LLM engine on KUDA; Orin
+  fused decode path (QKV/FFN/norm+RoPE/attention/argmax) builds by default
+  with `make projs` and stages `bin/kllm` + `models/kllm_ops.cubin`
 - GPU API stacks (`opengl/`, `vulkan/`, `opencl/`), `sdl2`, `imgui`, `nx11`,
   browser, `lighttpd`, `git`, emulators (`macemu`, `minivmac`, `nesemu`,
   `re3`) and games

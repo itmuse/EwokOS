@@ -3425,7 +3425,7 @@ static char *gen_fullscreen_kernel(spirv_module *m, const spirv_entry *e,
     /* 32x8 is portablegl's fullscreen compute shape (pglcompiler_frontend.cpp
      * s_cs_local_x/y) and the one the Adreno daemon's grid derivation
      * (ceil(fb_w/local_x) x ceil(fb_h/local_y)) is proven with on this silicon. */
-    gf(&c, "layout(local_size_x = 32, local_size_y = 8, local_size_z = 1) in;\n\n");
+    gf(&c, "layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;\n\n");
 
     if (kern_scan_globals(&c) != 0) goto done;
     if (fs_scan_gate(&c) != 0) goto done;

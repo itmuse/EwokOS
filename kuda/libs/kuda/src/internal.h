@@ -185,6 +185,7 @@ struct kuda_backend {
     CUresult (*mem_alloc)(CUcontext ctx, CUdeviceptr *dptr, size_t bytes);
     CUresult (*mem_free)(CUcontext ctx, CUdeviceptr dptr);
     CUresult (*mem_info)(CUcontext ctx, size_t *free, size_t *total);
+    CUresult (*mem_dev_addr)(CUcontext ctx, CUdeviceptr ptr, CUdeviceptr *out);
     CUresult (*memcpy_h2d)(CUcontext ctx, CUdeviceptr dst, const void *src, size_t n);
     CUresult (*memcpy_d2h)(CUcontext ctx, void *dst, CUdeviceptr src, size_t n);
     CUresult (*memcpy_d2d)(CUcontext ctx, CUdeviceptr dst, CUdeviceptr src, size_t n);

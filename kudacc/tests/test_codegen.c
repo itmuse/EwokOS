@@ -278,7 +278,7 @@ static void run(const char *name, const char *body, int dump)
     if (!p) { printf("  FAIL: %s parse: %s\n", name, err); g_fail++; return; }
     k = kfe_program_find_kernel(p, name);
     if (!k) { printf("  FAIL: %s kernel not found\n", name); g_fail++; kfe_program_free(p); return; }
-    glsl = kudacc_glsl_kernel(p, k, &meta, err, sizeof err);
+    glsl = kudacc_glsl_kernel(p, k, &meta, err, sizeof err, KMETA_GLSL_ES310);
     if (!glsl) { printf("  FAIL: %s codegen: %s\n", name, err); g_fail++; kfe_program_free(p); return; }
     printf("  ok:   %s emitted %zu bytes GLSL\n", name, strlen(glsl));
     check(meta.pointer_count > 0, "  pointer params classified");
@@ -301,7 +301,13 @@ static void run(const char *name, const char *body, int dump)
               strstr(glsl, "sh1[(s2 + uint(1) * 4u) / 4u]"),
               "  local shared pointer keeps its byte offset");
     }
+    if (!strcmp(name, "words")) {
+        check(strstr(glsl, "uint t0 = (uint(0u) + uint(gl_LocalInvocationID.x));") &&
+              strstr(glsl, "b0[t0]"),
+              "  hoisted word index is not divided twice");
+    }
     if (!strcmp(name, "ptrsel")) {
+        check(strstr(glsl, "(p3 ?") == NULL, "  integer word-address condition converted to bool");
         check(strstr(glsl, "uint bs4 = ((p3 != 0)) ? 1u : 0u;") &&
               strstr(glsl, "(bs4 == 0u)") && strstr(glsl, "(bs4 == 1u)"),
               "  ternary pointer selects between both SSBO bindings");
@@ -408,6 +414,12 @@ int main(int argc, char **argv)
     run("silu", SILU, dump);
     run("shfl_sum", SHFL, dump);
     run("shdev", SHDEV, dump);
+    kudacc_glsl_set_word_index(1);
+    run("ptrsel", PTRSEL, dump);
+    run("words", "__global__ void words(const uint8_t *p, uint32_t *out) {\n"
+        "    uint32_t v = ((const uint32_t *)p)[threadIdx.x];\n"
+        "    out[threadIdx.x] = v;\n}\n", dump);
+    kudacc_glsl_set_word_index(0);
     run("ptrsel", PTRSEL, dump);
     run("rmsnorm", RMSNORM, dump);
     run("gap_vec", GAP_VEC, dump);

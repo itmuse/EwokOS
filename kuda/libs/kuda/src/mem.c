@@ -44,6 +44,19 @@ CUresult kuMemGetInfo_v2(size_t *free, size_t *total)
     return ctx->be->mem_info(ctx, free, total);
 }
 
+CUresult kuMemGetDeviceAddress_v2(CUdeviceptr ptr, CUdeviceptr *dev_addr)
+{
+    CUcontext ctx;
+    CUresult r = kuda_current_ctx(&ctx);
+    if (r)
+        return r;
+    if (!dev_addr)
+        return KUDA_ERROR_INVALID_VALUE;
+    if (!ctx->be->mem_dev_addr)
+        return KUDA_ERROR_NOT_SUPPORTED;
+    return ctx->be->mem_dev_addr(ctx, ptr, dev_addr);
+}
+
 CUresult kuMemcpyHtoD_v2(CUdeviceptr dstDevice, const void *srcHost, size_t ByteCount)
 {
     CUcontext ctx;

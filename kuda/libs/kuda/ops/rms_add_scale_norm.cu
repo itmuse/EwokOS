@@ -102,6 +102,60 @@ __global__ void rms_add_scale_norm(const float *x, const float *gamma,
     float *y2r = y2 + (size_t)row * cols;
     int tid = threadIdx.x;
     __shared__ float red[32];
+#if !defined(KUDACC_PORTABLE) && !defined(KUDACC_QC) && !defined(KUDACC_RV)
+    if (blockDim.x == 512 && cols == 2560) {
+        float v[5];
+        float ss = 0.0f;
+        #pragma unroll
+        for (int i = 0; i < 5; i++)
+            v[i] = xr[tid + i * 512];
+        #pragma unroll
+        for (int i = 0; i < 5; i++)
+            ss += v[i] * v[i];
+        float inv = rsqrtf(rasn_block_sum(ss, red) / (float)cols + eps);
+        float sc = s[0], ss2 = 0.0f;
+        float g[5], a[5];
+        #pragma unroll
+        for (int i = 0; i < 5; i++) {
+            int j = tid + i * 512;
+            g[i] = gamma[j];
+            a[i] = rr[j];
+        }
+        #pragma unroll
+        for (int i = 0; i < 5; i++) {
+            float w = (a[i] + g[i] * v[i] * inv) * sc;
+            v[i] = w;
+            ss2 += w * w;
+            yr[tid + i * 512] = w;
+        }
+        float inv2 = rsqrtf(rasn_block_sum(ss2, red) / (float)cols + eps);
+        #pragma unroll
+        for (int i = 0; i < 5; i++)
+            g[i] = g2[tid + i * 512];
+        #pragma unroll
+        for (int i = 0; i < 5; i++)
+            y2r[tid + i * 512] = g[i] * v[i] * inv2;
+        return;
+    }
+    if (blockDim.x >= 256) {
+        float ss = 0.0f;
+        for (int j = tid; j < cols; j += blockDim.x) {
+            float v = xr[j];
+            ss += v * v;
+        }
+        float inv = rsqrtf(rasn_block_sum(ss, red) / (float)cols + eps);
+        float sc = s[0], ss2 = 0.0f;
+        for (int j = tid; j < cols; j += blockDim.x) {
+            float w = (rr[j] + gamma[j] * xr[j] * inv) * sc;
+            yr[j] = w;
+            ss2 += w * w;
+        }
+        float inv2 = rsqrtf(rasn_block_sum(ss2, red) / (float)cols + eps);
+        for (int j = tid; j < cols; j += blockDim.x)
+            y2r[j] = g2[j] * yr[j] * inv2;
+        return;
+    }
+#endif
     float ss = 0.0f;
     for (int j = tid; j < cols; j += blockDim.x) {
         float v = xr[j];

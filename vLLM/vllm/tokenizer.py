@@ -12,7 +12,8 @@ import os
 import re
 
 # GGUF arch -> tok_chat style (enum tok_chat_style in projects/llm/tok.h)
-_CHAT_STYLE = {"llama": 1, "mistral": 2, "qwen2": 0, "qwen3": 0}
+_CHAT_STYLE = {"llama": 1, "mistral": 2, "qwen2": 0, "qwen3": 0,
+               "gemma": 3, "gemma2": 3, "phi3": 5}
 
 
 def _bytes_to_unicode():

@@ -29,6 +29,7 @@
 #include "pgl_g3d_shader.h"
 #include <pglcompiler.h>
 #include <geom_raster_cs.h>
+#include <geom_raster_tile_cs.h>
 #include <g2dclient/g2dclient.h>
 #include <string.h>
 #include <stdlib.h>
@@ -402,7 +403,7 @@ pgl_g3d_prog pgl_g3d_program_compile(const char* vert_glsl, const char* frag_gls
 	   without this a Pi4's geometry kernels would be emitted for 7.1 and wedge
 	   the 4.2 CSD on the first dispatch.  Idempotent; see
 	   pgl_g3d_ensure_version() in pgl_g3d.c. */
-	pgl_g3d_ensure_version();
+	gpu_ver = pgl_g3d_ensure_version();
 
 	h = hash_sources(vert_glsl, frag_glsl);
 
@@ -460,6 +461,18 @@ pgl_g3d_prog pgl_g3d_program_compile(const char* vert_glsl, const char* frag_gls
 		raster_src = v_texcol ? geom_raster_texcol_cs_glsl
 		               : (v_tex ? geom_raster_tex_cs_glsl
 		                       : geom_raster_cs_glsl);
+		if (gpu_ver == 1151u && !v_tex) {
+			v_tpw = 0;
+			raster_src = geom_raster_tile_cs_glsl;
+		}
+		/* gfx1151 imgui texcol: a 32x32-pixel tile rasteriser (8x8 threads)
+		 * replaces the one-workgroup-per-triangle kernel, so large UI quads
+		 * parallelise across tiles instead of stalling two workgroups on one
+		 * screen-filling triangle. */
+		if (gpu_ver == 1151u && v_texcol) {
+			v_tpw = 32;
+			raster_src = geom_raster_texcol_tile_cs_glsl;
+		}
 		xform_src  = v_inst_lit ? geom_xform_instlit_cs_glsl
 		               : (v_inst ? geom_xform_inst_cs_glsl
 		               : (v_texcol ? geom_xform_texcol_cs_glsl
@@ -479,7 +492,6 @@ pgl_g3d_prog pgl_g3d_program_compile(const char* vert_glsl, const char* frag_gls
 	   pair-skip below) its blob holds nothing derived from the app's own VS/FS
 	   - so every mesh app sharing a variant loads the ONE shared file and only
 	   the first of them per boot pays for the kernel compile. --- */
-	gpu_ver = pgl_g3d_ensure_version();
 	h64 = mesh ? hash_mesh_variant(v_tex, v_texcol, v_inst, v_inst_lit,
 	                               v_color, v_model, v_tpw, raster_src, xform_src)
 	           : hash_sources_64(vert_glsl, frag_glsl);
@@ -737,6 +749,13 @@ int pgl_g3d_shader_geom_texcol(pgl_g3d_prog p)
 		return 0;
 	return _progs[p].geom_texcol &&
 	       _progs[p].prog.stage[PGLC_STAGE_COMPUTE].code_words != 0;
+}
+
+uint32_t pgl_g3d_shader_geom_tpw(pgl_g3d_prog p)
+{
+	if (!pgl_g3d_program_valid(p) || !_progs[p].is_geom)
+		return 0u;
+	return (uint32_t)_progs[p].geom_tpw;
 }
 
 int pgl_g3d_shader_geom_inst(pgl_g3d_prog p)

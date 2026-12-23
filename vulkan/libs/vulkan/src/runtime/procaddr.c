@@ -29,8 +29,9 @@ VKAPI_ATTR VkResult VKAPI_CALL vkGetPhysicalDevicePresentRectanglesKHR(VkPhysica
 /* EwokOS-specific surface creation (implemented in wsi.c). */
 VKAPI_ATTR VkResult VKAPI_CALL vkCreateEwokOSSurfaceVK(VkInstance, uint32_t, uint32_t,
                                                        VkFormat, void *, void *, VkSurfaceKHR *);
-/* EwokOS-specific buffer shm-key query (implemented in memory.c). */
+/* EwokOS-specific buffer/image shm-key queries (implemented in memory.c). */
 VKAPI_ATTR int32_t VKAPI_CALL vkGetBufferMemoryShmEWOK(VkDevice, VkBuffer);
+VKAPI_ATTR int32_t VKAPI_CALL vkGetImageMemoryShmEWOK(VkDevice, VkImage);
 /* EwokOS-specific route query (implemented in pipeline.c). */
 VKAPI_ATTR int32_t VKAPI_CALL vkGetPipelineGpuActiveEWOK(VkDevice, VkPipeline);
 
@@ -83,8 +84,9 @@ static const vk_proc g_ext_procs[] = {
     { "vkGetPrivateDataEXT", (PFN_vkVoidFunction)(void *)vkGetPrivateData },
     /* EwokOS WSI surface entry point (not a Khronos extension). */
     VK__ENTRY(vkCreateEwokOSSurfaceVK)
-    /* EwokOS buffer shm-key query for zero-copy compute presentation. */
+    /* EwokOS buffer/image shm-key queries for zero-copy presentation/scale. */
     VK__ENTRY(vkGetBufferMemoryShmEWOK)
+    VK__ENTRY(vkGetImageMemoryShmEWOK)
     /* EwokOS per-pipeline route query: did this pipeline really run on the GPU? */
     VK__ENTRY(vkGetPipelineGpuActiveEWOK)
 };

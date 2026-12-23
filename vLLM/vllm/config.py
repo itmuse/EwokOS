@@ -9,12 +9,15 @@ Deviations from upstream vllm.Config classes:
 
 
 class ModelConfig:
-    """Dense Llama-family model dimensions (llama/mistral/qwen2/qwen3)."""
+    """Dense model dimensions (llama/mistral/qwen2/qwen3/gemma/gemma2/phi3)."""
 
     def __init__(self, arch, n_layers, n_embd, n_head, n_head_kv, head_dim,
                  n_ff, n_vocab, ctx_len=2048, rope_theta=10000.0,
                  rms_eps=1e-5, rope_style="neox", qkv_bias=False,
-                 qk_norm=False, tie_embeddings=False, model_path=""):
+                 qk_norm=False, tie_embeddings=False, model_path="",
+                 mlp_act="silu", embd_scale=1.0, post_norms=False,
+                 attn_softcap=0.0, final_softcap=0.0, attn_scale=None,
+                 sliding_window=0):
         self.arch = arch
         self.n_layers = n_layers
         self.n_embd = n_embd
@@ -30,6 +33,14 @@ class ModelConfig:
         self.rope_style = rope_style
         self.qkv_bias = qkv_bias      # qwen2
         self.qk_norm = qk_norm        # qwen3 per-head QK RMSNorm
+        self.mlp_act = mlp_act        # "silu" (SwiGLU) or "gelu" (GeGLU)
+        self.embd_scale = embd_scale  # gemma: sqrt(n_embd)
+        self.post_norms = post_norms  # gemma2 extra post-attn/post-FFN norms
+        self.attn_softcap = attn_softcap    # gemma2: tanh logit cap, 0 = off
+        self.final_softcap = final_softcap  # gemma/gemma2 lm_head cap
+        # gemma2 scales by 1/sqrt(query_pre_attn_scalar); None = 1/sqrt(D)
+        self.attn_scale = attn_scale
+        self.sliding_window = sliding_window  # load-time ctx cap (llm.c style)
         self.tie_embeddings = tie_embeddings
         self.model_path = model_path
         if n_head % n_head_kv != 0:

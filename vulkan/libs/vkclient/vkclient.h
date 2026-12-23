@@ -139,6 +139,7 @@ uint32_t vk_gfx_canvas_width(uint32_t fb_w);
  * The pointer remains owned by vkclient and is valid until the next staging
  * resize or terminal draw.  Returns NULL on invalid size/allocation failure. */
 void *vk_gfx_attr_stage(uint32_t nverts, uint32_t attr_stride);
+void *vk_gfx_attr2_stage(uint32_t nverts, uint32_t attr_stride);
 
 /* Run one two-pass geom draw of `nverts` vertices (a multiple of 3,
  * <= G2D_PGL_MAX_VERTS) into the caller's colour attachment.
@@ -179,9 +180,12 @@ int32_t vk_gfx_draw(int32_t prog_handle,
                     void *fb_host, uint32_t fb_w, uint32_t fb_h, uint32_t fb_stride,
                     int fb_shm,
                     const void *attr_host, uint32_t nverts, uint32_t attr_stride,
+                    const void *attr2_host, uint32_t attr2_stride,
                     const uint32_t *unif, uint32_t num_unif,
                     int first_frame, uint32_t clear_rgba, float clear_z,
-                    const vk_gfx_tex *tex, uint32_t ntex);
+                    const vk_gfx_tex *tex, uint32_t ntex, int tex_swizzle,
+                    int32_t dispatch_x, int32_t dispatch_y,
+                    int32_t dispatch_w, int32_t dispatch_h);
 
 #ifdef __cplusplus
 }

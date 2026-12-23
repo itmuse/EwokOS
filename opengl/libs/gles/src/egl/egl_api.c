@@ -24,6 +24,7 @@
 
 #include <x/xwin.h>
 #include <graph/graph.h>
+#include <graph/graph_g2d.h>
 #include <EGL/egl.h>
 
 #include "../engine/gles_engine.h"
@@ -175,6 +176,10 @@ static void present_blt(graph_t* src, graph_t* dst, int32_t dx, int32_t dy,
                         int32_t dw, int32_t dh)
 {
     int n, i, band, y;
+    if (graph_g2d_avaliable(src) == 0 && graph_g2d_avaliable(dst) == 0) {
+        graph_blt(src, 0, 0, src->w, src->h, dst, dx, dy, dw, dh);
+        return;
+    }
     if (src->shm_id <= 0 || dw != src->w || dh != src->h ||
             (uint32_t)(src->w * src->h) < PRESENT_PAR_MIN_WORDS) {
         graph_blt(src, 0, 0, src->w, src->h, dst, dx, dy, dw, dh);
@@ -439,6 +444,19 @@ static void egl_on_repaint(xwin_t *xwin, graph_t *g)
     gles_engine_backbuffer_size(&bw, &bh);
     if (bw <= 0 || bh <= 0 || gles_engine_bitdepth() != 32)
         return;
+
+    /* Direct-present path: the engine back buffer already holds the newest
+       complete frame, and the server consumes ws_g2 asynchronously.  While the
+       server still owns ws_g2 there is no point copying the frame into the
+       legacy ws_g workspace every swap; mark ws_g stale so xwin_repaint does
+       not publish an old frame through the flip fallback, and let the next
+       swap that finds ws_g2 free publish the newest back buffer directly. */
+    if (egl_direct_allowed() && s->render_w == g->w && s->render_h == g->h &&
+            xwin->xinfo != NULL && xwin->xinfo->fps_async &&
+            xwin->xinfo->update_requested != 0) {
+        xwin->direct_frame_valid = true;
+        return;
+    }
 
     /* engine back buffer is packed u32 0xAARRGGBB, identical to graph_t.
      * No lock here: this callback runs inside xwin_repaint, which already holds

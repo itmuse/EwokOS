@@ -94,6 +94,7 @@ int pgl_g3d_shader_geom_tex(pgl_g3d_prog p);
  * ONE_MINUS_SRC_ALPHA), honouring a uScissor ivec4 (fb row space, w/h<=0 = off)
  * and writing no depth.  Serialised as cs_is_geom = 4. */
 int pgl_g3d_shader_geom_texcol(pgl_g3d_prog p);
+uint32_t pgl_g3d_shader_geom_tpw(pgl_g3d_prog p);
 
 /* Non-zero when p's geom kernel is the COLOUR variant
  * (geom_xform_color_cs_glsl, attached when the app VS transforms by uMVP but

@@ -23,7 +23,7 @@ CFLAGS += -I../../include -Isrc -Isrc/spirv
 #   - the private vkclient transport + the on-device mesa compiler archives that
 #     projects/opengl stages under .gles_priv are ADDLIB-merged into libvulkan.a,
 #     so an app still links only -lvulkan (+ -lg2dclient -lewokstl -lcxx).
-VK_GPU_HWS := raspi5 raspix 8gen3 orin.nano
+VK_GPU_HWS := raspi5 raspix 8gen3 orin.nano strix.halo
 VULKAN_GPU :=
 ifeq ($(PGL_G3D),yes)
 ifneq ($(filter $(HW),$(VK_GPU_HWS)),)
@@ -47,12 +47,21 @@ SRCS = $(wildcard src/api/*.c) \
 ifeq ($(VULKAN_GPU),yes)
 CFLAGS += -DVULKAN_GPU_BACKEND -Isrc/gpu -I../vkclient
 SRCS   += $(wildcard src/gpu/*.c)
+ifeq ($(PGL_G3D_FRONTEND),no)
+GPU_MERGE_LIBS = $(VKCLIENT_A) $(PGC_BE_A)
+ifeq ($(filter clean,$(MAKECMDGOALS)),)
+ifneq ($(words $(wildcard $(PGC_BE_A) $(VKCLIENT_A))),2)
+$(error vulkan GPU build: vkclient/backend archives not all staged (found $(words $(wildcard $(PGC_BE_A) $(VKCLIENT_A)))/2) - build projects/opengl and libs/vkclient first)
+endif
+endif
+else
 ifeq ($(filter clean,$(MAKECMDGOALS)),)
 ifneq ($(words $(wildcard $(PGC_FE_A) $(PGC_BE_A) $(VKCLIENT_A))),3)
 $(error vulkan GPU build: vkclient/pglcompiler archives not all staged (found $(words $(wildcard $(PGC_FE_A) $(PGC_BE_A) $(VKCLIENT_A)))/3) - build projects/opengl and libs/vkclient first)
 endif
 endif
 GPU_MERGE_LIBS = $(VKCLIENT_A) $(PGC_FE_A) $(PGC_BE_A)
+endif
 else
 GPU_MERGE_LIBS =
 endif

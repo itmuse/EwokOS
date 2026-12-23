@@ -14,6 +14,29 @@
 #endif
 
 /* ---- device memory ------------------------------------------------------- */
+#ifdef VULKAN_GPU_BACKEND
+/* Switch a fresh GPU shm backing to ordinary cacheable host memory.  Used for
+ * buffers/images that the GPU back-end only ever reads via the CPU (vertex /
+ * index / uniform buffers, sampled-only images): those allocations are hot CPU
+ * reads, and an uncached shm read costs far more than the copy avoided.  Only
+ * called at bind time while the memory is still unmapped; any contents already
+ * flushed/unmapped into it are preserved. */
+static void mem_prefer_cpu_cache(vk_device_memory *m)
+{
+    void *nh;
+    if (!m || m->gfx_shm <= 0 || m->host == NULL || m->mapped != NULL)
+        return;
+    nh = calloc(1, (size_t)m->size);
+    if (!nh)
+        return;
+    if (m->content_version != 0)
+        memcpy(nh, m->host, (size_t)m->size);
+    g2d_shm_free((uint32_t *)m->host);
+    shmctl(m->gfx_shm, IPC_RMID, NULL);
+    m->host = nh;
+    m->gfx_shm = 0;
+}
+#endif
 VKAPI_ATTR VkResult VKAPI_CALL vkAllocateMemory(
     VkDevice device,
     const VkMemoryAllocateInfo *pAllocateInfo,
@@ -250,6 +273,15 @@ VKAPI_ATTR VkResult VKAPI_CALL vkBindBufferMemory(
     vk_device_memory *m = (vk_device_memory *)VK_H2P(memory);
     (void)device;
     if (!b || !m) return VK_ERROR_INITIALIZATION_FAILED;
+#ifdef VULKAN_GPU_BACKEND
+    /* Non-storage buffers never ride the GPU address space directly in this
+     * backend: the graphics path gathers them on the CPU and the compute path
+     * stages them when there is no shm.  Keep them in cacheable host memory. */
+    if (!m->image_bound &&
+        (b->usage & (VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+                     VK_BUFFER_USAGE_STORAGE_TEXEL_BUFFER_BIT)) == 0)
+        mem_prefer_cpu_cache(m);
+#endif
     b->mem = m;
     b->offset = memoryOffset;
     return VK_SUCCESS;
@@ -262,6 +294,16 @@ VKAPI_ATTR VkResult VKAPI_CALL vkBindImageMemory(
     vk_device_memory *m = (vk_device_memory *)VK_H2P(memory);
     (void)device;
     if (!im || !m) return VK_ERROR_INITIALIZATION_FAILED;
+#ifdef VULKAN_GPU_BACKEND
+    m->image_bound = 1;
+    /* Sampled-only images are tiled on the CPU; keep them cacheable too.
+     * Colour/depth render targets and storage images keep the GPU shm. */
+    if ((im->usage & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                      VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |
+                      VK_IMAGE_USAGE_STORAGE_BIT |
+                      VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT)) == 0)
+        mem_prefer_cpu_cache(m);
+#endif
     im->mem = m;
     im->offset = memoryOffset;
     return VK_SUCCESS;
@@ -304,6 +346,18 @@ VKAPI_ATTR int32_t VKAPI_CALL vkGetBufferMemoryShmEWOK(VkDevice device,
     (void)device;
     if (!b || !b->mem || b->offset != 0) return 0;
     return b->mem->gfx_shm;
+}
+
+/* EwokOS query: the contiguous-shm key backing an image's device memory, or 0
+ * when it has no GPU-addressable backing.  Lets an app hand a Vulkan render
+ * target or swapchain image to the 2D/scale device for zero-copy composition. */
+VKAPI_ATTR int32_t VKAPI_CALL vkGetImageMemoryShmEWOK(VkDevice device,
+                                                      VkImage image)
+{
+    vk_image *im = (vk_image *)VK_H2P(image);
+    (void)device;
+    if (!im || !im->mem || im->offset != 0) return 0;
+    return im->mem->gfx_shm;
 }
 
 VKAPI_ATTR VkDeviceAddress VKAPI_CALL vkGetBufferDeviceAddress(

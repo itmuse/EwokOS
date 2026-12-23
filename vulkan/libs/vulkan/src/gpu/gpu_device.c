@@ -131,8 +131,10 @@ int vk_gpu_probe(void)
  * compiler/backend and silicon are machine-specific; do not label Adreno as V3D. */
 const char *vk_gpu_name(void)
 {
-    return vkclient_gpu_version() == 690u ?
-           "EwokOS GPU (Adreno 690)" : "EwokOS GPU (V3D)";
+    uint32_t v = vkclient_gpu_version();
+    if (v == 690u) return "EwokOS GPU (Adreno 690)";
+    if (v == 1151u) return "EwokOS GPU (Radeon 8060S)";
+    return "EwokOS GPU (V3D)";
 }
 
 /* ---- SSBO resolution ----------------------------------------------------- */
@@ -585,6 +587,54 @@ static void gfx_find_stages(const vk_pipeline *p, const spirv_module **vmod,
     }
 }
 
+/* gfx1151 fast graphics paths reuse the precompiled OpenGL tile kernels
+ * (geom_xform_color + geom_raster for opaque coloured meshes, and
+ * geom_xform_texcol + geom_raster_texcol_tile for ImGui's textured overlay).
+ * The descriptor table maps the Vulkan source hashes to those SASS kernels;
+ * these predicates identify the layouts they accept and the wire overrides
+ * applied before serialization. */
+static int gfx_src_is_strix_color(const spirv_geom_layout *L)
+{
+    uint32_t comps[2] = {0, 0};
+    int j;
+    if (!L->fs_present || L->num_samplers != 0 || L->num_attrs != 2 ||
+        L->num_varyings != 1 || L->attr_stride != 8u ||
+        L->vout_stride != 12u || L->geom_tpw != 256u)
+        return 0;
+    for (j = 0; j < L->num_attrs; j++)
+        if (L->attrs[j].location < 2)
+            comps[L->attrs[j].location] = L->attrs[j].comps;
+    return comps[0] == 4u && comps[1] == 4u && L->varyings[0].comps == 4u;
+}
+
+static int gfx_src_is_strix_imgui(const spirv_geom_layout *L)
+{
+    uint32_t comps[3] = {0, 0, 0};
+    int j;
+    if (!L->fs_present || L->num_samplers != 1 || L->num_attrs != 3 ||
+        L->num_varyings != 2 || L->attr_stride != 8u ||
+        L->vout_stride != 16u || L->geom_tpw != 0u)
+        return 0;
+    for (j = 0; j < L->num_attrs; j++)
+        if (L->attrs[j].location < 3)
+            comps[L->attrs[j].location] = L->attrs[j].comps;
+    return comps[0] == 2u && comps[1] == 2u && comps[2] == 4u;
+}
+
+static int gfx_fast_color_layout(const spirv_geom_layout *L)
+{
+    return L->fs_present && L->num_samplers == 0 && L->num_attrs == 2 &&
+           L->num_varyings == 1 && L->geom_tpw == 0u &&
+           L->vout_stride == 8u && L->attr_stride == 3u;
+}
+
+static int gfx_fast_imgui_layout(const spirv_geom_layout *L)
+{
+    return L->fs_present && L->num_samplers == 1 && L->num_attrs == 3 &&
+           L->num_varyings == 2 && L->geom_tpw == 32u &&
+           L->vout_stride == 12u && L->attr_stride == 10u;
+}
+
 /* Generate + compile + serialize + upload the pipeline's two-pass geom kernels
  * once (the graphics twin of gpu_prepare).  Runs at most once per pipeline; a
  * decline simply leaves gp->gfx clear so gpu_draw replays on the CPU rasterizer
@@ -638,6 +688,43 @@ static void gpu_build_geom(vk_pipeline *p, gpu_pipeline *gp)
         GFX_DECLINE();
     }
 
+    gpu_ver = vkclient_gpu_version();
+    int fast_color = 0, fast_imgui = 0;
+    if (gpu_ver == 1151u) {
+        if (gfx_src_is_strix_color(&kern.layout)) {
+            /* geom_xform_color + geom_raster: opaque, depth LESS+write,
+             * unculled, pre-coloured vertices (two float4 streams). */
+            if (p->cull_mode != VK_CULL_MODE_NONE || !p->depth_test_enable ||
+                p->depth_compare != VK_COMPARE_OP_LESS || !p->depth_write_enable ||
+                p->blend_enable) {
+                GFX_CLEANUP();
+                GFX_DECLINE();
+            }
+            fast_color = 1;
+            kern.layout.attr_stride = 3u;
+            kern.layout.vout_stride = 8u;
+            kern.layout.geom_tpw    = 0u;
+        } else if (gfx_src_is_strix_imgui(&kern.layout)) {
+            /* geom_xform_texcol + geom_raster_texcol_tile: ImGui's canonical
+             * SRC_ALPHA/ONE_MINUS_SRC_ALPHA blend, no depth, unculled. */
+            if (!p->blend_enable || p->depth_test_enable ||
+                p->cull_mode != VK_CULL_MODE_NONE ||
+                p->color_op != VK_BLEND_OP_ADD ||
+                p->src_color != VK_BLEND_FACTOR_SRC_ALPHA ||
+                p->dst_color != VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA ||
+                p->alpha_op != VK_BLEND_OP_ADD ||
+                p->src_alpha != VK_BLEND_FACTOR_ONE ||
+                p->dst_alpha != VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA) {
+                GFX_CLEANUP();
+                GFX_DECLINE();
+            }
+            fast_imgui = 1;
+            kern.layout.attr_stride = 10u;
+            kern.layout.vout_stride = 12u;
+            kern.layout.geom_tpw    = 32u;
+        }
+    }
+
     /* 1b. disk cache (see gpu_prepare for the staleness argument).  The key
      *     covers BOTH generated kernels, so a record is served only when the
      *     xform and the raster source are each byte-identical to what was
@@ -646,7 +733,6 @@ static void gpu_build_geom(vk_pipeline *p, gpu_pipeline *gp)
      *     large generated source (the full rasterizer harness plus the user's
      *     fragment body inlined into it) - so it is also where the cache saves
      *     the most. */
-    gpu_ver = vkclient_gpu_version();
     key = vk_gpu_cache_key(kern.xform, kern.raster);
     rec = vk_gpu_cache_load(gpu_ver, VK_GPU_CACHE_GFX, key);
     if (rec) {
@@ -716,10 +802,22 @@ static void gpu_build_geom(vk_pipeline *p, gpu_pipeline *gp)
      *    field must be >= 1 (the daemon validates [1,64]), and the generated
      *    kernel reads no vattr in that case, so a 1-float dummy stride is staged. */
     memset(&opts, 0, sizeof(opts));
-    opts.geom_kind   = 5;
-    opts.geom_tpw    = kern.layout.geom_tpw;
-    opts.vout_stride = kern.layout.vout_stride;
-    opts.attr_stride = kern.layout.attr_stride ? kern.layout.attr_stride : 1u;
+    if (fast_color) {
+        opts.geom_kind   = 1;   /* pos float3 + col float4 -> vout stride 8 */
+        opts.geom_tpw    = 0;
+        opts.vout_stride = 8;
+        opts.attr_stride = 3;
+    } else if (fast_imgui) {
+        opts.geom_kind   = 4;   /* interleaved pos/uv/color stride 10, raster tiles */
+        opts.geom_tpw    = 32;
+        opts.vout_stride = 12;
+        opts.attr_stride = 10;
+    } else {
+        opts.geom_kind   = 5;
+        opts.geom_tpw    = kern.layout.geom_tpw;
+        opts.vout_stride = kern.layout.vout_stride;
+        opts.attr_stride = kern.layout.attr_stride ? kern.layout.attr_stride : 1u;
+    }
     blobsz = pglc_program_serialize(&res_r, &res_x, &opts, NULL, 0);
     if (blobsz == 0) {
         GFX_CLEANUP();
@@ -1010,10 +1108,18 @@ out:
 static uint64_t gfx_fs_hash(uint64_t h, const void *p, size_t n)
 {
     const uint8_t *b = (const uint8_t *)p;
-    size_t i;
-    for (i = 0; i < n; i++) {
+    size_t i = 0;
+    while (i + 8u <= n) {
+        uint64_t w;
+        memcpy(&w, b + i, 8u);
+        h ^= w;
+        h *= 1099511628211ull;
+        i += 8u;
+    }
+    while (i < n) {
         h ^= b[i];
         h *= 1099511628211ull;
+        i++;
     }
     return h;
 }
@@ -1068,28 +1174,46 @@ static uint64_t gfx_fs_cov_key(vk_pipeline *p, vk_draw_ctx *dc,
     for (i = 0; i < p->num_vtx_attrs; i++) {
         const vk_vertex_attr *a = &p->vtx_attrs[i];
         const uint8_t *base;
-        uint32_t bb, stride = 0;
+        vk_buffer *vb;
+        uint32_t bb, stride = 0, ver = 0;
+        int mapped = 0;
         size_t span;
         if (a->binding >= VK_MAX_VERTEX_BINDINGS || !dc->vb[a->binding])
             continue;
+        vb = dc->vb[a->binding];
         for (bb = 0; bb < p->num_vtx_bindings; bb++)
             if (p->vtx_bindings[bb].binding == a->binding) {
                 stride = p->vtx_bindings[bb].stride;
                 break;
             }
-        base = (const uint8_t *)vk_buffer_ptr(dc->vb[a->binding]);
+        base = (const uint8_t *)vk_buffer_ptr(vb);
         if (!base)
             continue;
         base += dc->vb_off[a->binding] + a->offset;
-        /* hash the whole addressed span, gaps included: it is bounded by the
-         * vertex count and keeps the key independent of the format's width. */
-        span = (size_t)(maxidx + 1u) * stride;
-        if (span > budget) return 0;
-        budget -= span;
         h = gfx_fs_hash(h, &stride, sizeof(stride));
         h = gfx_fs_hash(h, &a->offset, sizeof(a->offset));
         h = gfx_fs_hash(h, &a->format, sizeof(a->format));
-        h = gfx_fs_hash(h, base, span);
+        h = gfx_fs_hash(h, &dc->vb_off[a->binding], sizeof(dc->vb_off[a->binding]));
+        /* hash the whole addressed span, gaps included: it is bounded by the
+         * vertex count and keeps the key independent of the format's width.
+         * A binding memory that is not currently mapped can only change through
+         * map/flush/unmap, and those bump content_version, so identity+version
+         * is a complete content key without touching the (often uncached)
+         * vertex bytes every frame.  While mapped, the bytes may change under
+         * the mapping, so hash them (in 64-bit chunks, not byte-by-byte). */
+        span = (size_t)(maxidx + 1u) * stride;
+        if (span > budget) return 0;
+        budget -= span;
+        if (vb->mem) {
+            ver = vb->mem->content_version;
+            mapped = (vb->mem->mapped != NULL);
+            h = gfx_fs_hash(h, &vb->mem->host, sizeof(vb->mem->host));
+            h = gfx_fs_hash(h, &vb->mem->size, sizeof(vb->mem->size));
+            h = gfx_fs_hash(h, &ver, sizeof(ver));
+        }
+        h = gfx_fs_hash(h, &vb->offset, sizeof(vb->offset));
+        if (mapped)
+            h = gfx_fs_hash(h, base, span);
     }
 
     if (dc->push && dc->push_size) {
@@ -1309,6 +1433,67 @@ static VkResult gpu_dispatch(vk_command_buffer *cb, vk_draw_ctx *dc,
  * fill reproduces both), and assumes the whole pass runs on the GPU; reading the
  * depth attachment after the pass, or interleaving a CPU draw in a depth pass,
  * are documented v1 boundaries that decline or stay consistent per-pass. */
+/* Pack the vertex shader's mat4 UBO member into OpenGL xform's uMVP slot. */
+static int gfx_pack_mvp_ubo(const vk_draw_ctx *dc, const spirv_geom_layout *L,
+                            const struct pglc_uniform_binding *bs, uint32_t n,
+                            uint32_t base, uint32_t *unif)
+{
+    uint32_t j;
+    for (j = 0; j < (uint32_t)L->num_flat; j++) {
+        const spirv_glsl_flat *fl = &L->flat[j];
+        void *uh = NULL;
+        size_t usz = 0;
+        uint32_t vals[16];
+        if (fl->is_push || fl->comps != 16u)
+            continue;
+        if (gpu_find_ubo(dc, fl->set, fl->binding, &uh, &usz) == 0 &&
+            fl->offset + 64u <= usz) {
+            memcpy(vals, (const uint8_t *)uh + fl->offset, 64u);
+            gfx_pack(bs, n, base, unif, "uMVP", vals, 16);
+            return 0;
+        }
+    }
+    return -1;
+}
+
+/* Build OpenGL xform_texcol's uMVP from ImGui's two push-constant vec2s
+ * (NDC scale + translate), flipping Y for the GL-y-up viewport convention. */
+static int gfx_pack_imgui_mvp(const vk_draw_ctx *dc, const spirv_geom_layout *L,
+                              const struct pglc_uniform_binding *bs, uint32_t n,
+                              uint32_t base, uint32_t *unif)
+{
+    uint32_t j;
+    float sx = 0.0f, sy = 0.0f, tx = 0.0f, ty = 0.0f, m[16];
+    uint32_t vals[16];
+    int have_s = 0, have_t = 0;
+    if (!dc->push || dc->push_size < 16u)
+        return -1;
+    for (j = 0; j < (uint32_t)L->num_flat; j++) {
+        const spirv_glsl_flat *fl = &L->flat[j];
+        const float *f;
+        if (!fl->is_push || fl->comps < 2u ||
+            fl->offset + 8u > dc->push_size)
+            continue;
+        f = (const float *)(dc->push + fl->offset);
+        if (strcmp(fl->name, "pc0_m0") == 0) {
+            sx = f[0]; sy = f[1]; have_s = 1;
+        } else if (strcmp(fl->name, "pc8_m1") == 0) {
+            tx = f[0]; ty = f[1]; have_t = 1;
+        }
+    }
+    if (!have_s || !have_t)
+        return -1;
+    memset(m, 0, sizeof(m));
+    m[0] = sx;
+    m[5] = -sy;
+    m[12] = tx;
+    m[13] = -ty;
+    m[15] = 1.0f;
+    memcpy(vals, m, sizeof(vals));
+    gfx_pack(bs, n, base, unif, "uMVP", vals, 16);
+    return 0;
+}
+
 static VkResult gpu_draw(vk_command_buffer *cb, vk_draw_ctx *dc,
                          uint32_t vertexCount, uint32_t firstVertex,
                          uint32_t instanceCount, uint32_t firstInstance,
@@ -1318,7 +1503,9 @@ static VkResult gpu_draw(vk_command_buffer *cb, vk_draw_ctx *dc,
     gpu_pipeline *gp;
     vk_image *cim;
     void *fb_host;
-    float *attr = NULL;
+    float *attr = NULL, *attr2 = NULL;
+    uint32_t attr2_stride = 0;
+    int fast_color = 0, fast_imgui = 0;
     uint32_t *unif = NULL;
     vk_gfx_tex tex[VKCLIENT_MAX_TEX];
     VkViewport vp;
@@ -1525,9 +1712,11 @@ static VkResult gpu_draw(vk_command_buffer *cb, vk_draw_ctx *dc,
                         rc = vk_gfx_draw(gp->fs_handle, fb_host, rt_w, rt_h, fb_stride,
                                          (cim->mem && cim->mem->gfx_shm > 0) ? cim->mem->gfx_shm : 0,
                                          fs_attr, nverts, 1u,
+                                         NULL, 0u,
                                          fs_unif, fs_unif_n,
                                          1 /*first_frame*/, 0u, 1.0f,
-                                         ntex ? tex : NULL, ntex);
+                                         ntex ? tex : NULL, ntex, 0,
+                                         0, 0, 0, 0);
                         free(fs_unif);
                         if (rc == VKCLIENT_OK)
                             return VK_SUCCESS;
@@ -1548,6 +1737,12 @@ static VkResult gpu_draw(vk_command_buffer *cb, vk_draw_ctx *dc,
     gpu_build_geom(p, gp);
     if (!gp->gfx || gp->handle < 0)
         GFX_CPU();
+
+    fast_color = gfx_fast_color_layout(&gp->glayout);
+    fast_imgui = gfx_fast_imgui_layout(&gp->glayout);
+    if ((fast_color || fast_imgui) && !bgra)
+        GFX_CPU();
+    fast_color = fast_color && bgra;
 
     /* an indexed draw re-bases vertices to 0..n-1 in the staged stream, so a VS
      * that reads gl_VertexID would see the wrong index; decline it (the CPU path
@@ -1603,10 +1798,16 @@ static VkResult gpu_draw(vk_command_buffer *cb, vk_draw_ctx *dc,
     attr = (float *)vk_gfx_attr_stage(nverts, astride);
     if (!attr)
         GFX_CPU();
+    if (fast_color) {
+        attr2 = (float *)vk_gfx_attr2_stage(nverts, 4u);
+        if (!attr2)
+            GFX_CPU();
+        attr2_stride = 4u;
+    }
     {
         typedef struct {
             const uint8_t *base;
-            uint32_t stride, offset, comps;
+            uint32_t stride, offset, comps, loc;
             VkFormat format;
         } gfx_attr_plan;
         uint32_t nattrs = (uint32_t)gp->glayout.num_attrs;
@@ -1617,6 +1818,7 @@ static VkResult gpu_draw(vk_command_buffer *cb, vk_draw_ctx *dc,
             const vk_vertex_attr *va = NULL;
             uint32_t a, bb;
             memset(&plans[j], 0, sizeof(plans[j]));
+            plans[j].loc = sl->location;
             plans[j].offset = sl->offset;
             plans[j].comps = sl->comps > 4u ? 4u : sl->comps;
             for (a = 0; a < p->num_vtx_attrs; a++)
@@ -1642,73 +1844,119 @@ static VkResult gpu_draw(vk_command_buffer *cb, vk_draw_ctx *dc,
             plans[j].format = va->format;
         }
 
-        /* Clear only genuinely unwritten/gapped locations; a fully covered
-         * draw (including vkteapot) skips the nverts*astride memset entirely. */
-        {
-            uint32_t off;
-            int need_zero = 0;
-            for (off = 0; off < astride && !need_zero; off++) {
-                uint32_t covered = 0;
-                for (j = 0; j < nattrs; j++) {
-                    if (plans[j].base && off >= plans[j].offset &&
-                        off < plans[j].offset + plans[j].comps) {
-                        covered = 1;
-                        break;
-                    }
-                }
-                if (!covered)
-                    need_zero = 1;
+        if (fast_color) {
+            const gfx_attr_plan *ppos = NULL, *pcol = NULL;
+            float *dpos = attr, *dcol = attr2;
+            for (j = 0; j < nattrs; j++) {
+                if (plans[j].loc == 0u) ppos = &plans[j];
+                else if (plans[j].loc == 1u) pcol = &plans[j];
             }
-            if (need_zero)
-                memset(attr, 0, (size_t)nverts * astride * sizeof(float));
-        }
+            if (!ppos || !pcol || !ppos->base || !pcol->base ||
+                ppos->format != VK_FORMAT_R32G32B32A32_SFLOAT ||
+                pcol->format != VK_FORMAT_R32G32B32A32_SFLOAT ||
+                ppos->comps != 4u || pcol->comps != 4u)
+                GFX_CPU();
+            for (k = 0; k < nverts; k++) {
+                uint32_t vi = index_data ? index_data[k] : (firstVertex + k);
+                memcpy(dpos, ppos->base + (size_t)vi * ppos->stride, 12u);
+                memcpy(dcol, pcol->base + (size_t)vi * pcol->stride, 16u);
+                dpos += 3u;
+                dcol += 4u;
+            }
+        } else if (fast_imgui) {
+            const gfx_attr_plan *pa[3] = { NULL, NULL, NULL };
+            for (j = 0; j < nattrs; j++)
+                if (plans[j].loc < 3u)
+                    pa[plans[j].loc] = &plans[j];
+            for (k = 0; k < nverts; k++) {
+                uint32_t vi = index_data ? index_data[k] : (firstVertex + k);
+                float *dst = attr + (size_t)k * 10u;
+                float v[4];
+                memset(v, 0, sizeof(v));
+                if (pa[0] && pa[0]->base)
+                    gfx_decode_attr(pa[0]->format,
+                        pa[0]->base + (size_t)vi * pa[0]->stride, v);
+                dst[0] = v[0]; dst[1] = v[1]; dst[2] = 0.0f;
+                memset(v, 0, sizeof(v));
+                if (pa[1] && pa[1]->base)
+                    gfx_decode_attr(pa[1]->format,
+                        pa[1]->base + (size_t)vi * pa[1]->stride, v);
+                dst[3] = v[0]; dst[4] = v[1];
+                memset(v, 0, sizeof(v));
+                if (pa[2] && pa[2]->base)
+                    gfx_decode_attr(pa[2]->format,
+                        pa[2]->base + (size_t)vi * pa[2]->stride, v);
+                dst[5] = v[0]; dst[6] = v[1]; dst[7] = v[2]; dst[8] = v[3];
+                dst[9] = 0.0f;
+            }
+        } else {
+            /* Clear only genuinely unwritten/gapped locations; a fully covered
+             * draw (including vkteapot) skips the nverts*astride memset entirely. */
+            {
+                uint32_t off;
+                int need_zero = 0;
+                for (off = 0; off < astride && !need_zero; off++) {
+                    uint32_t covered = 0;
+                    for (j = 0; j < nattrs; j++) {
+                        if (plans[j].base && off >= plans[j].offset &&
+                            off < plans[j].offset + plans[j].comps) {
+                            covered = 1;
+                            break;
+                        }
+                    }
+                    if (!covered)
+                        need_zero = 1;
+                }
+                if (need_zero)
+                    memset(attr, 0, (size_t)nverts * astride * sizeof(float));
+            }
 
-        for (j = 0; j < nattrs; j++) {
-            const gfx_attr_plan *pl = &plans[j];
-            float *dst = attr + pl->offset;
-            const uint8_t *src;
-            if (!pl->base)
-                continue;
-            if (!index_data) {
-                src = pl->base + (size_t)firstVertex * pl->stride;
-                if (pl->format == VK_FORMAT_R32G32B32A32_SFLOAT &&
-                    pl->comps == 4u) {
+            for (j = 0; j < nattrs; j++) {
+                const gfx_attr_plan *pl = &plans[j];
+                float *dst = attr + pl->offset;
+                const uint8_t *src;
+                if (!pl->base)
+                    continue;
+                if (!index_data) {
+                    src = pl->base + (size_t)firstVertex * pl->stride;
+                    if (pl->format == VK_FORMAT_R32G32B32A32_SFLOAT &&
+                        pl->comps == 4u) {
+                        for (k = 0; k < nverts; k++) {
+                            /* one 16-byte store: uncached staging shm is far cheaper
+                             * per wide transaction than four scalar stores */
+                            memcpy(dst, src, 16u);
+                            src += pl->stride;
+                            dst += astride;
+                        }
+                    } else {
+                        for (k = 0; k < nverts; k++) {
+                            float v[4];
+                            uint32_t a;
+                            gfx_decode_attr(pl->format, src, v);
+                            for (a = 0; a < pl->comps; a++)
+                                dst[a] = v[a];
+                            src += pl->stride;
+                            dst += astride;
+                        }
+                    }
+                } else if (pl->format == VK_FORMAT_R32G32B32A32_SFLOAT &&
+                           pl->comps == 4u) {
                     for (k = 0; k < nverts; k++) {
-                        const float *f = (const float *)src;
-                        dst[0] = f[0]; dst[1] = f[1];
-                        dst[2] = f[2]; dst[3] = f[3];
-                        src += pl->stride;
+                        const uint8_t *ip = pl->base +
+                            (size_t)index_data[k] * pl->stride;
+                        memcpy(dst, ip, 16u);
                         dst += astride;
                     }
                 } else {
                     for (k = 0; k < nverts; k++) {
                         float v[4];
                         uint32_t a;
+                        src = pl->base + (size_t)index_data[k] * pl->stride;
                         gfx_decode_attr(pl->format, src, v);
                         for (a = 0; a < pl->comps; a++)
                             dst[a] = v[a];
-                        src += pl->stride;
                         dst += astride;
                     }
-                }
-            } else if (pl->format == VK_FORMAT_R32G32B32A32_SFLOAT &&
-                       pl->comps == 4u) {
-                for (k = 0; k < nverts; k++) {
-                    const float *f = (const float *)(pl->base +
-                        (size_t)index_data[k] * pl->stride);
-                    dst[0] = f[0]; dst[1] = f[1];
-                    dst[2] = f[2]; dst[3] = f[3];
-                    dst += astride;
-                }
-            } else {
-                for (k = 0; k < nverts; k++) {
-                    float v[4];
-                    uint32_t a;
-                    src = pl->base + (size_t)index_data[k] * pl->stride;
-                    gfx_decode_attr(pl->format, src, v);
-                    for (a = 0; a < pl->comps; a++)
-                        dst[a] = v[a];
-                    dst += astride;
                 }
             }
         }
@@ -1719,6 +1967,8 @@ static VkResult gpu_draw(vk_command_buffer *cb, vk_draw_ctx *dc,
      * unbound declines to the CPU rather than letting the daemon read an
      * unbound TMU. */
     if (gfx_resolve_tex(dc, &gp->glayout, tex, &ntex) != 0)
+        GFX_CPU();
+    if (fast_imgui && ntex == 0u)
         GFX_CPU();
 
     /* ---- pack the per-draw uniform blob [xform | raster] ---- */
@@ -1738,6 +1988,19 @@ static VkResult gpu_draw(vk_command_buffer *cb, vk_draw_ctx *dc,
         gfx_pack(gp->xf_bindings, gp->nxf_bindings, 0, unif, "uVertCount", v4, 1);
         v4[0] = index_data ? 0u : firstVertex;   /* gl_VertexID base */
         gfx_pack(gp->xf_bindings, gp->nxf_bindings, 0, unif, "uVertexBase", v4, 1);
+        v4[0] = gfx_f2u((float)rt_w); v4[1] = gfx_f2u((float)rt_h);
+        gfx_pack(gp->xf_bindings, gp->nxf_bindings, 0, unif, "uViewportWH", v4, 2);
+        v4[0] = 1u;
+        gfx_pack(gp->xf_bindings, gp->nxf_bindings, 0, unif, "uColAlpha", v4, 1);
+        if (fast_color) {
+            if (gfx_pack_mvp_ubo(dc, &gp->glayout, gp->xf_bindings,
+                                 gp->nxf_bindings, 0, unif) != 0)
+                GFX_CPU();
+        } else if (fast_imgui) {
+            if (gfx_pack_imgui_mvp(dc, &gp->glayout, gp->xf_bindings,
+                                   gp->nxf_bindings, 0, unif) != 0)
+                GFX_CPU();
+        }
         /* pass 2 raster uniforms (offset by the xform region) */
         v4[0] = gfx_f2u((float)rt_w); v4[1] = gfx_f2u((float)rt_h);
         gfx_pack(gp->rs_bindings, gp->nrs_bindings, rb, unif, "uViewportWH", v4, 2);
@@ -1761,8 +2024,16 @@ static VkResult gpu_draw(vk_command_buffer *cb, vk_draw_ctx *dc,
         gfx_pack(gp->rs_bindings, gp->nrs_bindings, rb, unif, "uFrontCW", v4, 1);
         v4[0] = blend_mode;
         gfx_pack(gp->rs_bindings, gp->nrs_bindings, rb, unif, "uBlendMode", v4, 1);
+        v4[0] = 0u;   /* cull_mode is NONE on the fast colour/tile paths */
+        gfx_pack(gp->rs_bindings, gp->nrs_bindings, rb, unif, "uCullSign", v4, 1);
         v4[0] = fbswz;
         gfx_pack(gp->rs_bindings, gp->nrs_bindings, rb, unif, "uFbSwizzle", v4, 1);
+        if (fast_imgui && ntex > 0u) {
+            v4[0] = tex[0].w;
+            gfx_pack(gp->rs_bindings, gp->nrs_bindings, rb, unif, "uTexW", v4, 1);
+            v4[0] = tex[0].h;
+            gfx_pack(gp->rs_bindings, gp->nrs_bindings, rb, unif, "uTexH", v4, 1);
+        }
         /* user UBO / push-constant members (flattened by the transpiler): read
          * each from its bound host buffer / the push snapshot and write it into
          * the stage region that reflects it (a name only one stage reflects lands
@@ -1780,9 +2051,10 @@ static VkResult gpu_draw(vk_command_buffer *cb, vk_draw_ctx *dc,
     /* ---- dispatch the two passes over the g2dd PGL verbs ---- */
     rc = vk_gfx_draw(gp->handle, fb_host, rt_w, rt_h, fb_stride,
                      (cim->mem && cim->mem->gfx_shm > 0) ? cim->mem->gfx_shm : 0,
-                     attr, nverts, astride, unif, num_unif,
+                     attr, nverts, astride, attr2, attr2_stride, unif, num_unif,
                      first_frame, clear_rgba, clear_z,
-                     ntex ? tex : NULL, ntex);
+                     ntex ? tex : NULL, ntex, fast_imgui ? 1 : 0,
+                     scx, scy, scw, sch);
     free(unif);
 #undef GFX_CPU
 

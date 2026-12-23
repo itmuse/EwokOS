@@ -34,11 +34,13 @@
 #include <x/xcntl.h>
 #include <graph/graph.h>
 #include <ewoksys/kernel_tic.h>
+#include <g2dclient/g2dclient.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
 #include <unistd.h>
+#include <sched.h>
 #include <pthread.h>
 
 #include "imgui/imgui.h"
@@ -55,6 +57,8 @@ typedef VkResult (VKAPI_PTR *PFN_vkCreateEwokOSSurfaceVK_t)(
  * compute output can be presented through the 2D hardware blit path */
 typedef int32_t (VKAPI_PTR *PFN_vkGetBufferMemoryShmEWOK_t)(
     VkDevice device, VkBuffer buffer);
+typedef int32_t (VKAPI_PTR *PFN_vkGetImageMemoryShmEWOK_t)(
+    VkDevice device, VkImage image);
 
 #define MATRIX_W 640
 #define MATRIX_H 360
@@ -84,6 +88,7 @@ typedef struct {
     VkFramebuffer    sc_fbs[MAX_SC_IMAGES];
     uint32_t         sc_count;
     VkRenderPass     rp;
+    VkRenderPass     rp_load;
     VkDescriptorSetLayout dsl;
     VkPipelineLayout pl;
     VkPipeline       pipeline;
@@ -123,6 +128,8 @@ static int g_gpu = 0;
  * at startup); 0 = CPU rain bands into the internal-resolution canvas */
 static int g_compute = 0;
 static PFN_vkGetBufferMemoryShmEWOK_t pfnBufShm = NULL;
+static PFN_vkGetImageMemoryShmEWOK_t pfnImgShm = NULL;
+static int g_rain_in_swap = 0;
 
 /* effect parameters (HUD-editable) */
 static int   render_scale = 2;      /* internal resolution = window / scale */
@@ -180,11 +187,21 @@ static void VKAPI_CALL matrix_present(void *user, const void *pixels,
     if (format != VK_FORMAT_B8G8R8A8_UNORM) return;
     if (!g || !g->buffer) return;
     if ((stride_bytes & 3u) != 0) return;
-    /* rain first, then the panel-res HUD (transparent clear + ImGui)
-     * alpha-composited over it.  The rain never goes through the Vulkan
-     * rasterizer: GPU mode blits the compute SSBO 1:1 (its shm key
-     * routes graph_blt to the 2D hardware), CPU mode scale-blits the
-     * internal canvas. */
+    graph_t sg;
+    graph_init(&sg, (const uint32_t *)src, stride_bytes / 4u, height);
+    if (shm_id > 0) {
+        sg.shm_id = shm_id;
+    }
+    if (g_rain_in_swap) {
+        /* rain + HUD already composited in the swapchain image: publish it
+         * straight into the fps_async handoff buffer when possible. */
+        if (g_xwin != NULL && xwin_present_direct(g_xwin, &sg))
+            return;
+        graph_blt(&sg, 0, 0, width, height, g, 0, 0, g->w, g->h);
+        return;
+    }
+    /* CPU fallback: rain canvas first, then the transparent HUD swapchain
+     * image alpha-composited over it. */
     if (g_compute && T.cs_out.map) {
         graph_t cg;
         graph_init(&cg, (const uint32_t *)T.cs_out.map, T.cs_out_w, T.cs_out_h);
@@ -194,11 +211,6 @@ static void VKAPI_CALL matrix_present(void *user, const void *pixels,
         graph_blt(&cg, 0, 0, cg.w, cg.h, g, 0, 0, g->w, g->h);
     } else if (eff_g) {
         graph_blt(eff_g, 0, 0, eff_g->w, eff_g->h, g, 0, 0, g->w, g->h);
-    }
-    graph_t sg;
-    graph_init(&sg, (const uint32_t *)src, stride_bytes / 4u, height);
-    if (shm_id > 0) {
-        sg.shm_id = shm_id;
     }
     graph_blt_alpha(&sg, 0, 0, width, height, g, 0, 0, g->w, g->h, 0xff);
 }
@@ -835,6 +847,15 @@ static int init_vulkan(uint32_t width, uint32_t height)
     if (vkCreateRenderPass(T.device, &rpci, NULL, &T.rp) != VK_SUCCESS) {
         printf("vkmatrix: vkCreateRenderPass failed\n"); return -1;
     }
+    {
+        VkAttachmentDescription att_load = att;
+        att_load.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+        att_load.initialLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        rpci.pAttachments = &att_load;
+        if (vkCreateRenderPass(T.device, &rpci, NULL, &T.rp_load) != VK_SUCCESS) {
+            printf("vkmatrix: vkCreateRenderPass(load) failed\n"); return -1;
+        }
+    }
 
     if (create_swapchain_views_fbs() != 0) {
         printf("vkmatrix: swapchain views/framebuffers failed\n"); return -1;
@@ -1035,6 +1056,8 @@ static int init_vulkan(uint32_t width, uint32_t height)
      * the CPU rain bands (never a silent slow path on a GPU-capable board) */
     pfnBufShm = (PFN_vkGetBufferMemoryShmEWOK_t)(void *)
         vkGetInstanceProcAddr(T.instance, "vkGetBufferMemoryShmEWOK");
+    pfnImgShm = (PFN_vkGetImageMemoryShmEWOK_t)(void *)
+        vkGetInstanceProcAddr(T.instance, "vkGetImageMemoryShmEWOK");
     printf("DBG: create_compute start\n"); fflush(stdout);
     if (create_compute() == 0)
         probe_compute();
@@ -1152,6 +1175,23 @@ static void render_frame(uint32_t idx, float dt)
         render_rain(&f);
     }
 
+    g_rain_in_swap = 0;
+    if (g_compute && T.cs_out.map && T.cs_out_w == T.width &&
+        T.cs_out_h == T.height && T.cs_shm > 0 && pfnImgShm != NULL) {
+        int sc_shm = pfnImgShm(T.device, T.sc_images[idx]);
+        if (sc_shm > 0) {
+            g2d_blit_req_t breq;
+            g2d_blit_req_init(&breq,
+                g2d_canvas(sc_shm, T.width * T.height * 4u, T.width, T.height),
+                g2d_canvas(T.cs_shm, T.cs_out_w * T.cs_out_h * 4u,
+                           T.cs_out_w, T.cs_out_h),
+                g2d_rect(0, 0, T.cs_out_w, T.cs_out_h),
+                g2d_rect(0, 0, T.width, T.height), 0xff);
+            if (g2d_blit(&breq) == G2D_OK)
+                g_rain_in_swap = 1;
+        }
+    }
+
     memset(&bi, 0, sizeof(bi));
     bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
     if (vkBeginCommandBuffer(T.cmd, &bi) != VK_SUCCESS) return;
@@ -1162,14 +1202,14 @@ static void render_frame(uint32_t idx, float dt)
     clear.color.float32[3] = 0.0f;   /* transparent: HUD composites over rain */
     memset(&rpi, 0, sizeof(rpi));
     rpi.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
-    rpi.renderPass = T.rp;
+    rpi.renderPass = g_rain_in_swap ? T.rp_load : T.rp;
     rpi.framebuffer = T.sc_fbs[idx];
     rpi.renderArea.offset.x = 0;
     rpi.renderArea.offset.y = 0;
     rpi.renderArea.extent.width = T.width;
     rpi.renderArea.extent.height = T.height;
-    rpi.clearValueCount = 1;
-    rpi.pClearValues = &clear;
+    rpi.clearValueCount = g_rain_in_swap ? 0 : 1;
+    rpi.pClearValues = g_rain_in_swap ? NULL : &clear;
     vkCmdBeginRenderPass(T.cmd, &rpi, VK_SUBPASS_CONTENTS_INLINE);
 
     /* HUD only: the rain reaches the screen through the present scale blit,
@@ -1324,7 +1364,7 @@ static void init_imgui(void)
     init_info.MinImageCount      = 2;
     init_info.ImageCount         = (T.sc_count >= 2) ? T.sc_count : 2;
     init_info.CheckVkResultFn    = imgui_check_vk;
-    init_info.PipelineInfoMain.RenderPass = T.rp;
+    init_info.PipelineInfoMain.RenderPass = T.rp_load;
     init_info.PipelineInfoMain.Subpass    = 0;
     if (!ImGui_ImplVulkan_Init(&init_info))
         printf("vkmatrix: ImGui_ImplVulkan_Init failed\n");
@@ -1480,7 +1520,7 @@ static void loop(void *p)
         return;
     }
     xwin_repaint((xwin_t *)p);
-    usleep(1000);
+    sched_yield();
 }
 
 static void cleanup_vulkan(void)
@@ -1508,6 +1548,7 @@ static void cleanup_vulkan(void)
     if (T.pipeline) vkDestroyPipeline(T.device, T.pipeline, NULL);
     if (T.pl)       vkDestroyPipelineLayout(T.device, T.pl, NULL);
     if (T.dsl)      vkDestroyDescriptorSetLayout(T.device, T.dsl, NULL);
+    if (T.rp_load)  vkDestroyRenderPass(T.device, T.rp_load, NULL);
     if (T.rp)       vkDestroyRenderPass(T.device, T.rp, NULL);
     if (T.swapchain) vkDestroySwapchainKHR(T.device, T.swapchain, NULL);
     vkDestroyDevice(T.device, NULL);

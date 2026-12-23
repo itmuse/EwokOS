@@ -82,7 +82,7 @@ class TestLoaders(unittest.TestCase):
         d = os.path.join(helpers.FIXTURES, "bad_arch")
         os.makedirs(d, exist_ok=True)
         with open(os.path.join(d, "config.json"), "w") as f:
-            json.dump({"architectures": ["GemmaForCausalLM"]}, f)
+            json.dump({"architectures": ["MixtralForCausalLM"]}, f)
         with self.assertRaises(ValueError):
             load_model(d)
 

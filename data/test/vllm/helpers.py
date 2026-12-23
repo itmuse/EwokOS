@@ -68,26 +68,41 @@ def _rope(vec, pos, theta, style):
     return out
 
 
-def ref_logits(ids, weights=None, rope_style="pair"):
+def ref_logits(ids, weights=None, rope_style="pair", arch="llama"):
     """Full causal forward over ids; returns the LAST token's logits.
 
-    Mirrors the fixture arch: llama, GQA group = n_head/n_kv.  rope_style
-    "pair" matches the GGUF fixture, "neox" the HF/npz loader path.
+    Mirrors the fixture arch traits: GQA group = n_head/n_kv, gemma
+    embd*sqrt(E) + GeGLU + final softcap, gemma2 post-norms + attn
+    softcap + query_pre_attn_scalar scale.  rope_style "pair" matches
+    the GGUF llama fixture, "neox" the HF/npz loader path (and every
+    gemma/gemma2/phi3 fixture).
     """
-    w = weights if weights is not None else make_fixtures.make_weights()
+    w = weights if weights is not None else make_fixtures.make_weights(arch)
     c = make_fixtures.CFG
+    extra = make_fixtures._ARCH_EXTRA.get(arch, {})
+    gemma = arch in ("gemma", "gemma2")
+    post = arch == "gemma2"
     E, H, KVH, D = c["n_embd"], c["n_head"], c["n_head_kv"], c["head_dim"]
     F, V = c["n_ff"], c["n_vocab"]
     eps, theta = c["rms_eps"], c["rope_theta"]
     group = H // KVH
-    scale = D ** -0.5
+    scale = extra.get("query_pre_attn_scalar", D) ** -0.5
+    attn_cap = extra.get("attn_logit_softcapping", 0.0)
+    final_cap = extra.get("final_logit_softcapping", 0.0)
+    embd_scale = math.sqrt(E) if gemma else 1.0
+
+    def act(v):
+        if gemma:   # tanh-approx GELU, same constants as the KUDA kernel
+            return 0.5 * v * (1.0 + math.tanh(
+                0.7978845608 * (v + 0.044715 * v * v * v)))
+        return v / (1.0 + math.exp(-v))
 
     def g(name):
         return w[name][1]
 
     T = len(ids)
     emb = g("embed_tokens.weight")
-    h = [[emb[i * E + j] for j in range(E)] for i in ids]
+    h = [[emb[i * E + j] * embd_scale for j in range(E)] for i in ids]
     for l in range(c["n_layers"]):
         p = "layers.%d." % l
         an = g(p + "input_layernorm.weight")
@@ -99,6 +114,9 @@ def ref_logits(ids, weights=None, rope_style="pair"):
         Wg = g(p + "mlp.gate_proj.weight")
         Wu = g(p + "mlp.up_proj.weight")
         Wd = g(p + "mlp.down_proj.weight")
+        if post:
+            pan = g(p + "post_attn_norm.weight")
+            pfn = g(p + "post_ffn_norm.weight")
         qs, ks, vs = [], [], []
         for t in range(T):
             x = _rms(h[t], an, eps)
@@ -116,18 +134,27 @@ def ref_logits(ids, weights=None, rope_style="pair"):
                 kvh = hh // group
                 scores = [_dot(qs[t][hh], ks[s][kvh]) * scale
                           for s in range(t + 1)]
+                if attn_cap > 0:
+                    scores = [math.tanh(s / attn_cap) * attn_cap
+                              for s in scores]
                 probs = _softmax(scores)
                 for d in range(D):
                     attn.append(sum(probs[s] * vs[s][kvh][d]
                                     for s in range(t + 1)))
             o = _lin(attn, Wo, E, H * D)
+            if post:
+                o = _rms(o, pan, eps)
             h[t] = [h[t][i] + o[i] for i in range(E)]
             x = _rms(h[t], fn, eps)
             gate = _lin(x, Wg, F, E)
             up = _lin(x, Wu, F, E)
-            act = [gate[i] / (1.0 + math.exp(-gate[i])) * up[i]
-                   for i in range(F)]
-            dn = _lin(act, Wd, E, F)
+            actv = [act(gate[i]) * up[i] for i in range(F)]
+            dn = _lin(actv, Wd, E, F)
+            if post:
+                dn = _rms(dn, pfn, eps)
             h[t] = [h[t][i] + dn[i] for i in range(E)]
     last = _rms(h[-1], g("norm.weight"), eps)
-    return _lin(last, g("lm_head.weight"), V, E)
+    logits = _lin(last, g("lm_head.weight"), V, E)
+    if final_cap > 0:
+        logits = [math.tanh(v / final_cap) * final_cap for v in logits]
+    return logits

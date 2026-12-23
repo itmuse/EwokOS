@@ -37,6 +37,10 @@
 #include <string.h>
 #include <math.h>
 #include <unistd.h>
+#if defined(__x86_64__)
+#include <emmintrin.h>
+#endif
+#include <sched.h>
 
 #include "imgui/imgui.h"
 #include "imgui/backends/imgui_impl_vulkan.h"
@@ -57,12 +61,11 @@ typedef VkResult (VKAPI_PTR *PFN_vkCreateEwokOSSurfaceVK_t)(
 #define TEAPOT_H 480
 
 /* ---- teapot mesh --------------------------------------------------------- */
-/* CPU-side geometry: 6 floats/vertex (x,y,z, nx,ny,nz), lit per frame into a
- * 4-float RGBA colour array.  The GPU-visible position buffer holds vec4
+/* CPU-side geometry: 6 floats/vertex (x,y,z, nx,ny,nz), lit per frame into the
+ * mapped 4-float RGBA colour VBO.  The GPU-visible position buffer holds vec4
  * (x,y,z,1) and the colour buffer vec4 RGBA, both nvertices long. */
 typedef struct {
     float   *vertices;      /* nvertices * 6 : pos + normal                */
-    float   *colors;        /* nvertices * 4 : rgba, recomputed each frame  */
     int      nvertices;
 } teapot_mesh;
 
@@ -122,6 +125,7 @@ typedef struct {
 
 static vk_teapot T;
 static graph_t *g_cur;     /* window graph for the frame being presented */
+static xwin_t *g_xwin;     /* window handle for direct fps_async presents */
 /* GPU-vs-CPU route indicator.  The Vulkan runtime exposes one physical device
  * whose deviceType is VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU only when the
  * start-up probe found usable silicon (V3D on raspi5); otherwise it reports a
@@ -165,6 +169,8 @@ static void VKAPI_CALL teapot_present(void *user, const void *pixels,
          * cropping the padding instead of falling back to a full CPU copy. */
         graph_init(&sg, (const uint32_t *)src, stride_bytes / 4u, height);
         sg.shm_id = shm_id;
+        if (g_xwin != NULL && xwin_present_direct(g_xwin, &sg))
+            return;
         graph_blt(&sg, 0, 0, width, height, g, 0, 0, g->w, g->h);
         return;
     }
@@ -388,8 +394,7 @@ static int build_teapot_geometry(void)
     int p, a, b;
 
     teapot.vertices = (float *)malloc((size_t)total * 6 * sizeof(float));
-    teapot.colors   = (float *)malloc((size_t)total * 4 * sizeof(float));
-    if (!teapot.vertices || !teapot.colors) {
+    if (!teapot.vertices) {
         printf("vkteapot: out of memory building geometry\n");
         return -1;
     }
@@ -436,6 +441,17 @@ static void xform_point(const float *m, float x, float y, float z, float out[3])
 }
 
 /* Exponent-48 power by repeated squaring (48 == 32 + 16), avoiding libm powf. */
+static inline float fast_sqrtf(float x)
+{
+#if defined(__x86_64__) || defined(__i386__)
+    float r;
+    __asm__("sqrtss %1, %0" : "=x"(r) : "x"(x));
+    return r;
+#else
+    return __builtin_sqrtf(x);
+#endif
+}
+
 static float fpow48(float x)
 {
     float x2 = x * x, x4 = x2 * x2, x8 = x4 * x4, x16 = x8 * x8, x32 = x16 * x16;
@@ -444,21 +460,21 @@ static float fpow48(float x)
 
 static void norm3(const float *v, float *o)
 {
-    float len = sqrtf(v[0]*v[0] + v[1]*v[1] + v[2]*v[2]);
+    float len = fast_sqrtf(v[0]*v[0] + v[1]*v[1] + v[2]*v[2]);
     if (len < 1e-8f) { o[0] = 0.0f; o[1] = 0.0f; o[2] = 0.0f; return; }
     o[0] = v[0]/len; o[1] = v[1]/len; o[2] = v[2]/len;
 }
 
 /* Per-vertex two-sided Blinn-Phong in eye space against a positional light,
  * reproducing projects/3dapps/opengl/teapot's compute_colors exactly. */
-static void compute_colors(const float *model_view, const float *normal_matrix,
-                           const float *light_eye)
+static void compute_colors_scalar(const float *model_view, const float *normal_matrix,
+                                  const float *light_eye, float *colors,
+                                  int start, int end)
 {
     const float mat[3] = { 0.85f, 0.32f, 0.20f };
     const float amb = 0.22f, dif = 0.78f, spc = 1.0f;
     int i;
-    if (!teapot.vertices || !teapot.colors) return;
-    for (i = 0; i < teapot.nvertices; ++i) {
+    for (i = start; i < end; ++i) {
         const float *v = teapot.vertices + (size_t)i * 6;
         float ep[3], ne[3], V[3], Ld[3], L[3], H[3], neg[3];
         float diff, ndoth, ndotv, spec;
@@ -494,10 +510,127 @@ static void compute_colors(const float *model_view, const float *normal_matrix,
             float col = mat[c] * (amb + dif * diff) + spc * spec;
             if (col < 0.0f) col = 0.0f;
             if (col > 1.0f) col = 1.0f;
-            teapot.colors[(size_t)i * 4 + c] = col;
+            colors[(size_t)i * 4 + c] = col;
         }
-        teapot.colors[(size_t)i * 4 + 3] = 1.0f;
+        colors[(size_t)i * 4 + 3] = 1.0f;
     }
+}
+
+#if defined(__x86_64__)
+#define V4(x) _mm_set1_ps(x)
+
+static inline void vnorm3(__m128 x, __m128 y, __m128 z,
+                          __m128 *ox, __m128 *oy, __m128 *oz)
+{
+    __m128 d2 = _mm_add_ps(_mm_add_ps(_mm_mul_ps(x, x), _mm_mul_ps(y, y)),
+                           _mm_mul_ps(z, z));
+    __m128 len = _mm_sqrt_ps(d2);
+    __m128 small = _mm_cmplt_ps(len, V4(1e-8f));
+    *ox = _mm_andnot_ps(small, _mm_div_ps(x, len));
+    *oy = _mm_andnot_ps(small, _mm_div_ps(y, len));
+    *oz = _mm_andnot_ps(small, _mm_div_ps(z, len));
+}
+#endif
+
+static void compute_colors(const float *model_view, const float *normal_matrix,
+                           const float *light_eye, float *colors)
+{
+    int i = 0;
+    if (!teapot.vertices || !colors) return;
+
+#if defined(__x86_64__)
+    const __m128 mv0 = V4(model_view[0]), mv1 = V4(model_view[1]), mv2 = V4(model_view[2]);
+    const __m128 mv4 = V4(model_view[4]), mv5 = V4(model_view[5]), mv6 = V4(model_view[6]);
+    const __m128 mv8 = V4(model_view[8]), mv9 = V4(model_view[9]), mv10 = V4(model_view[10]);
+    const __m128 mv12 = V4(model_view[12]), mv13 = V4(model_view[13]), mv14 = V4(model_view[14]);
+    const __m128 nm0 = V4(normal_matrix[0]), nm1 = V4(normal_matrix[1]), nm2 = V4(normal_matrix[2]);
+    const __m128 nm4 = V4(normal_matrix[4]), nm5 = V4(normal_matrix[5]), nm6 = V4(normal_matrix[6]);
+    const __m128 nm8 = V4(normal_matrix[8]), nm9 = V4(normal_matrix[9]), nm10 = V4(normal_matrix[10]);
+    const __m128 le0 = V4(light_eye[0]), le1 = V4(light_eye[1]), le2 = V4(light_eye[2]);
+    const __m128 zero = _mm_setzero_ps(), one = V4(1.0f);
+    const __m128 sign = V4(-0.0f);
+    const __m128 shade_v = V4(0.22f), dif_v = V4(0.78f), spc_v = V4(1.0f);
+    const __m128 matr = V4(0.85f), matg = V4(0.32f), matb = V4(0.20f);
+
+    for (; i + 4 <= teapot.nvertices; i += 4) {
+        const float *v0 = teapot.vertices + (size_t)(i + 0) * 6;
+        const float *v1 = teapot.vertices + (size_t)(i + 1) * 6;
+        const float *v2 = teapot.vertices + (size_t)(i + 2) * 6;
+        const float *v3 = teapot.vertices + (size_t)(i + 3) * 6;
+        __m128 px = _mm_set_ps(v3[0], v2[0], v1[0], v0[0]);
+        __m128 py = _mm_set_ps(v3[1], v2[1], v1[1], v0[1]);
+        __m128 pz = _mm_set_ps(v3[2], v2[2], v1[2], v0[2]);
+        __m128 nx = _mm_set_ps(v3[3], v2[3], v1[3], v0[3]);
+        __m128 ny = _mm_set_ps(v3[4], v2[4], v1[4], v0[4]);
+        __m128 nz = _mm_set_ps(v3[5], v2[5], v1[5], v0[5]);
+        __m128 epx, epy, epz, nex, ney, nez, vx, vy, vz, lx, ly, lz;
+        __m128 hx, hy, hz, diff, ndoth, ndotv, spec, shade, specv;
+        __m128 r, g, b;
+
+        epx = _mm_add_ps(_mm_add_ps(_mm_add_ps(_mm_mul_ps(mv0, px), _mm_mul_ps(mv4, py)),
+                                    _mm_mul_ps(mv8, pz)), mv12);
+        epy = _mm_add_ps(_mm_add_ps(_mm_add_ps(_mm_mul_ps(mv1, px), _mm_mul_ps(mv5, py)),
+                                    _mm_mul_ps(mv9, pz)), mv13);
+        epz = _mm_add_ps(_mm_add_ps(_mm_add_ps(_mm_mul_ps(mv2, px), _mm_mul_ps(mv6, py)),
+                                    _mm_mul_ps(mv10, pz)), mv14);
+
+        nex = _mm_add_ps(_mm_add_ps(_mm_mul_ps(nm0, nx), _mm_mul_ps(nm4, ny)), _mm_mul_ps(nm8, nz));
+        ney = _mm_add_ps(_mm_add_ps(_mm_mul_ps(nm1, nx), _mm_mul_ps(nm5, ny)), _mm_mul_ps(nm9, nz));
+        nez = _mm_add_ps(_mm_add_ps(_mm_mul_ps(nm2, nx), _mm_mul_ps(nm6, ny)), _mm_mul_ps(nm10, nz));
+        vnorm3(nex, ney, nez, &nex, &ney, &nez);
+
+        vnorm3(_mm_xor_ps(epx, sign), _mm_xor_ps(epy, sign), _mm_xor_ps(epz, sign),
+               &vx, &vy, &vz);
+
+        ndotv = _mm_add_ps(_mm_add_ps(_mm_mul_ps(nex, vx), _mm_mul_ps(ney, vy)),
+                           _mm_mul_ps(nez, vz));
+        {
+            __m128 flip = _mm_and_ps(_mm_cmplt_ps(ndotv, zero), sign);
+            nex = _mm_xor_ps(nex, flip);
+            ney = _mm_xor_ps(ney, flip);
+            nez = _mm_xor_ps(nez, flip);
+        }
+
+        lx = _mm_sub_ps(le0, epx);
+        ly = _mm_sub_ps(le1, epy);
+        lz = _mm_sub_ps(le2, epz);
+        vnorm3(lx, ly, lz, &lx, &ly, &lz);
+
+        diff = _mm_add_ps(_mm_add_ps(_mm_mul_ps(nex, lx), _mm_mul_ps(ney, ly)),
+                          _mm_mul_ps(nez, lz));
+        diff = _mm_max_ps(diff, zero);
+
+        hx = _mm_add_ps(lx, vx); hy = _mm_add_ps(ly, vy); hz = _mm_add_ps(lz, vz);
+        vnorm3(hx, hy, hz, &hx, &hy, &hz);
+        ndoth = _mm_add_ps(_mm_add_ps(_mm_mul_ps(nex, hx), _mm_mul_ps(ney, hy)),
+                           _mm_mul_ps(nez, hz));
+        ndoth = _mm_max_ps(ndoth, zero);
+        {
+            __m128 x2 = _mm_mul_ps(ndoth, ndoth);
+            __m128 x4 = _mm_mul_ps(x2, x2);
+            __m128 x8 = _mm_mul_ps(x4, x4);
+            __m128 x16 = _mm_mul_ps(x8, x8);
+            __m128 x32 = _mm_mul_ps(x16, x16);
+            spec = _mm_mul_ps(x32, x16);
+        }
+        shade = _mm_add_ps(shade_v, _mm_mul_ps(dif_v, diff));
+        specv = _mm_mul_ps(spc_v, spec);
+        r = _mm_min_ps(_mm_max_ps(_mm_add_ps(_mm_mul_ps(matr, shade), specv), zero), one);
+        g = _mm_min_ps(_mm_max_ps(_mm_add_ps(_mm_mul_ps(matg, shade), specv), zero), one);
+        b = _mm_min_ps(_mm_max_ps(_mm_add_ps(_mm_mul_ps(matb, shade), specv), zero), one);
+        {
+            __m128 a = one;
+            _MM_TRANSPOSE4_PS(r, g, b, a);
+            _mm_storeu_ps(colors + (size_t)(i + 0) * 4, r);
+            _mm_storeu_ps(colors + (size_t)(i + 1) * 4, g);
+            _mm_storeu_ps(colors + (size_t)(i + 2) * 4, b);
+            _mm_storeu_ps(colors + (size_t)(i + 3) * 4, a);
+        }
+    }
+#endif
+    if (i < teapot.nvertices)
+        compute_colors_scalar(model_view, normal_matrix, light_eye, colors,
+                              i, teapot.nvertices);
 }
 
 /* ------------------------------------------------------------------ *
@@ -1150,10 +1283,9 @@ static void update_scene(float dt)
     /* world-fixed light transformed into eye space */
     xform_point(view, 6.0f, 8.0f, 10.0f, le);
 
-    compute_colors(model_view, normal_matrix, le);
+    compute_colors(model_view, normal_matrix, le, (float *)T.col.map);
 
-    /* upload the lit colours and the MVP matrix */
-    memcpy(T.col.map, teapot.colors, (size_t)teapot.nvertices * 4 * sizeof(float));
+    /* upload the MVP matrix; the colour VBO was written in place above */
     memcpy(T.ubo.map, mvp, 64);
 }
 
@@ -1541,13 +1673,9 @@ static void loop(void *p)
         return;
     }
     xwin_repaint((xwin_t *)p);
-    /* xwin_repaint already blocks on the server present handshake, so the loop
-     * needs no frame-rate sleep of its own.  16ms here throttled vkteapot to
-     * ~30fps while the GL twin (teapot.cpp loop: render_frame + usleep(1000))
-     * free-runs at ~79fps through the very same xwin_repaint present path.
-     * Match the GL demo: a 1ms yield keeps the CPU off a busy spin without
-     * capping the frame rate below what the GPU + compositor can deliver. */
-    usleep(1000);
+    /* Match the GL twin's sched_yield loop: a 1ms usleep is tick-quantized and
+     * stretches the frame on this platform. */
+    sched_yield();
 }
 
 static void cleanup_vulkan(void)
@@ -1608,6 +1736,7 @@ int main(int argc, char *argv[])
     }
     xwin->on_event = on_event;
     xwin->on_repaint = on_repaint;
+    g_xwin = xwin;
     /* The scene clears to a translucent background (alpha 0x88), exactly like the
      * GL teapot twin. Without alpha mode the compositor re-blends those
      * translucent pixels over the previous frame every repaint (alpha stacked on
@@ -1627,6 +1756,5 @@ int main(int argc, char *argv[])
     xwin_destroy(xwin);
     cleanup_vulkan();
     if (teapot.vertices) free(teapot.vertices);
-    if (teapot.colors)   free(teapot.colors);
     return 0;
 }

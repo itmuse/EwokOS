@@ -516,6 +516,82 @@ static void ImGui_ImplVulkan_SetupRenderState(ImDrawData* draw_data, VkPipeline 
     }
 }
 
+// Adjacent-command merge helpers: consecutive ImGui commands sharing one
+// descriptor set (texture), contiguous indices and a compatible scissor box
+// become one indexed draw.  When the outer box contains the inner box, the
+// inner command's scissor is dropped only if every vertex it draws lies inside
+// that inner box, so the merged draw cannot change a pixel.
+static inline bool imgui_vk_sc_rect_equal(const int a[4], const int b[4])
+{
+    return a[0] == b[0] && a[1] == b[1] && a[2] == b[2] && a[3] == b[3];
+}
+
+static inline bool imgui_vk_sc_rect_contains(const int a[4], const int b[4])
+{
+    return b[0] >= a[0] && b[1] >= a[1] &&
+           b[0] + b[2] <= a[0] + a[2] &&
+           b[1] + b[3] <= a[1] + a[3];
+}
+
+static bool imgui_vk_verts_within_scissor(const ImDrawList* dl,
+        const ImDrawCmd* cmd, ImVec2 clip_off, ImVec2 clip_scale,
+        const int sc[4])
+{
+    if (cmd->VtxOffset != 0) return false;
+    const ImDrawIdx* idx = dl->IdxBuffer.Data + cmd->IdxOffset;
+    const ImDrawVert* vtx = dl->VtxBuffer.Data;
+    const int vtx_count = dl->VtxBuffer.Size;
+    const float x0 = (float)sc[0];
+    const float x1 = (float)(sc[0] + sc[2]);
+    const float y0 = (float)sc[1];
+    const float y1 = (float)(sc[1] + sc[3]);
+    for (unsigned int i = 0; i < cmd->ElemCount; i++) {
+        const unsigned int vi = (unsigned int)idx[i];
+        if (vi >= (unsigned int)vtx_count) return false;
+        const float px = (vtx[vi].pos.x - clip_off.x) * clip_scale.x;
+        const float py = (vtx[vi].pos.y - clip_off.y) * clip_scale.y;
+        if (px < x0 || px > x1 || py < y0 || py > y1) return false;
+    }
+    return true;
+}
+
+// Tighten a scissor box to the draw's vertex bounding box (intersected with
+// the existing scissor).  All fragments of a triangle lie inside its vertex
+// bbox, so the intersection is pixel-identical and lets tile kernels skip
+// empty screen regions.
+static bool imgui_vk_scissor_from_bbox(const ImDrawList* dl, ImDrawIdx idx_start,
+        unsigned int elem_count, ImVec2 clip_off, ImVec2 clip_scale,
+        int sc[4])
+{
+    if (elem_count == 0 || elem_count > 4096) return false;
+    const ImDrawIdx* idx = dl->IdxBuffer.Data + idx_start;
+    const ImDrawVert* vtx = dl->VtxBuffer.Data;
+    const int vtx_count = dl->VtxBuffer.Size;
+    float bx0 = 1e30f, by0 = 1e30f, bx1 = -1e30f, by1 = -1e30f;
+    for (unsigned int i = 0; i < elem_count; i++) {
+        const unsigned int vi = (unsigned int)idx[i];
+        if (vi >= (unsigned int)vtx_count) return false;
+        const float px = (vtx[vi].pos.x - clip_off.x) * clip_scale.x;
+        const float py = (vtx[vi].pos.y - clip_off.y) * clip_scale.y;
+        if (px < bx0) bx0 = px;
+        if (py < by0) by0 = py;
+        if (px > bx1) bx1 = px;
+        if (py > by1) by1 = py;
+    }
+    if (!(bx1 >= bx0) || !(by1 >= by0)) return false;
+    int ix0 = (int)bx0; if ((float)ix0 > bx0) ix0--;
+    int ix1 = (int)bx1; if ((float)ix1 < bx1) ix1++;
+    int iy0 = (int)by0; if ((float)iy0 > by0) iy0--;
+    int iy1 = (int)by1; if ((float)iy1 < by1) iy1++;
+    const int nx0 = sc[0] > ix0 ? sc[0] : ix0;
+    const int ny0 = sc[1] > iy0 ? sc[1] : iy0;
+    const int nx1 = (sc[0] + sc[2]) < ix1 ? (sc[0] + sc[2]) : ix1;
+    const int ny1 = (sc[1] + sc[3]) < iy1 ? (sc[1] + sc[3]) : iy1;
+    if (nx1 <= nx0 || ny1 <= ny0) return false;
+    sc[0] = nx0; sc[1] = ny0; sc[2] = nx1 - nx0; sc[3] = ny1 - ny0;
+    return true;
+}
+
 // Render function
 void ImGui_ImplVulkan_RenderDrawData(ImDrawData* draw_data, VkCommandBuffer command_buffer, VkPipeline pipeline)
 {
@@ -609,7 +685,7 @@ void ImGui_ImplVulkan_RenderDrawData(ImDrawData* draw_data, VkCommandBuffer comm
     int global_idx_offset = 0;
     for (const ImDrawList* draw_list : draw_data->CmdLists)
     {
-        for (int cmd_i = 0; cmd_i < draw_list->CmdBuffer.Size; cmd_i++)
+        for (int cmd_i = 0; cmd_i < draw_list->CmdBuffer.Size; )
         {
             const ImDrawCmd* pcmd = &draw_list->CmdBuffer[cmd_i];
             if (pcmd->UserCallback != nullptr)
@@ -621,6 +697,7 @@ void ImGui_ImplVulkan_RenderDrawData(ImDrawData* draw_data, VkCommandBuffer comm
                 else
                     pcmd->UserCallback(draw_list, pcmd);
                 last_desc_set = VK_NULL_HANDLE;
+                cmd_i++;
             }
             else
             {
@@ -633,25 +710,80 @@ void ImGui_ImplVulkan_RenderDrawData(ImDrawData* draw_data, VkCommandBuffer comm
                 if (clip_min.y < 0.0f) { clip_min.y = 0.0f; }
                 if (clip_max.x > fb_width) { clip_max.x = (float)fb_width; }
                 if (clip_max.y > fb_height) { clip_max.y = (float)fb_height; }
-                if (clip_max.x <= clip_min.x || clip_max.y <= clip_min.y)
+                if (clip_max.x <= clip_min.x || clip_max.y <= clip_min.y) {
+                    cmd_i++;
                     continue;
+                }
+
+                int sc[4];
+                sc[0] = (int)clip_min.x;
+                sc[1] = (int)clip_min.y;
+                sc[2] = (int)(clip_max.x - clip_min.x);
+                sc[3] = (int)(clip_max.y - clip_min.y);
+                VkDescriptorSet desc_set = (VkDescriptorSet)pcmd->GetTexID();
+                ImDrawIdx idx_start = pcmd->IdxOffset;
+                unsigned int total_elems = pcmd->ElemCount;
+                int next_i = cmd_i + 1;
+                if (pcmd->ElemCount >= 3 && pcmd->VtxOffset == 0) {
+                    while (next_i < draw_list->CmdBuffer.Size) {
+                        const ImDrawCmd* q = &draw_list->CmdBuffer[next_i];
+                        if (q->UserCallback != nullptr || q->ElemCount < 3 ||
+                            q->VtxOffset != 0 || q->GetTexID() != pcmd->GetTexID() ||
+                            q->IdxOffset != idx_start + total_elems)
+                            break;
+                        ImVec2 q_min((q->ClipRect.x - clip_off.x) * clip_scale.x,
+                                     (q->ClipRect.y - clip_off.y) * clip_scale.y);
+                        ImVec2 q_max((q->ClipRect.z - clip_off.x) * clip_scale.x,
+                                     (q->ClipRect.w - clip_off.y) * clip_scale.y);
+                        if (q_min.x < 0.0f) { q_min.x = 0.0f; }
+                        if (q_min.y < 0.0f) { q_min.y = 0.0f; }
+                        if (q_max.x > fb_width) { q_max.x = (float)fb_width; }
+                        if (q_max.y > fb_height) { q_max.y = (float)fb_height; }
+                        if (q_max.x <= q_min.x || q_max.y <= q_min.y)
+                            break;
+                        int qs[4];
+                        qs[0] = (int)q_min.x;
+                        qs[1] = (int)q_min.y;
+                        qs[2] = (int)(q_max.x - q_min.x);
+                        qs[3] = (int)(q_max.y - q_min.y);
+                        bool absorb = false;
+                        if (imgui_vk_sc_rect_equal(sc, qs)) {
+                            absorb = true;
+                        } else if (imgui_vk_sc_rect_contains(sc, qs) &&
+                                   imgui_vk_verts_within_scissor(draw_list, q,
+                                           clip_off, clip_scale, qs)) {
+                            absorb = true;
+                        }
+                        if (!absorb) break;
+                        total_elems += q->ElemCount;
+                        next_i++;
+                    }
+                }
+
+                int tight[4] = { sc[0], sc[1], sc[2], sc[3] };
+                if (pcmd->VtxOffset == 0 &&
+                    imgui_vk_scissor_from_bbox(draw_list, idx_start, total_elems,
+                        clip_off, clip_scale, tight)) {
+                    sc[0] = tight[0]; sc[1] = tight[1];
+                    sc[2] = tight[2]; sc[3] = tight[3];
+                }
 
                 // Apply scissor/clipping rectangle
                 VkRect2D scissor;
-                scissor.offset.x = (int32_t)(clip_min.x);
-                scissor.offset.y = (int32_t)(clip_min.y);
-                scissor.extent.width = (uint32_t)(clip_max.x - clip_min.x);
-                scissor.extent.height = (uint32_t)(clip_max.y - clip_min.y);
+                scissor.offset.x = sc[0];
+                scissor.offset.y = sc[1];
+                scissor.extent.width = (uint32_t)sc[2];
+                scissor.extent.height = (uint32_t)sc[3];
                 vkCmdSetScissor(command_buffer, 0, 1, &scissor);
 
                 // Bind DescriptorSet with font or user texture
-                VkDescriptorSet desc_set = (VkDescriptorSet)pcmd->GetTexID();
                 if (desc_set != last_desc_set)
                     vkCmdBindDescriptorSets(command_buffer, VK_PIPELINE_BIND_POINT_GRAPHICS, bd->PipelineLayout, 0, 1, &desc_set, 0, nullptr);
                 last_desc_set = desc_set;
 
-                // Draw
-                vkCmdDrawIndexed(command_buffer, pcmd->ElemCount, 1, pcmd->IdxOffset + global_idx_offset, pcmd->VtxOffset + global_vtx_offset, 0);
+                // Draw (possibly several merged adjacent commands)
+                vkCmdDrawIndexed(command_buffer, total_elems, 1, idx_start + global_idx_offset, pcmd->VtxOffset + global_vtx_offset, 0);
+                cmd_i = next_i;
             }
         }
         global_idx_offset += draw_list->IdxBuffer.Size;

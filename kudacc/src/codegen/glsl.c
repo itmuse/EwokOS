@@ -36,6 +36,7 @@
  */
 #include "glsl.h"
 #include "../kfe/kfe_builtins.h"
+#include "../kmeta_contract.h"
 
 #include <stdarg.h>
 #include <stdio.h>
@@ -62,6 +63,9 @@ typedef struct {
     size_t        len, cap;
     int           declined;
     char          err[256];
+    int           narrow;   /* bit0: 64-bit int narrowed, bit1: double narrowed */
+    int           shfl_drop; /* bit0: runtime shuffle mask, bit1: runtime width */
+    int           div_shfl;  /* shuffle emitted inside lane-divergent flow */
 
     kfe_program  *prog;
     kfe_function *fn;
@@ -72,6 +76,9 @@ typedef struct {
     int           sym_alias[KFE_MAX_SYMS];    /* ptr param -> caller local/-1  */
     int           sym_isnull[KFE_MAX_SYMS];   /* ptr sym bound to NULL const   */
     kfe_expr     *sym_pinit[KFE_MAX_SYMS];    /* ptr sym -> initializer expr   */
+    kfe_expr     *sym_vinit[KFE_MAX_SYMS];    /* inlined scalar param -> arg expr
+                                               * (alignment analysis only; never
+                                               * follows reassignment)          */
     /* runtime-varying pointer binding: a pointer reassigned to different SSBOs
      * (e.g. fused GEMV's y = y0/y1/y2) needs a runtime selector, not the last
      * binding seen.  blist holds the candidate bindings in assignment order. */
@@ -100,6 +107,7 @@ typedef struct {
     int           inline_depth;   /* device-inlining recursion guard          */
     /* statement-level hoisted byte address for the next pointer read */
     const char   *ba_override;
+    int           wi_override;   /* ba_override temp is a word index, not bytes */
 
     /* shared arrays collected in a pre-pass: symbol -> shared global name */
     int           shared_sym[MAX_SHARED];
@@ -159,7 +167,25 @@ static int is_float_base(kfe_base b)
 }
 static int is_float_t(kfe_type t) { return is_float_base(t.base); }
 
-/* 64-bit integer types lower to 32-bit; map to the GLSL value type name. */
+/* Set per target by the driver before each codegen run: a target whose backend
+ * has native fp64 carries `double` end to end, the rest keep the declared
+ * narrowing to float. */
+static int s_fp64;        /* effective for the kernel being emitted */
+static int s_fp64_target; /* the target's backend capability */
+/* prmt is a custom intrinsic only the NV backend lowers; ir3 traps on it
+ * ("Unhandled intrinsic type: prmt") rather than declining, so a target
+ * without it must decline the kernel here. */
+static int s_prmt = 1;
+void kudacc_glsl_set_prmt(int on) { s_prmt = on ? 1 : 0; }
+
+/* IR3 vectorizes word indices; NV combines byte offsets into wide loads. */
+static int s_word_index = 1;
+void kudacc_glsl_set_word_index(int on) { s_word_index = on; }
+
+/* Map to the GLSL value type name.  64-bit types are narrowed to 32 bits
+ * because no int64/fp64 lowering path exists yet (kcaps compiler=0).  The
+ * narrowing is recorded in c->narrow and reported per kernel, so it is an
+ * explicit declared decision rather than a silent width change. */
 static int tname(gctx *c, const kfe_type *t, char *out, size_t n)
 {
     int v = t->vec;
@@ -167,7 +193,19 @@ static int tname(gctx *c, const kfe_type *t, char *out, size_t n)
     if (t->pointer) return decl(c, "pointer used as a value");
     if (v < 1 || v > 4) return decl(c, "unsupported vector width (1/2/3/4)");
     switch (t->base) {
-    case KFE_FLOAT: case KFE_DOUBLE: case KFE_HALF:
+    case KFE_LONG: case KFE_ULONG: case KFE_SIZE_T: case KFE_PTRDIFF_T:
+        c->narrow |= 1;
+        break;
+    case KFE_DOUBLE:
+        if (!s_fp64) c->narrow |= 2;
+        break;
+    default: break;
+    }
+    switch (t->base) {
+    case KFE_DOUBLE:
+        if (s_fp64) { s1 = "double"; sn = "dvec"; break; }
+        /* fall through: narrowed target */
+    case KFE_FLOAT: case KFE_HALF:
         s1 = "float"; sn = "vec"; break;
     case KFE_INT: case KFE_LONG: case KFE_SHORT: case KFE_CHAR:
     case KFE_PTRDIFF_T:
@@ -202,16 +240,19 @@ static void fcast_name(int vec, char *out, size_t n)
     else          snprintf(out, n, "vec%d", vec);
 }
 
-/* size in bytes of a pointee/value type (64-bit lowered to 32-bit) */
+/* Size in bytes of a pointee/value type, using the same target ABI widths as
+ * kfe_type_size so frontend frame layout and codegen strides cannot diverge.
+ * 64-bit types are declined by tname before any shader is emitted. */
 static int type_bytes(const kfe_type *t)
 {
     int sz;
     switch (t->base) {
     case KFE_CHAR: case KFE_UCHAR: case KFE_BOOL: sz = 1; break;
     case KFE_SHORT: case KFE_USHORT: case KFE_HALF: sz = 2; break;
-    case KFE_FLOAT: case KFE_INT: case KFE_UINT: case KFE_LONG:
-    case KFE_ULONG: case KFE_SIZE_T: case KFE_PTRDIFF_T: sz = 4; break;
-    case KFE_DOUBLE: sz = 4; break;   /* lowered */
+    case KFE_FLOAT: case KFE_INT: case KFE_UINT: sz = 4; break;
+    case KFE_LONG: case KFE_ULONG: sz = (int)KMETA_INT64_BYTES; break;
+    case KFE_SIZE_T: case KFE_PTRDIFF_T: sz = (int)KMETA_SIZE_T_BYTES; break;
+    case KFE_DOUBLE: sz = (int)KMETA_FP64_BYTES; break;
     default: sz = 4; break;
     }
     return sz * (t->vec > 0 ? t->vec : 1);
@@ -232,6 +273,17 @@ static int elem_kind(kfe_base b, int vec)
     }
 }
 
+/* storage bytes of the GLSL type tname emits: sub-32-bit CUDA types widen to
+ * 32-bit int/uint/float scalars, so a shared array of unsigned char occupies
+ * 4 bytes per element in the backend, not 1 */
+static uint32_t glsl_shared_bytes(const kfe_type *t)
+{
+    int v = t->vec > 0 ? t->vec : 1;
+    if (t->base == KFE_BOOL && v == 1) return 1u;
+    if (t->base == KFE_DOUBLE && s_fp64) return 8u * (uint32_t)v;
+    return 4u * (uint32_t)v;
+}
+
 /* GLSL SSBO element declaration name for a binding's element kind */
 static const char *ssbo_elem_name(int kind)
 {
@@ -243,6 +295,18 @@ static const char *ssbo_elem_name(int kind)
 }
 
 /* ---- literals ------------------------------------------------------------ */
+/* full precision plus the ES fp64 literal suffix: a float literal wrapped in
+ * double() would round through 24 bits first */
+static void edoublelit(gctx *c, double d)
+{
+    char tmp[64];
+    snprintf(tmp, sizeof(tmp), "%.17g", d);
+    if (!strchr(tmp, '.') && !strchr(tmp, 'e') && !strchr(tmp, 'E') &&
+        !strchr(tmp, 'n') && !strchr(tmp, 'i'))
+        snprintf(tmp + strlen(tmp), sizeof(tmp) - strlen(tmp), ".0");
+    gf(c, "%slf", tmp);
+}
+
 static void efloatlit(gctx *c, double d)
 {
     char tmp[64];
@@ -283,6 +347,11 @@ static int pred_stmt(gctx *c, kfe_stmt *s, int ind, int *handled);
 #define VK_INT   2
 #define VK_UINT  4
 #define VK_FLOAT 8
+#define VK_DOUBLE 16
+/* Set per target by the driver before each codegen run: a target whose backend
+ * has native fp64 carries `double` end to end, the rest keep the declared
+ * narrowing to float. */
+void kudacc_glsl_set_fp64(int on) { s_fp64_target = on ? 1 : 0; s_fp64 = s_fp64_target; }
 static int base_vkind(kfe_base b);
 static int glsl_vkind(gctx *c, kfe_expr *e);
 static int eexpr_kind(gctx *c, kfe_expr *e, int kind);
@@ -320,6 +389,7 @@ static int new_tmp_sym(gctx *c, kfe_type t)
     if (idx < KFE_MAX_SYMS) {
         c->sym_binding[idx] = -1; c->sym_shref[idx] = -1; c->sym_isnull[idx] = 0;
         c->sym_pinit[idx] = NULL;
+        c->sym_vinit[idx] = NULL;
         c->sym_nbl[idx] = 0; c->sym_bsel[idx] = -1;
         { int q; for (q = 0; q < 8; q++) c->fbind[idx][q] = -1; }
         c->sym_alias[idx] = -1;
@@ -680,6 +750,204 @@ static int emit_ba(gctx *c, kfe_expr *base, kfe_expr *index, int esz)
     return 0;
 }
 
+/* pointer expression provably 4-byte aligned: a whole-word access through a
+ * byte/halfword buffer can then index words directly.  The Adreno compiler
+ * cannot cancel the byte model's `* 4u` / `/ 4u` pair (unsigned wrap makes
+ * the rewrite illegal in general), so every load otherwise carries a
+ * redundant shift pair. */
+static int ptr_align4(gctx *c, kfe_expr *e, int depth)
+{
+    if (!s_word_index || !e || depth > 12) return 0;
+    if (e->kind == E_CONST_INT) return (e->li & 3) == 0;
+    if (e->kind == E_CAST || (e->kind == E_COMPOUND && e->ninit == 1 && e->init[0]))
+        return ptr_align4(c, e->kind == E_CAST ? e->a : e->init[0], depth + 1);
+    if (e->kind == E_VAR) {
+        if (e->sym < 0 || e->sym >= KFE_MAX_SYMS) return 0;
+        if (shared_index(c, e->sym) >= 0) return 1;
+        /* only POINTER params carry base address 0; a scalar int param
+         * (e.g. hd) is a runtime value, not an aligned byte offset */
+        if (is_param(c, e->sym))
+            return e->sym < c->fn->nsyms && c->fn->syms[e->sym].type.pointer;
+        if (e->sym < c->fn->nsyms && c->fn->syms[e->sym].is_array) return 1;
+        if (c->sym_pinit[e->sym])
+            return ptr_align4(c, c->sym_pinit[e->sym], depth + 1);
+        if (c->sym_vinit[e->sym])
+            return ptr_align4(c, c->sym_vinit[e->sym], depth + 1);
+        return 0;
+    }
+    if (e->kind == E_BINOP && (e->op == OP_ADD || e->op == OP_SUB))
+        return ptr_align4(c, e->a, depth + 1) && ptr_align4(c, e->b, depth + 1);
+    if (e->kind == E_BINOP && e->op == OP_MUL) {
+        if (e->b && e->b->kind == E_CONST_INT && (e->b->li & 3) == 0) return 1;
+        if (e->a && e->a->kind == E_CONST_INT && (e->a->li & 3) == 0) return 1;
+        return ptr_align4(c, e->a, depth + 1) || ptr_align4(c, e->b, depth + 1);
+    }
+    if (e->kind == E_TERNARY)
+        return ptr_align4(c, e->b, depth + 1) && ptr_align4(c, e->c, depth + 1);
+    return 0;
+}
+
+/* word form of a provably 4-aligned byte expression: strip the trailing
+ * `* 4u` factor so `(X * 4u) / 4u` becomes `X` instead of a runtime shift
+ * pair the Adreno compiler cannot cancel.  Returns -1 when the expression
+ * has no clean word form (caller falls back to `expr / 4u`).  Only call on
+ * expressions that pass ptr_align4: the rewrite keeps the low 30 bits, and
+ * alignment is what makes the byte value a whole-word multiple. */
+static int word_form_emit(gctx *c, kfe_expr *e, int depth)
+{
+    if (!e || depth > 12) return -1;
+    if (e->kind == E_CONST_INT) {
+        if ((e->li & 3) != 0) return -1;
+        gf(c, "%du", (unsigned)(e->li / 4));
+        return 0;
+    }
+    if (e->kind == E_CAST || (e->kind == E_COMPOUND && e->ninit == 1 && e->init[0]))
+        return word_form_emit(c, e->kind == E_CAST ? e->a : e->init[0], depth + 1);
+    if (e->kind == E_VAR) {
+        if (e->sym < 0 || e->sym >= KFE_MAX_SYMS) return -1;
+        /* shared/param/local-array bases carry byte offset 0: word base 0.
+         * Only pointer symbols qualify — a scalar param/local holds a runtime
+         * value, expanding it to 0u would zero the whole address. */
+        if (shared_index(c, e->sym) >= 0 ||
+            (is_param(c, e->sym) && e->sym < c->fn->nsyms &&
+             c->fn->syms[e->sym].type.pointer)) {
+            gf(c, "0u");
+            return 0;
+        }
+        if (e->sym < c->fn->nsyms && c->fn->syms[e->sym].is_array &&
+            c->fn->syms[e->sym].type.pointer) {
+            gf(c, "0u");
+            return 0;
+        }
+        if (c->sym_pinit[e->sym] && ptr_align4(c, c->sym_pinit[e->sym], 0))
+            return word_form_emit(c, c->sym_pinit[e->sym], depth + 1);
+        if (c->sym_vinit[e->sym] && ptr_align4(c, c->sym_vinit[e->sym], 0))
+            return word_form_emit(c, c->sym_vinit[e->sym], depth + 1);
+        return -1;
+    }
+    if (e->kind == E_BINOP && (e->op == OP_ADD || e->op == OP_SUB)) {
+        if (!ptr_align4(c, e->a, 0) || !ptr_align4(c, e->b, 0)) return -1;
+        gf(c, "(");
+        if (word_form_emit(c, e->a, depth + 1) != 0) return -1;
+        gf(c, " %s ", e->op == OP_ADD ? "+" : "-");
+        if (word_form_emit(c, e->b, depth + 1) != 0) return -1;
+        gf(c, ")");
+        return 0;
+    }
+    if (e->kind == E_BINOP && e->op == OP_MUL) {
+        kfe_expr *k = NULL, *o = NULL;
+        if (e->b && e->b->kind == E_CONST_INT && (e->b->li & 3) == 0) { k = e->b; o = e->a; }
+        else if (e->a && e->a->kind == E_CONST_INT && (e->a->li & 3) == 0) { k = e->a; o = e->b; }
+        if (k) {
+            long f = k->li / 4;
+            gf(c, "(uint(");
+            if (eexpr(c, o) != 0) return -1;
+            if (f == 1) { gf(c, "))"); return 0; }
+            gf(c, ") * %ldu)", f);
+            return 0;
+        }
+        if (ptr_align4(c, e->a, 0)) {
+            gf(c, "(");
+            if (word_form_emit(c, e->a, depth + 1) != 0) return -1;
+            gf(c, " * uint(");
+            if (eexpr(c, e->b) != 0) return -1;
+            gf(c, "))");
+            return 0;
+        }
+        if (ptr_align4(c, e->b, 0)) {
+            gf(c, "(uint(");
+            if (eexpr(c, e->a) != 0) return -1;
+            gf(c, ") * ");
+            if (word_form_emit(c, e->b, depth + 1) != 0) return -1;
+            gf(c, ")");
+            return 0;
+        }
+        return -1;
+    }
+    if (e->kind == E_TERNARY) {
+        if (!ptr_align4(c, e->b, 0) || !ptr_align4(c, e->c, 0)) return -1;
+        gf(c, "(");
+        if (econd(c, e->a) != 0) return -1;
+        gf(c, " ? ");
+        if (word_form_emit(c, e->b, depth + 1) != 0) return -1;
+        gf(c, " : ");
+        if (word_form_emit(c, e->c, depth + 1) != 0) return -1;
+        gf(c, ")");
+        return 0;
+    }
+    return -1;
+}
+
+/* transactional wrapper: a failed word form must leave no partial output */
+static int word_form(gctx *c, kfe_expr *e, int depth)
+{
+    size_t mark = c->len;
+    if (word_form_emit(c, e, depth) != 0) {
+        c->len = mark;
+        c->buf[mark] = '\0';
+        return -1;
+    }
+    return 0;
+}
+
+/* pointee byte size of the root pointer behind arithmetic/casts: the unit of
+ * the pointer's offset arithmetic.  A byte pointer (uint8_t*) has esz 1, so
+ * its offsets are bytes and word_form's /4 byte model applies.  A float/uint
+ * pointer has esz 4: its offsets are already in word units, so dividing them
+ * by 4 misindexes the access (e.g. the Q4_K word-dot x window read through an
+ * inlined const float* parameter).  word_form is only valid for a byte root. */
+static int root_ptr_esz(gctx *c, kfe_expr *e, int depth)
+{
+    if (!e || depth > 12) return 1;
+    if (e->kind == E_CAST) return root_ptr_esz(c, e->a, depth + 1);
+    if (e->kind == E_COMPOUND && e->ninit == 1 && e->init[0])
+        return root_ptr_esz(c, e->init[0], depth + 1);
+    if (e->kind == E_BINOP && (e->op == OP_ADD || e->op == OP_SUB))
+        return root_ptr_esz(c, e->a, depth + 1);
+    if (e->kind == E_VAR && e->sym >= 0 && e->sym < c->fn->nsyms) {
+        kfe_type t = c->fn->syms[e->sym].type;
+        int esz;
+        t.pointer = 0;
+        esz = type_bytes(&t);
+        return esz > 0 ? esz : 1;
+    }
+    return 1;
+}
+
+/* whole-word index of a 4-byte pointee: `ptr/4 + index` when the pointer is
+ * provably 4-aligned, else the byte address divided by 4.  Only used in pure
+ * expression context (ba_tmp NULL): a hoisted address may carry side-effecting
+ * index exprs that must not be re-emitted. */
+static int emit_wi(gctx *c, kfe_expr *base, kfe_expr *index)
+{
+    if (ptr_align4(c, base, 0)) {
+        size_t mark = c->len;
+        /* the expanded word form may mix int uniforms with uint literals;
+         * GLSL ES needs the explicit conversion the byte model had.  The
+         * word_form /4 rewrite is only correct for a byte-rooted pointer;
+         * non-byte roots (float/uint) use the exact emit_ptr byte address /4. */
+        int byte_root = (root_ptr_esz(c, base, 0) == 1);
+        gf(c, "(uint(");
+        if (!byte_root || word_form(c, base, 0) != 0) {
+            c->len = mark;
+            c->buf[mark] = '\0';
+            gf(c, "(");
+            if (emit_ptr(c, base) != 0) return -1;
+            gf(c, " / 4u");
+        } else {
+            gf(c, ")");
+        }
+        if (index) {
+            gf(c, " + uint(");
+            if (eexpr(c, index) != 0) return -1;
+            gf(c, ")");
+        }
+        gf(c, ")");
+        return 0;
+    }
+    return emit_ba(c, base, index, 4);
+}
+
 /* read a pointee of type `pt` (pointer stripped) at byte address of `base`
  * plus `index` elements.  shref >= 0: the pointer targets __shared__ array
  * `shref` (direct element index); otherwise SSBO `binding`.  When ba_tmp is
@@ -744,6 +1012,26 @@ static int emit_ba_rd(gctx *c, kfe_expr *base, kfe_expr *index, int esz,
     if (c->rd_guard) gf(c, "((%s) ? (", c->rd_guard);
     if (ba_tmp) gf(c, "%s", ba_tmp);
     else if (emit_ba(c, base, index, esz) != 0) return -1;
+    if (c->rd_guard) gf(c, ") : 0u)");
+    return 0;
+}
+
+static int emit_wi_rd(gctx *c, kfe_expr *base, kfe_expr *index,
+                      const char *ba_tmp)
+{
+    if (!s_word_index) {
+        if (emit_ba_rd(c, base, index, 4, ba_tmp) != 0) return -1;
+        gf(c, " / 4u");
+        return 0;
+    }
+    if (c->rd_guard) gf(c, "((%s) ? (", c->rd_guard);
+    if (ba_tmp) gf(c, "%s%s", ba_tmp, c->wi_override ? "" : " / 4u");
+    else if (ptr_align4(c, base, 0)) {
+        if (emit_wi(c, base, index) != 0) return -1;
+    } else {
+        if (emit_ba(c, base, index, 4) != 0) return -1;
+        gf(c, " / 4u");
+    }
     if (c->rd_guard) gf(c, ") : 0u)");
     return 0;
 }
@@ -838,12 +1126,20 @@ static int emit_ptr_read(gctx *c, int binding, kfe_expr *base, kfe_expr *index,
     }
     if (pt.base == KFE_FLOAT && pt.vec == 4) {
         int k;
+        kfe_expr four = { .kind = E_CONST_INT, .li = 4, .sym = -1 };
+        kfe_expr scaled = { .kind = E_BINOP, .op = OP_MUL, .a = index, .b = &four, .sym = -1 };
+        if (index) four.type = scaled.type = index->type;
         gf(c, "vec4(");
         for (k = 0; k < 4; k++) {
             if (k) gf(c, ", ");
             gf(c, "b%d[", binding);
-            if (emit_ba_rd(c, base, index, esz, ba_tmp) != 0) return -1;
-            gf(c, " / 4u + %du]", k);
+            if (s_word_index && !ba_tmp) {
+                if (emit_wi_rd(c, base, index ? &scaled : NULL, NULL) != 0) return -1;
+            } else {
+                if (emit_ba_rd(c, base, index, esz, ba_tmp) != 0) return -1;
+                gf(c, " / 4u");
+            }
+            gf(c, " + %du]", k);
         }
         gf(c, ")");
         return 0;
@@ -865,8 +1161,8 @@ static int emit_ptr_read(gctx *c, int binding, kfe_expr *base, kfe_expr *index,
                 if (k) gf(c, ", ");
                 if (st.base == KFE_FLOAT) gf(c, "uintBitsToFloat(");
                 gf(c, "b%d[", binding);
-                if (emit_ba_rd(c, base, index, 4, ba_tmp) != 0) return -1;
-                gf(c, " / 4u + %du]", k);
+                if (emit_wi_rd(c, base, index, ba_tmp) != 0) return -1;
+                gf(c, " + %du]", k);
                 if (st.base == KFE_FLOAT) gf(c, ")");
             }
             gf(c, ")");
@@ -901,15 +1197,15 @@ static int emit_ptr_read(gctx *c, int binding, kfe_expr *base, kfe_expr *index,
     if (pt.base == KFE_FLOAT && pt.vec == 1 &&
         (kind == KMETA_ELEM_UINT8 || kind == KMETA_ELEM_UINT16)) {
         gf(c, "uintBitsToFloat(b%d[", binding);
-        if (emit_ba_rd(c, base, index, esz, ba_tmp) != 0) return -1;
-        gf(c, " / 4u])");
+        if (emit_wi_rd(c, base, index, ba_tmp) != 0) return -1;
+        gf(c, "])");
         return 0;
     }
     if ((kind == KMETA_ELEM_UINT8 || kind == KMETA_ELEM_UINT16) &&
         pt.vec == 1 && esz == 4) {
         gf(c, "b%d[", binding);
-        if (emit_ba_rd(c, base, index, esz, ba_tmp) != 0) return -1;
-        gf(c, " / 4u]");
+        if (emit_wi_rd(c, base, index, ba_tmp) != 0) return -1;
+        gf(c, "]");
         return 0;
     }
     if (kind == KMETA_ELEM_UINT8 && esz == 1) {
@@ -945,16 +1241,25 @@ static int emit_ptr_read(gctx *c, int binding, kfe_expr *base, kfe_expr *index,
     }
     /* 4-byte scalar element (float/int/uint) */
     gf(c, "b%d[", binding);
-    if (emit_ba_rd(c, base, index, esz, ba_tmp) != 0) return -1;
-    gf(c, " / 4u]");
+    if (esz == 4) {
+        if (emit_wi_rd(c, base, index, ba_tmp) != 0) return -1;
+        gf(c, "]");
+    } else {
+        if (emit_ba_rd(c, base, index, esz, ba_tmp) != 0) return -1;
+        gf(c, " / 4u]");
+    }
     return 0;
 }
 
 /* store `rhs` into the pointee element at base[index], emitting complete
- * GLSL statements (indent + ';' + newline).  The byte address (and, for
+ * GLSL statements (indent + ';' + newline).  The address (and, for
  * multi-store forms, the RHS) is hoisted into a temp so side-effecting
- * index/rhs expressions evaluate exactly once.  float4 -> four scalar stores;
- * byte/halfword buffers -> read-modify-write of the containing uint word. */
+ * index/rhs expressions evaluate exactly once: a whole-word index when the
+ * pointer is provably 4-aligned (the byte model's `* 4u` / `/ 4u` pair
+ * cannot be cancelled by the Adreno compiler and blocks the NIR
+ * load/store vectorizer), else the byte address.  float4 -> four scalar
+ * stores; byte/halfword buffers -> read-modify-write of the containing
+ * uint word. */
 static int emit_ptr_write(gctx *c, int ind, int binding, kfe_expr *base,
                           kfe_expr *index, kfe_type pt, kfe_expr *rhs,
                           const char *aop, int shref)
@@ -980,6 +1285,9 @@ static int emit_ptr_write(gctx *c, int ind, int binding, kfe_expr *base,
     int esz = type_bytes(&pt);
     char ba[24], rv[24];
     pt.pointer = 0;
+    /* whole-word hoist for 4-aligned 4-byte pointees: keeps the store index
+     * a plain affine expr so consecutive stores can vectorize */
+    int wi = esz == 4 && ptr_align4(c, base, 0);
     if (shref >= 0) {
         if (pt.vec > 1) {
             /* floatN view of a float shared array: N scalar element stores */
@@ -1021,7 +1329,9 @@ static int emit_ptr_write(gctx *c, int ind, int binding, kfe_expr *base,
     indent(c, ind);
     snprintf(ba, sizeof ba, "t%d", c->next_tmp++);
     gf(c, "uint %s = ", ba);
-    if (emit_ba(c, base, index, esz) != 0) return -1;
+    if (wi) {
+        if (emit_wi(c, base, index) != 0) return -1;
+    } else if (emit_ba(c, base, index, esz) != 0) return -1;
     gf(c, ";\n");
     if (pt.base == KFE_FLOAT && pt.vec == 4) {
         static const char comp[4] = { 'x', 'y', 'z', 'w' };
@@ -1034,7 +1344,10 @@ static int emit_ptr_write(gctx *c, int ind, int binding, kfe_expr *base,
         gf(c, ";\n");
         for (k = 0; k < 4; k++) {
             indent(c, ind);
-            gf(c, "b%d[%s / 4u + %du] = %s.%c;\n", binding, ba, k, rv, comp[k]);
+            if (wi)
+                gf(c, "b%d[%s + %du] = %s.%c;\n", binding, ba, k, rv, comp[k]);
+            else
+                gf(c, "b%d[%s / 4u + %du] = %s.%c;\n", binding, ba, k, rv, comp[k]);
         }
         return 0;
     }
@@ -1063,7 +1376,10 @@ static int emit_ptr_write(gctx *c, int ind, int binding, kfe_expr *base,
     }
     /* 4-byte scalar element */
     indent(c, ind);
-    gf(c, "b%d[%s / 4u] %s ", binding, ba, aop);
+    if (wi)
+        gf(c, "b%d[%s] %s ", binding, ba, aop);
+    else
+        gf(c, "b%d[%s / 4u] %s ", binding, ba, aop);
     if (eexpr_as(c, &pt, rhs) != 0) return -1;
     gf(c, ";\n");
     return 0;
@@ -1100,12 +1416,46 @@ static int efield(gctx *c, kfe_expr *e)
 /* Opt-in: allow warp shuffles inside divergent flow.  GA10B hardware SHFL
  * honours the explicit participant mask, so a partial-warp shuffle under a
  * divergent if is legal; the frontend restriction is conservative. */
+/* Device-side allocation names: out of scope this period, so the refusal is
+ * attributed to the capability it needs instead of a generic call complaint. */
+static int is_alloc_name(const char *n)
+{
+    return n && (!strcmp(n, "malloc") || !strcmp(n, "free") ||
+                 !strcmp(n, "calloc") || !strcmp(n, "realloc") ||
+                 !strcmp(n, "operator new") || !strcmp(n, "operator delete") ||
+                 !strcmp(n, "new") || !strcmp(n, "delete"));
+}
+
 static int div_shfl_ok(void)
 {
     static int v = -1;
     if (v < 0) { const char *e = getenv("KUDACC_DIV_SHFL"); v = (e && e[0]=='1'); }
     return v;
 }
+
+/* Fold a compile-time uint32 (literal, possibly cast).  CUDA shuffle mask and
+ * width must be known to check that the GLSL lowering preserves them. */
+static int const_u32(kfe_expr *e, uint32_t *out)
+{
+    while (e && e->kind == E_CAST) e = e->a;
+    if (!e || e->kind != E_CONST_INT) return 0;
+    *out = (uint32_t)e->li;
+    return 1;
+}
+
+/* An unmasked subgroupShuffleXor(delta) matches the CUDA masked form only if
+ * every participating lane's partner is also participating. */
+static int xor_within_mask(uint32_t mask, uint32_t delta)
+{
+    uint32_t l;
+    if (delta >= 32) return 0;
+    for (l = 0; l < 32; l++) {
+        if (!(mask & (1u << l))) continue;
+        if (!(mask & (1u << (l ^ delta)))) return 0;
+    }
+    return 1;
+}
+
 
 /* statically known condition: 1 true, 0 false, -1 unknown.  A pointer bound
  * to NULL is statically false, so its guarded body is dead and must not be
@@ -1177,6 +1527,12 @@ static int eassign_stmt(gctx *c, kfe_expr *e, int ind)
         if (ru < c->sym_unif[t->sym]) c->sym_unif[t->sym] = ru;
         c->sym_tidx[t->sym] = 0;
     }
+    /* a reassigned scalar no longer carries its defining expr (declaration
+     * init or inlined arg): drop the alignment-analysis hook so ptr_align4
+     * stays conservative.  Compound ops count too: `p += 3` breaks 4-align. */
+    if (t->kind == E_VAR && t->sym >= 0 && t->sym < KFE_MAX_SYMS &&
+        !t->type.pointer)
+        c->sym_vinit[t->sym] = NULL;
     /* assigning a pointer variable rebinds it: record the new target so later
      * derefs/indexes resolve (inlined pointer results are declared then assigned) */
     if (t->kind == E_VAR && t->type.str && !t->type.str->is_union &&
@@ -1468,6 +1824,7 @@ static int ecall_builtin(gctx *c, kfe_expr *e)
 {
     switch (e->builtin_id) {
     case BI_BARRIER:    gf(c, "barrier()"); return 0;
+    case BI_THREADFENCE: gf(c, "memoryBarrierBuffer()"); return 0;
     case BI_FMA: case BI_MAD: return efma(c, e);
     case BI_MAKE_VEC:   return emake_vec(c, e);
 
@@ -1490,6 +1847,7 @@ static int ecall_builtin(gctx *c, kfe_expr *e)
     case BI_COSH:   return efn(c, e, "cosh", 1);
     case BI_TANH:   return efn(c, e, "tanh", 1);
     case BI_EXP:    return efn(c, e, "__intrinsic_expf", 1);
+    case BI_CLOCK:  return efn(c, e, "__intrinsic_clock", 0);
     case BI_EXP2:   return efn(c, e, "exp2", 1);
     case BI_EXP10:  /* exp10(x) = exp2(x * log2(10)) */
         if (e->nargs < 1) DECLINE("exp10 arity");
@@ -1572,6 +1930,32 @@ static int ecall_builtin(gctx *c, kfe_expr *e)
                          e->builtin_id == BI_SHFL_XOR ? "subgroupShuffleXor" :
                          e->builtin_id == BI_SHFL_DOWN ? "subgroupShuffleDown" :
                          "subgroupShuffleUp";
+        /* __shfl*_sync(mask, var, lane, width): mask and width are semantics,
+         * not decoration.  GLSL subgroupShuffle* carries neither, so they are
+         * checked here instead of silently dropped. */
+        uint32_t mask, delta;
+        if (e->nargs >= 4) {
+            uint32_t width;
+            if (const_u32(e->args[3], &width)) {
+                if (width != 32)
+                    DECLINE("shuffle width != 32 not implemented (warp_shuffle)");
+            } else {
+                c->shfl_drop |= 2;
+            }
+        }
+        if (const_u32(e->args[0], &mask)) {
+            if (mask != 0xffffffffu) {
+                if (e->builtin_id != BI_SHFL_XOR ||
+                    !const_u32(e->args[2], &delta) || !xor_within_mask(mask, delta))
+                    DECLINE("partial shuffle mask not lowerable (warp_shuffle)");
+            }
+        } else {
+            /* Runtime mask (e.g. a per-lane segment mask held in a variable):
+             * the exchange cannot be proven at compile time.  Keep the plain
+             * subgroup shuffle but declare the drop, so it is an accounted
+             * gap rather than a silent semantic change. */
+            c->shfl_drop |= 1;
+        }
         gf(c, "%s(", fn);
         if (eexpr(c, e->args[1]) != 0) return -1;
         gf(c, ", uint(");
@@ -1611,6 +1995,8 @@ static int ecall_builtin(gctx *c, kfe_expr *e)
     }
     case BI_BYTE_PERM: {
         int i;
+        if (!s_prmt)
+            DECLINE("__byte_perm needs prmt, not lowerable on this target");
         gf(c, "__intrinsic_prmt(");
         for (i = 0; i < 3; i++) {
             if (i) gf(c, ", ");
@@ -1621,11 +2007,70 @@ static int ecall_builtin(gctx *c, kfe_expr *e)
         gf(c, ")");
         return 0;
     }
-    case BI_SYNCWARP:
-        DECLINE("syncwarp (extension section)");
+    case BI_SYNCWARP: {
+        /* __syncwarp(mask) converges the lanes in mask.  subgroupBarrier()
+         * converges the whole subgroup, so it is only a faithful lowering for
+         * the full mask (the default when the argument is omitted). */
+        uint32_t m;
+        if (e->nargs >= 1 && !const_u32(e->args[0], &m))
+            DECLINE("syncwarp mask not a compile-time constant (warp_sync)");
+        if (e->nargs >= 1 && m != 0xffffffffu)
+            DECLINE("partial syncwarp mask not lowerable (warp_sync)");
+        gf(c, "subgroupBarrier()");
+        return 0;
+    }
     case BI_DP4A:
         DECLINE("dp4a (extension section)");
 
+    case BI_ATOMIC_ADD: case BI_ATOMIC_MIN: case BI_ATOMIC_MAX: {
+        /* Integer SSBO atomics.  The backend lowers nir ssbo_atomic (iadd /
+         * umin / umax); float atomics have no encoder, so they are declined. */
+        kfe_expr *p = e->args[0], *base, *index = NULL;
+        int b, sh;
+        kfe_type pt;
+        const char *fn = e->builtin_id == BI_ATOMIC_ADD ? "atomicAdd" :
+                         e->builtin_id == BI_ATOMIC_MIN ? "atomicMin" :
+                         "atomicMax";
+        if (e->nargs < 2) DECLINE("atomic arity");
+        while (p && p->kind == E_CAST) p = p->a;
+        if (p && p->kind == E_UNOP && p->op == OP_ADDR && p->a &&
+            p->a->kind == E_INDEX) {
+            base = p->a->a; index = p->a->b;
+        } else if (p && p->kind == E_BINOP && p->op == OP_ADD &&
+                   p->a && p->a->type.pointer) {
+            base = p->a; index = p->b;
+        } else if (p && p->type.pointer) {
+            base = p;
+        } else {
+            DECLINE("atomic target is not a buffer pointer (atomics)");
+        }
+        b = ptr_binding(c, base);
+        sh = ptr_shref(c, base);
+        if (b < 0 || sh >= 0)
+            DECLINE("atomic needs a global buffer target (atomics)");
+        pt = base->type; pt.pointer = 0;
+        if (pt.vec != 1 || (pt.base != KFE_INT && pt.base != KFE_UINT))
+            DECLINE("only 32-bit integer atomics implemented (atomics)");
+        if (c->ssbo_elem[b] != KMETA_ELEM_INT &&
+            c->ssbo_elem[b] != KMETA_ELEM_UINT)
+            DECLINE("atomic on a non-word buffer (atomics)");
+        {
+            char ba[24];
+            int esz = type_bytes(&pt);
+            indent(c, c->cur_ind);
+            snprintf(ba, sizeof ba, "t%d", c->next_tmp++);
+            gf(c, "uint %s = ", ba);
+            if (emit_ba(c, base, index, esz) != 0) return -1;
+            gf(c, ";\n");
+            indent(c, c->cur_ind);
+            gf(c, "%s(b%d[%s / 4u], ", fn, b, ba);
+            if (eexpr_as(c, &pt, e->args[1]) != 0) return -1;
+            gf(c, ")");
+        }
+        return 0;
+    }
+    case BI_PRINTF:
+        DECLINE("device printf not implemented (printf)");
     default:
         DECLINE("unsupported CUDA builtin");
     }
@@ -1714,9 +2159,10 @@ static int ebinop(gctx *c, kfe_expr *e)
             gf(c, ")");
         } else {
             int kind = base_vkind(e->type.base);
-            gf(c, "(");
+            int signed_scalar = kind == VK_INT && e->type.vec == 1;
+            gf(c, signed_scalar ? "kfe_srem(" : "(");
             if (eexpr_kind(c, e->a, kind) != 0) return -1;
-            gf(c, " %% ");
+            gf(c, signed_scalar ? ", " : " %% ");
             if (eexpr_kind(c, e->b, kind) != 0) return -1;
             gf(c, ")");
         }
@@ -1809,7 +2255,10 @@ static int eexpr(gctx *c, kfe_expr *e)
 
     switch (e->kind) {
     case E_CONST_INT:   eintlit(c, e); return 0;
-    case E_CONST_FLOAT: efloatlit(c, e->ld); return 0;
+    case E_CONST_FLOAT:
+        if (s_fp64 && e->type.base == KFE_DOUBLE) edoublelit(c, e->ld);
+        else efloatlit(c, e->ld);
+        return 0;
 
     case E_VAR:
         if (e->cuda_builtin != KFE_CVAR_NONE) return ecvar(c, e);
@@ -1936,6 +2385,11 @@ static int eexpr(gctx *c, kfe_expr *e)
 
     case E_CALL:
         if (e->is_builtin) return ecall_builtin(c, e);
+        /* Device-side allocation and dynamic parallelism are out of scope this
+         * period: hard-diagnose with the capability they need, so the refusal
+         * is registered rather than a generic parse complaint. */
+        if (is_alloc_name(e->name))
+            DECLINE("device-side allocation not implemented (device_malloc)");
         DECLINE("device function call (extension section)");
 
     default:
@@ -1983,7 +2437,8 @@ static int base_vkind(kfe_base b)
 {
     switch (b) {
     case KFE_BOOL: return VK_BOOL;
-    case KFE_FLOAT: case KFE_DOUBLE: case KFE_HALF: return VK_FLOAT;
+    case KFE_DOUBLE: return s_fp64 ? VK_DOUBLE : VK_FLOAT;
+    case KFE_FLOAT: case KFE_HALF: return VK_FLOAT;
     case KFE_UINT: case KFE_ULONG: case KFE_USHORT: case KFE_UCHAR:
     case KFE_SIZE_T: return VK_UINT;
     default: return VK_INT;
@@ -2047,12 +2502,14 @@ static int eexpr_kind(gctx *c, kfe_expr *e, int kind)
     if (e->kind == E_CONST_INT) {
         if (kind == VK_UINT && e->li >= 0) { gf(c, "%lluu", e->li); return 0; }
         if (kind == VK_FLOAT) { efloatlit(c, (double)e->li); return 0; }
+        if (kind == VK_DOUBLE) { edoublelit(c, (double)e->li); return 0; }
     }
     {
         kfe_type t; char tn[24];
         memset(&t, 0, sizeof t);
         t.vec = e->type.vec;
-        t.base = (kind == VK_FLOAT) ? KFE_FLOAT : (kind == VK_UINT) ? KFE_UINT :
+        t.base = (kind == VK_DOUBLE) ? KFE_DOUBLE :
+                 (kind == VK_FLOAT) ? KFE_FLOAT : (kind == VK_UINT) ? KFE_UINT :
                  (kind == VK_BOOL)  ? KFE_BOOL  : KFE_INT;
         if (tname(c, &t, tn, sizeof tn) != 0) return -1;
         gf(c, "%s(", tn);
@@ -2240,15 +2697,20 @@ static int estmt(gctx *c, kfe_stmt *s, int ind)
                            c->ssbo_elem[b] == KMETA_ELEM_UINT8 ||
                            c->ssbo_elem[b] == KMETA_ELEM_UINT16)) {
                 char ba[24];
+                int wi = type_bytes(&pt) == 4 && ptr_align4(c, pe->a, 0);
                 indent(c, ind);
                 snprintf(ba, sizeof ba, "t%d", c->next_tmp++);
                 gf(c, "uint %s = ", ba);
-                if (emit_ba(c, pe->a, pe->b, type_bytes(&pt)) != 0) return -1;
+                if (wi) {
+                    if (emit_wi(c, pe->a, pe->b) != 0) return -1;
+                } else if (emit_ba(c, pe->a, pe->b, type_bytes(&pt)) != 0) return -1;
                 gf(c, ";\n");
                 indent(c, ind);
                 c->ba_override = ba;
-                if (edecl_hdr(c, s) != 0) { c->ba_override = NULL; return -1; }
+                c->wi_override = wi;
+                if (edecl_hdr(c, s) != 0) { c->ba_override = NULL; c->wi_override = 0; return -1; }
                 c->ba_override = NULL;
+                c->wi_override = 0;
                 gf(c, ";\n");
                 return 0;
             }
@@ -2266,6 +2728,13 @@ static int estmt(gctx *c, kfe_stmt *s, int ind)
         if (s->type.pointer && s->init && s->sym >= 0 &&
             s->sym < KFE_MAX_SYMS)
             c->sym_pinit[s->sym] = s->init;
+        /* scalar local init: keep the defining expr so ptr_align4 can follow
+         * a byte-offset local (e.g. `uint32_t p = (...) * 4u`) to its aligned
+         * initializer; cleared again on any reassignment */
+        if (!s->type.pointer && !s->is_array && !s->type.str &&
+            s->type.vec <= 1 && s->init && s->sym >= 0 &&
+            s->sym < KFE_MAX_SYMS)
+            c->sym_vinit[s->sym] = s->init;
         indent(c, ind);
         if (edecl_hdr(c, s) != 0) return -1;
         gf(c, ";\n");
@@ -2294,7 +2763,13 @@ static int estmt(gctx *c, kfe_stmt *s, int ind)
         int barr = stmt_flow_flags(c->prog, s->thenb, 0, 2) ||
                    stmt_flow_flags(c->prog, s->elseb, 0, 2);
         if (barr && ul < UNIF_WG) DECLINE("barrier in non-uniform flow");
-        if (shfl && ul == UNIF_DIV && !div_shfl_ok()) DECLINE("shuffle in divergent flow");
+        if ((stmt_flow_flags(c->prog, s->thenb, 0, 4) ||
+             stmt_flow_flags(c->prog, s->elseb, 0, 4)) && ul < UNIF_WARP)
+            DECLINE("syncwarp in non-warp-uniform flow (warp_sync)");
+        if (shfl && ul == UNIF_DIV) {
+            if (!div_shfl_ok()) DECLINE("shuffle in divergent flow");
+            c->div_shfl = 1;
+        }
         if (shfl && ul == UNIF_WARP) return estmt_ifconv(c, s, ind);
         indent(c, ind); gf(c, "if (");
         if (econd(c, s->cond) != 0) return -1;
@@ -2479,6 +2954,8 @@ static int hoist_expr(gctx *c, kfe_expr *e)
             return inline_device(c, e);
         }
         if (e->callee) DECLINE("call to non-device function");
+        if (is_alloc_name(e->name))
+            DECLINE("device-side allocation not implemented (device_malloc)");
         DECLINE("unresolved function call");
     }
     return 0;
@@ -2742,6 +3219,10 @@ static int inline_device_body(gctx *c, kfe_expr *call, int result)
             if (eexpr_as(c, &pt, call->args[i]) != 0) return -1;
             gf(c, ";\n");
             c->sym_unif[ns] = expr_unif(c, call->args[i]);
+            /* keep the defining expr so ptr_align4 can follow an inlined
+             * byte-offset param back to the caller's aligned expression */
+            if (ns >= 0 && ns < KFE_MAX_SYMS)
+                c->sym_vinit[ns] = call->args[i];
             /* struct passed by value: carry the caller's pointer-field bindings */
             if (pt.str && !pt.str->is_union && call->args[i] &&
                 call->args[i]->kind == E_VAR && call->args[i]->sym >= 0 &&
@@ -2925,8 +3406,9 @@ static int inline_device_void(gctx *c, kfe_expr *call)
  * side effect is guarded by the predicate.  Inactive warps exchange garbage
  * into their own shfl slots, which no active lane reads. */
 
-/* scan for warp shuffles (flags&1) / work-group barriers (flags&2), descending
- * into __device__ callees (they will be inlined into this flow) */
+/* scan for warp shuffles (flags&1) / work-group barriers (flags&2) /
+ * warp barriers (flags&4), descending into __device__ callees (they will be
+ * inlined into this flow) */
 static int expr_flow_flags(kfe_program *p, kfe_expr *e, int depth, int flags)
 {
     kfe_expr *kids[KFE_MAX_ARGS + KFE_MAX_VEC + 3];
@@ -2939,6 +3421,7 @@ static int expr_flow_flags(kfe_program *p, kfe_expr *e, int depth, int flags)
                 e->builtin_id == BI_SHFL_UP))
                 return 1;
             if ((flags & 2) && e->builtin_id == BI_BARRIER) return 1;
+            if ((flags & 4) && e->builtin_id == BI_SYNCWARP) return 1;
         } else if (e->callee && e->callee->is_device && e->callee->body &&
                    depth < 8) {
             if (stmt_flow_flags(p, e->callee->body, depth + 1, flags)) return 1;
@@ -3023,6 +3506,7 @@ static int stmt_div_taint(kfe_program *p, kfe_stmt *s, int depth)
            stmt_div_taint(p, s->sinit, depth) ||
            stmt_div_taint(p, s->sbody, depth);
 }
+
 
 static int stmt_has_jump(kfe_stmt *s)
 {
@@ -3167,6 +3651,9 @@ static int pred_stmt(gctx *c, kfe_stmt *s, int ind, int *handled)
         if (stmt_flow_flags(c->prog, s->thenb, 0, 2) ||
             stmt_flow_flags(c->prog, s->elseb, 0, 2))
             DECLINE("barrier in predicated flow");
+        if (stmt_flow_flags(c->prog, s->thenb, 0, 4) ||
+            stmt_flow_flags(c->prog, s->elseb, 0, 4))
+            DECLINE("syncwarp in predicated flow (warp_sync)");
         if (!shfl) {
             /* no exchange inside: guard the whole if (else included) */
             indent(c, ind); gf(c, "if (s%d)\n", ps); indent(c, ind); gf(c, "{\n");
@@ -3176,7 +3663,10 @@ static int pred_stmt(gctx *c, kfe_stmt *s, int ind, int *handled)
             indent(c, ind); gf(c, "}\n");
             return rc;
         }
-        if (ul == UNIF_DIV && !div_shfl_ok()) DECLINE("shuffle in divergent flow");
+        if (ul == UNIF_DIV) {
+            if (!div_shfl_ok()) DECLINE("shuffle in divergent flow");
+            c->div_shfl = 1;
+        }
         /* nested convertible if: combine the predicates */
         {
             kfe_type bt;
@@ -3442,7 +3932,12 @@ static int classify_params(gctx *c)
         if (i < KFE_MAX_SYMS) c->sym_unif[i] = UNIF_WG;   /* uniforms/base 0 */
         if (t.pointer) {
             if (t.as == KFE_AS_LOCAL) DECLINE("__shared__ kernel argument");
-            if (binding >= (int)KMETA_MAX_SSBO) DECLINE("too many buffer args (>8)");
+            if (binding >= (int)KMETA_MAX_SSBO) {
+                char msg[64];
+                snprintf(msg, sizeof msg, "too many buffer args (>%u)",
+                         KMETA_MAX_SSBO);
+                DECLINE(msg);
+            }
             size = 8;
             a->kind = KMETA_ARG_POINTER;
             a->binding = (uint16_t)binding;
@@ -3462,6 +3957,24 @@ static int classify_params(gctx *c)
             a->binding = 0xffff;
             a->elem_base = (uint16_t)elem_kind(t.base, 1);
             m->scalar_count++;
+            /* "// q8b_rows_per_group N <param> [<param>...]": these arguments
+             * are the row counts the launcher sizes the dispatch grid from
+             * (a fused multi-weight kernel lists every row count; the launch
+             * sums one workgroup per rows_per_group rows over all of them) */
+            if (fn->rows_per_group && fn->rows_param[0] && fn->syms[i].name) {
+                const char *rp = fn->rows_param;
+                size_t nl = strlen(fn->syms[i].name);
+                while (*rp) {
+                    const char *sp = strchr(rp, ' ');
+                    size_t tl = sp ? (size_t)(sp - rp) : strlen(rp);
+                    if (tl == nl && strncmp(rp, fn->syms[i].name, nl) == 0) {
+                        a->flags |= KMETA_PARAM_ROWS;
+                        break;
+                    }
+                    if (!sp) break;
+                    rp = sp + 1;
+                }
+            }
         } else {
             DECLINE("vector/struct by-value kernel argument");
         }
@@ -3489,14 +4002,20 @@ static int classify_params(gctx *c)
 
 /* ---- entry point --------------------------------------------------------- */
 char *kudacc_glsl_kernel(kfe_program *prog, kfe_function *kernel,
-                         struct kmeta_kernel *meta, char *err, size_t errsz)
+                         struct kmeta_kernel *meta, char *err, size_t errsz,
+                         unsigned profile)
 {
     gctx c;
     int i;
 
     if (err && errsz) err[0] = '\0';
     if (!kernel || !meta) return NULL;
+    s_fp64 = s_fp64_target;
     memset(&c, 0, sizeof(c));
+    /* These recursion guards are file-scope, so a decline that unwinds through
+     * an early return can leave them elevated and poison every later kernel
+     * in the TU.  They are per-kernel state: start each kernel at zero. */
+    pb_depth = ps_depth = larr_depth = pn_depth = pnull_depth = cs_depth = 0;
     for (i = 0; i < KFE_MAX_SYMS; i++) {
         c.sym_binding[i] = -1; c.sym_shref[i] = -1; c.sym_alias[i] = -1;
         c.sym_pinit[i] = NULL;
@@ -3517,18 +4036,23 @@ char *kudacc_glsl_kernel(kfe_program *prog, kfe_function *kernel,
         uint32_t sh = 0;
         for (i = 0; i < c.nshared; i++) {
             kfe_type et = c.shared_type[i]; et.pointer = 0;
-            sh += (uint32_t)(type_bytes(&et) * c.shared_len[i]);
+            sh += glsl_shared_bytes(&et) * c.shared_len[i];
         }
         if (c.shfl_scratch) sh += (uint32_t)(4 * SHFL_SCRATCH_MAX);
         meta->shared_size = sh;
     }
 
     /* --- prologue --- */
-    gf(&c, "#version 310 es\n");
+    if (profile == KMETA_GLSL_DESK450)      gf(&c, "#version 450\n");
+    else if (profile == KMETA_GLSL_ES320)   gf(&c, "#version 320 es\n");
+    else                                    gf(&c, "#version 310 es\n");
     gf(&c, "#extension GL_KHR_shader_subgroup_shuffle : require\n");
     gf(&c, "#extension GL_KHR_shader_subgroup_shuffle_relative : require\n");
+    gf(&c, "#extension GL_KHR_shader_subgroup_basic : require\n");
     gf(&c, "precision highp float;\n");
     gf(&c, "precision highp int;\n\n");
+    /* GLSL signed % can lower to umod; keep C remainder and evaluate operands once. */
+    gf(&c, "int kfe_srem(int x, int y) { return x - (x / y) * y; }\n\n");
     gf(&c, "layout(local_size_x = %d, local_size_y = %d, local_size_z = %d) in;\n\n",
        c.local_size[0], c.local_size[1], c.local_size[2]);
 
@@ -3598,6 +4122,25 @@ char *kudacc_glsl_kernel(kfe_program *prog, kfe_function *kernel,
     meta->uses_shuffle = (uint16_t)c.uses_shuffle;
 
     if (c.declined) goto fail;
+    /* Success with a non-fatal diagnostic: the 64->32 narrowing is declared
+     * here so it can never pass as a silent width change. */
+    if (err && errsz) {
+        if (c.narrow)
+            snprintf(err, errsz, "%s: narrowed %s%s to 32-bit (no int64/fp64 lowering)",
+                     kernel->name,
+                     (c.narrow & 1) ? "int64" : "",
+                     (c.narrow & 2) ? ((c.narrow & 1) ? "+fp64" : "fp64") : "");
+        if (c.shfl_drop)
+            snprintf(err, errsz, "%s: shuffle %s%s not provable at compile time; "
+                     "plain subgroup shuffle kept (warp_shuffle)",
+                     kernel->name,
+                     (c.shfl_drop & 1) ? "mask" : "",
+                     (c.shfl_drop & 2) ? ((c.shfl_drop & 1) ? "+width" : "width") : "");
+        if (c.div_shfl)
+            snprintf(err, errsz, "%s: shuffle lowered in lane-divergent flow "
+                     "(divergent_shuffle; convergence not guaranteed)",
+                     kernel->name);
+    }
     return c.buf;
 
 fail:
@@ -3613,19 +4156,27 @@ fail:
  * relative to the payload start).  Single pass: kudacc_glsl_kernel rewrites
  * call nodes in place while hoisting, so a kernel must never be emitted
  * twice from the same AST. */
-uint8_t *kudacc_glsl_sidecar(kfe_program *prog, size_t *out_bytes,
-                             char *err, size_t errsz)
+uint8_t *kudacc_glsl_sidecar_ex(kfe_program *prog, size_t *out_bytes,
+                                char *err, size_t errsz,
+                                struct kudacc_decline **declines,
+                                int *ndeclines,
+                                char *notes, size_t notessz,
+                                unsigned profile)
 {
     struct kmeta_kernel *recs = NULL;
     char **texts = NULL;
     size_t *lens = NULL;
     uint8_t *out = NULL;
     size_t payload = 0, total, off;
-    int i, nk = 0, cap;
+    int i, nk = 0, cap, nd = 0;
     char first_err[256];
+    struct kudacc_decline *dl = NULL;
 
     if (err && errsz) err[0] = '\0';
+    if (notes && notessz) notes[0] = '\0';
     if (out_bytes) *out_bytes = 0;
+    if (declines) *declines = NULL;
+    if (ndeclines) *ndeclines = 0;
     if (!prog) return NULL;
     first_err[0] = '\0';
 
@@ -3642,15 +4193,38 @@ uint8_t *kudacc_glsl_sidecar(kfe_program *prog, size_t *out_bytes,
         kfe_function *f = prog->funcs[i];
         char *text;
         if (!f || !f->is_kernel) continue;
-        text = kudacc_glsl_kernel(prog, f, &recs[nk], err, errsz);
+        if (err && errsz) err[0] = '\0';
+        text = kudacc_glsl_kernel(prog, f, &recs[nk], err, errsz, profile);
         if (!text) {
             if (!first_err[0] && err)
                 snprintf(first_err, sizeof first_err, "%s", err);
+            if (declines) {
+                struct kudacc_decline *np = (struct kudacc_decline *)realloc(
+                    dl, (size_t)(nd + 1) * sizeof(*np));
+                if (!np) {
+                    if (err && errsz)
+                        snprintf(err, errsz, "out of memory (declines)");
+                    goto fail;
+                }
+                dl = np;
+                memset(&dl[nd], 0, sizeof dl[nd]);
+                snprintf(dl[nd].name, sizeof dl[nd].name, "%s", f->name);
+                snprintf(dl[nd].reason, sizeof dl[nd].reason, "%s",
+                         err && err[0] ? err : "unsupported");
+                nd++;
+            }
             if (err && errsz) err[0] = '\0';
             continue;   /* out-of-subset kernel: skip unless all decline */
         }
         texts[nk] = text;
         lens[nk] = strlen(text);
+        if (notes && notessz && err && err[0]) {
+            size_t used = strlen(notes);
+            if (used + 2 < notessz)
+                snprintf(notes + used, notessz - used, "%s%s",
+                         used ? "\n" : "", err);
+            err[0] = '\0';
+        }
         payload += (lens[nk] + 1 + 3) & ~(size_t)3;
         nk++;
     }
@@ -3692,12 +4266,36 @@ uint8_t *kudacc_glsl_sidecar(kfe_program *prog, size_t *out_bytes,
     }
     for (i = 0; i < nk; i++) free(texts[i]);
     free(recs); free(texts); free(lens);
+    recs = NULL; texts = NULL; lens = NULL; nk = 0;
+
+    /* Fail-closed producer gate: the sidecar must satisfy the semantic
+     * contract (kmeta_contract.h C01..C15) before any backend sees it. */
+    {
+        struct kmeta_contract_report rep;
+        if (kmeta_contract_check(out, total, &rep) != 0) {
+            char det[256];
+            kmeta_contract_format(&rep, det, sizeof det);
+            if (err && errsz)
+                snprintf(err, errsz, "kmeta contract violation: %s", det);
+            goto fail;
+        }
+    }
     if (out_bytes) *out_bytes = total;
+    if (declines) *declines = dl; else free(dl);
+    if (ndeclines) *ndeclines = nd;
     return out;
 
 fail:
     for (i = 0; i < nk; i++) free(texts[i]);
     free(recs); free(texts); free(lens);
     free(out);
+    free(dl);
     return NULL;
+}
+
+uint8_t *kudacc_glsl_sidecar(kfe_program *prog, size_t *out_bytes,
+                             char *err, size_t errsz)
+{
+    return kudacc_glsl_sidecar_ex(prog, out_bytes, err, errsz, NULL, NULL,
+                                NULL, 0, KMETA_GLSL_ES310);
 }

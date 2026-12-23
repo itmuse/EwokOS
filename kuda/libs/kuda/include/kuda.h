@@ -225,6 +225,7 @@ CUresult kuOccupancyMaxPotentialBlockSizeWithFlags(int *minGridSize, int *blockS
 CUresult kuMemAlloc_v2(CUdeviceptr *dptr, size_t bytesize);
 CUresult kuMemFree_v2(CUdeviceptr dptr);
 CUresult kuMemGetInfo_v2(size_t *free, size_t *total);
+CUresult kuMemGetDeviceAddress_v2(CUdeviceptr ptr, CUdeviceptr *dev_addr);
 CUresult kuMemcpyHtoD_v2(CUdeviceptr dstDevice, const void *srcHost, size_t ByteCount);
 CUresult kuMemcpyDtoH_v2(void *dstHost, CUdeviceptr srcDevice, size_t ByteCount);
 CUresult kuMemcpyDtoD_v2(CUdeviceptr dstDevice, CUdeviceptr srcDevice, size_t ByteCount);
@@ -282,6 +283,7 @@ CUresult kuGetErrorName(CUresult error, const char **pStr);
 #define kuMemAlloc       kuMemAlloc_v2
 #define kuMemFree        kuMemFree_v2
 #define kuMemGetInfo     kuMemGetInfo_v2
+#define kuMemGetDeviceAddress kuMemGetDeviceAddress_v2
 #define kuMemcpyHtoD     kuMemcpyHtoD_v2
 #define kuMemcpyDtoH     kuMemcpyDtoH_v2
 #define kuMemcpyDtoD     kuMemcpyDtoD_v2

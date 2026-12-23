@@ -28,25 +28,76 @@
 #include <time.h>
 #include "pgl_g3d_shader.h"   /* private bridge: pgl_g3d_shader_upload/_daemon_handle */
 #include <pglcompiler.h>      /* pglc_tex_layout_2d / pglc_tex_store_2d (GPU-layout uploads) */
+#include <sys/ipc.h>
+#include <sys/shm.h>
+#include <ewoksys/ipc.h>
+#include <ewoksys/shm.h>
+#include <ewoksys/proc.h>
+#include <unistd.h>
+
+/* x86 keeps the CPU-written staging pages cacheable so staging is not a long
+ * stream of uncached stores; flush each staged span before the GPU reads it
+ * so the device never relies on snooping dirty CPU cache lines. Non-x86 keeps
+ * the device-backed NOCACHE mapping. */
+static void pgl_stage_writeback(const void* p, uint32_t bytes) {
+#if defined(__x86_64__)
+    unsigned long a = ((unsigned long)(uintptr_t)p) & ~63ul;
+    unsigned long e = (((unsigned long)(uintptr_t)p) + (unsigned long)bytes + 63ul) & ~63ul;
+    while (a < e) {
+        __asm__ __volatile__("clflush (%0)" :: "r"((void*)a) : "memory");
+        a += 64ul;
+    }
+    __asm__ __volatile__("mfence" ::: "memory");
+#else
+    (void)p; (void)bytes;
+#endif
+}
+
+static uint32_t _pgl_cached_shm_seq = 0;
+static int pgl_shm_alloc_cached(uint32_t size, int* shm_id, uint32_t** pixels,
+        ewokos_addr_t* phy) {
+    key_t key;
+    int id = -1;
+    void* addr;
+    uint64_t alloc64;
+    if(size == 0 || shm_id == NULL || pixels == NULL)
+        return -1;
+    *shm_id = -1; *pixels = NULL; if(phy) *phy = 0;
+    alloc64 = ((uint64_t)size + 63u) & ~63ULL;
+    if(alloc64 > 0x7fffffffULL)
+        return -1;
+    for(int32_t i = 0; i < 16; i++) {
+        key = (key_t)(0x47324530u + (((uint32_t)getpid() & 0xffffu) << 16) +
+                (_pgl_cached_shm_seq++ & 0xffffu));
+#if defined(__x86_64__)
+        id = shmget(key, (int)alloc64, 0666 | IPC_CREAT | IPC_EXCL);
+#else
+        id = shmget(key, (int)alloc64, 0666 | IPC_CREAT | IPC_EXCL | SHM_NOCACHE);
+#endif
+        if(id > 0) break;
+    }
+    if(id <= 0) return -1;
+    addr = shmat(id, 0, 0);
+    if(addr == (void*)-1) { shmctl(id, IPC_RMID, NULL); return -1; }
+    if((((ewokos_addr_t)addr) & 63u) != 0) {
+        shmdt(addr); shmctl(id, IPC_RMID, NULL); return -1;
+    }
+    *shm_id = id; *pixels = (uint32_t*)addr;
+    if(phy != NULL) {
+        *phy = shm_phy_addr(id, (ewokos_addr_t)addr);
+        if(*phy == 0 || ((*phy) & 63u) != 0) {
+            shmdt(addr); shmctl(id, IPC_RMID, NULL);
+            *pixels = NULL; *shm_id = -1; *phy = 0;
+            return -1;
+        }
+    }
+    return 0;
+}
 #ifdef __ewokos__
 #include <ewoksys/klog.h>     /* slog: sticky-latch forensics into /dev/log */
 #else
 #define slog(...) ((void)0)
 #endif
-
-/* TEMP diagnostic: split the compiled-mesh draw into CPU staging+uniform work
-   vs the synchronous GPU dispatch wait, to locate the flush bottleneck. */
-#include <time.h>
-#include <stdio.h>
-static unsigned long long g_split_cpu_us, g_split_gpu_us;
-static unsigned g_split_n;
-static unsigned long long split_now_us(void)
-{
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (unsigned long long)ts.tv_sec * 1000000ull +
-           (unsigned long long)ts.tv_nsec / 1000ull;
-}
 
 /* PGL_G3D_MAX_VERTS (the one-dispatch vertex cap and staging size) is defined
    in the public pgl_g3d.h so apps can split an over-cap mesh into sub-ranges. */
@@ -387,8 +438,14 @@ static void put_uv(int i, const float* uv)
 static g2d_canvas_t fb_canvas(void)
 {
 	/* shm-backed so the daemon addresses the target by physical base; phy is
-	   pre-filled from the allocation so g2dd skips its resolve syscall */
-	g2d_canvas_t cv = g2d_canvas(_fb_shm, (uint32_t)_w * (uint32_t)_h * 4u,
+	   pre-filled from the allocation. Advertise the SEGMENT CAPACITY, not the
+	   per-frame logical span: the daemon attach cache freezes its pinned byte
+	   count at the first fill of this shm id (the init/probe clear at the
+	   pre-resize size), and an in-capacity resize grows the logical span. A
+	   later draw claiming the larger logical span would be rejected against
+	   the stale frozen value (-1) and latch the GPU off. The capacity is
+	   constant for the segment's life and still >= _w*_h*4. */
+	g2d_canvas_t cv = g2d_canvas(_fb_shm, _fb_cap * 4u,
 	                             (uint32_t)_w, (uint32_t)_h);
 	cv.phy = _fb_phy;
 	return cv;
@@ -401,7 +458,9 @@ static g2d_canvas_t z_canvas(void)
 	   the Z attach and the back end falls back to tile-local Z */
 	if (!_z)
 		return g2d_canvas(0, 0, 0, 0);
-	cv = g2d_canvas(_z_shm, (uint32_t)_w * (uint32_t)_h * 4u,
+	/* capacity, not logical span: same attach-cache frozen-bytes invariant as
+	   fb_canvas (the Z surface shares the fb's allocated footprint) */
+	cv = g2d_canvas(_z_shm, _fb_cap * 4u,
 	                (uint32_t)_w, (uint32_t)_h);
 	cv.phy = _z_phy;
 	return cv;
@@ -657,8 +716,14 @@ void pgl_g3d_flush(void)
 		}
 	}
 
+	pgl_stage_writeback(_pos, _nverts * 12u);
+	if (tex_path)
+		pgl_stage_writeback(_uv, _nverts * 12u);
+	else if (!compiled)
+		pgl_stage_writeback(_col, _nverts * 4u);
 	_nverts = 0;
 	res = g2d_pgl_draw(&req);
+
 	if (res == G2D_OK && rs_active) {
 		/* Upscale the reduced-res scratch.  The scale op runs the shared
 		   single-pass 4-tap bilinear kernel (g2dd gpu_scale_op).  With temporal
@@ -744,10 +809,34 @@ void pgl_g3d_consume_frame_clear(void)
 
 	if (!_enabled || !_first_frame)
 		return;
-	if (_z != NULL) {
-		n = (uint32_t)_w * (uint32_t)_h;
-		for (i = 0; i < n; i++)
-			_z[i] = 0xFFFFFFFFu;   /* 24-bit unorm far, as the geom fill */
+	/* The GPU frame clear is normally performed by the daemon's first-frame
+	   fill on the first geometry draw.  When a CPU fallback primitive is about
+	   to draw first, perform the same clear through the GPU raw-clean service
+	   instead of touching the NOCACHE shm surfaces from the CPU. */
+	if (_fb != NULL && _fb_shm > 0) {
+		uint32_t c = _clear_rgba;
+		uint32_t px = (c & 0xFF000000u) | ((c & 0x000000FFu) << 16) |
+				(c & 0x0000FF00u) | ((c & 0x00FF0000u) >> 16);
+		g2d_canvas_t fb = fb_canvas();
+		g2d_rect_t r = { 0, 0, _w, _h };
+		g2d_clean_req_t req;
+		g2d_clean_req_init(&req, fb, r, px);
+		if (g2d_clean_rect(&req) != G2D_OK) {
+			n = (uint32_t)_w * (uint32_t)_h;
+			for (i = 0; i < n; i++)
+				_fb[i] = px;
+		}
+	}
+	if (_z != NULL && _z_shm > 0) {
+		g2d_canvas_t zc = z_canvas();
+		g2d_rect_t r = { 0, 0, _w, _h };
+		g2d_clean_req_t req;
+		g2d_clean_req_init(&req, zc, r, 0xFFFFFFFFu);
+		if (g2d_clean_rect(&req) != G2D_OK) {
+			n = (uint32_t)_w * (uint32_t)_h;
+			for (i = 0; i < n; i++)
+				_z[i] = 0xFFFFFFFFu;
+		}
 	}
 	_first_frame = 0;
 }
@@ -1276,14 +1365,14 @@ int pgl_g3d_set_instances(const float* data, uint32_t nfloats)
 		   the GPU off - the caller's CPU path stays live). */
 		uint32_t cap = (nfloats + 63u) & ~63u;
 		if (_inst != NULL) {
-			g2d_shm_free(_inst);
+			g2d_shm_free((uint32_t*)_inst);
 			_inst = NULL;
 			_inst_shm = 0;
 			_inst_phy = 0;
 			_inst_cap = 0;
 			_inst_floats = 0;
 		}
-		if (g2d_shm_alloc_phy(cap * 4u, &shm, &px, &phy) != 0 ||
+		if (pgl_shm_alloc_cached(cap * 4u, &shm, &px, &phy) != 0 ||
 		    shm <= 0 || px == NULL)
 			return 0;
 		_inst_shm = shm;
@@ -1292,6 +1381,7 @@ int pgl_g3d_set_instances(const float* data, uint32_t nfloats)
 		_inst_cap = cap;
 	}
 	memcpy(_inst, data, (size_t)nfloats * 4u);
+	pgl_stage_writeback(_inst, nfloats * 4u);
 	_inst_floats = nfloats;
 	return 1;
 }
@@ -1342,6 +1432,25 @@ unsigned long long pgl_g3d_profile_total(int which)
 	return (which >= 0 && which < 3) ? _prof_total[which] : 0;
 }
 
+/* Per-dispatch vertex ceiling of the LIVE back end (its vout capacity).  The
+   shared staging cap PGL_G3D_MAX_VERTS is sized for the largest back end
+   (gfx1151), but a single dispatch larger than the live back end's vout is
+   declined downstream (V3D 20480, Adreno/GA10B 32768).  A compiled draw bigger
+   than this is split into contiguous sub-ranges by draw_mesh_compiled_slot,
+   each re-based to vertex 0 by the staging, so the whole mesh still rides the
+   GPU on every chip instead of latching the CPU fallback. */
+static uint32_t pgl_g3d_dispatch_max_verts(void)
+{
+	switch (pgl_g3d_ensure_version()) {
+	case 1151u: return 131072u;   /* gfx1151 (Strix Halo) */
+	case 690u:                    /* Adreno (8gen3) */
+	case 1088u: return 32768u;    /* GA10B (Orin) */
+	case 42u:                     /* V3D 4.2 (Pi4) */
+	case 71u:                     /* V3D 7.1 (Pi5) */
+	default:    return 20480u;    /* V3D vout / conservative unknown */
+	}
+}
+
 static int draw_mesh_compiled_slot(pgl_g3d_prog prog, pgl_g3d_mesh_slot_t* m,
                                    uint32_t first, uint32_t count,
                                    uint32_t depth_func, uint32_t depth_mask,
@@ -1375,6 +1484,33 @@ static int draw_mesh_compiled_slot(pgl_g3d_prog prog, pgl_g3d_mesh_slot_t* m,
 		count = m->nverts - first;   /* clamp a trailing partial sub-range */
 	if (count > PGL_G3D_MAX_VERTS)
 		return 0;   /* a sub-range larger than the staging: caller must split */
+	/* Split a draw larger than the live back end's per-dispatch vout cap into
+	   contiguous sub-ranges (each re-staged to vertex 0).  Keeps triangle
+	   pairing exact (a multiple of 3) and consumes the frame clear on the first
+	   sub-range; later sub-ranges LOAD the persisted fb+depth, so painter's
+	   order and the multi-draw accumulation contract both hold. */
+	{
+		uint32_t cap = pgl_g3d_dispatch_max_verts();
+		if (cap > PGL_G3D_MAX_VERTS)
+			cap = PGL_G3D_MAX_VERTS;
+		cap -= cap % 3u;
+		if (count > cap) {
+			uint32_t done = 0;
+			while (done < count) {
+				uint32_t n = count - done;
+				if (n > cap)
+					n = cap;
+				n -= n % 3u;
+				if (n == 0)
+					break;
+				if (!draw_mesh_compiled_slot(prog, m, first + done, n,
+				                             depth_func, depth_mask, cull))
+					return 0;
+				done += n;
+			}
+			return 1;
+		}
+	}
 	if (!_pos || !_nrm)
 		return 0;
 
@@ -1403,7 +1539,6 @@ static int draw_mesh_compiled_slot(pgl_g3d_prog prog, pgl_g3d_mesh_slot_t* m,
 	if (!_enabled)
 		return 0;
 
-	unsigned long long _t0 = split_now_us();   /* TEMP: staging start */
 	geom = pgl_g3d_shader_is_geom(prog);
 	/* texcol takes precedence: pgl_g3d_shader.c still reports geom_tex for a
 	   colour-modulated program, so exclude texcol before testing geom_tex to
@@ -1496,7 +1631,16 @@ static int draw_mesh_compiled_slot(pgl_g3d_prog prog, pgl_g3d_mesh_slot_t* m,
 			}
 		}
 	} else {
-		if (m->packed != NULL) {
+		if (m->packed != NULL && m->packed_stride == 6u && !cola) {
+			const float* __restrict sp = m->packed +
+				(size_t)first * 6u;
+			float* __restrict dp = _pos;
+			float* __restrict dn = _nrm;
+			for (v = 0; v < count; v++, sp += 6, dp += 3, dn += 3) {
+				dp[0] = sp[0]; dp[1] = sp[1]; dp[2] = sp[2];
+				dn[0] = sp[3]; dn[1] = sp[4]; dn[2] = sp[5];
+			}
+		} else if (m->packed != NULL) {
 			for (v = 0; v < count; v++) {
 				const float* src = m->packed +
 				                   (size_t)(first + v) * m->packed_stride;
@@ -1690,6 +1834,16 @@ static int draw_mesh_compiled_slot(pgl_g3d_prog prog, pgl_g3d_mesh_slot_t* m,
 			sc[3] = (uint32_t)_scissor_h;
 			pgl_g3d_shader_patch_uniform(prog, _unif, PGL_G3D_MAX_UNIF,
 			                             "uScissor", sc, 4u);
+			/* gfx1151 tile kernel dispatches one workgroup per 32x32
+			 * tile: tell the back end to launch only the tiles covered
+			 * by this scissor instead of the whole framebuffer. */
+			if (pgl_g3d_shader_geom_tpw(prog) == 32u &&
+			    _scissor_w > 0 && _scissor_h > 0) {
+				win_x = _scissor_x;
+				win_y = _scissor_y;
+				win_w = _scissor_w;
+				win_h = _scissor_h;
+			}
 		}
 		/* QCOM8GEN3 pixel-owned raster kernels launch one workgroup per 16x16
 		   screen tile: a small fireworks burst covering a few hundred pixels
@@ -1899,25 +2053,19 @@ static int draw_mesh_compiled_slot(pgl_g3d_prog prog, pgl_g3d_mesh_slot_t* m,
 		}
 	}
 
-	prof_t1 = prof_now();
-	unsigned long long _t1 = split_now_us();   /* TEMP: dispatch start */
-	res = g2d_pgl_draw(&req);
-	{
-		unsigned long long _t2 = split_now_us();
-		g_split_cpu_us += _t1 - _t0;
-		g_split_gpu_us += _t2 - _t1;
-		if (++g_split_n >= 60) {
-			FILE* fp = fopen("/home/root/g3d_split.txt", "a");
-			if (fp) {
-				fprintf(fp, "cpu=%.2fms gpu=%.2fms n=%u\n",
-				        (double)g_split_cpu_us / g_split_n / 1000.0,
-				        (double)g_split_gpu_us / g_split_n / 1000.0,
-				        g_split_n);
-				fclose(fp);
-			}
-			g_split_cpu_us = g_split_gpu_us = 0; g_split_n = 0;
-		}
+	if (geom_inst) {
+		pgl_stage_writeback(_pos, count * 16u);
+		pgl_stage_writeback(_nrm, count * 12u);
+	} else if (geom_texcol) {
+		pgl_stage_writeback(_pos, count * 40u);
+	} else if (geom_tex) {
+		pgl_stage_writeback(_pos, count * 24u);
+	} else {
+		pgl_stage_writeback(_pos, count * 12u);
+		pgl_stage_writeback(_nrm, count * (cola ? 16u : 12u));
 	}
+	prof_t1 = prof_now();
+	res = g2d_pgl_draw(&req);
 	if (prof_t0) {
 		_prof_total[0] += prof_t1 - prof_t0;
 		_prof_total[1] += prof_now() - prof_t1;
@@ -1931,6 +2079,7 @@ static int draw_mesh_compiled_slot(pgl_g3d_prog prog, pgl_g3d_mesh_slot_t* m,
 		   the GPU off: never replay.  Mirrors flush()'s handling. */
 		slog("PGLG3D: mesh draw FAIL prog=%d res=%d count=%u ff=%d win=%d,%d,%d,%d\n",
 		     prog, res, count, (int)_first_frame, win_x, win_y, win_w, win_h);
+
 		if (res == G2D_ERR_NOT_SUPPORTED)
 			pgl_g3d_shader_mark_declined(prog);
 		else
@@ -2322,7 +2471,7 @@ static void free_all(void)
 	if (_uv)  { g2d_shm_free((uint32_t*)_uv);  _uv = NULL; }
 	if (_nrm) { g2d_shm_free((uint32_t*)_nrm); _nrm = NULL; }
 	if (_unif) { g2d_shm_free(_unif); _unif = NULL; }
-	if (_inst) { g2d_shm_free(_inst); _inst = NULL; }
+	if (_inst) { g2d_shm_free((uint32_t*)_inst); _inst = NULL; }
 	_inst_shm = 0;
 	_inst_phy = 0;
 	_inst_floats = 0;
@@ -2544,13 +2693,21 @@ int pgl_g3d_init(int w, int h)
 	_first_frame = 1;
 	_clear_rgba = 0xFF000000u;
 	_clear_z = 1.0f;
+	/* Seed the fresh colour target: per-frame clears run CPU-side in pgl_Clear
+	   and the back end no longer re-clears colour on the GPU, so the very first
+	   frame cannot rely on uninitialised shm contents. */
+	{
+		uint32_t n = (uint32_t)w * (uint32_t)h, i;
+		for(i = 0; i < n; i++)
+			_fb[i] = _clear_rgba;
+	}
 
-	if (g2d_shm_alloc_phy(PGL_G3D_POS_BYTES, &pos_shm, &pos_px, &pos_phy) != 0
+	if (pgl_shm_alloc_cached(PGL_G3D_POS_BYTES, &pos_shm, &pos_px, &pos_phy) != 0
 	    || pos_shm <= 0 || pos_px == NULL) {
 		free_all();
 		return 0;
 	}
-	if (g2d_shm_alloc_phy(PGL_G3D_COL_BYTES, &col_shm, &col_px, &col_phy) != 0
+	if (pgl_shm_alloc_cached(PGL_G3D_COL_BYTES, &col_shm, &col_px, &col_phy) != 0
 	    || col_shm <= 0 || col_px == NULL) {
 		g2d_shm_free(pos_px);
 		free_all();
@@ -2559,7 +2716,7 @@ int pgl_g3d_init(int w, int h)
 	/* Phase D uv staging: allocated unconditionally so a TEX_MOD batch never
 	   allocates on the hot path.  A failure here does NOT latch the GPU off;
 	   the colour path stays fully usable and TEX_MOD declines to CPU. */
-	if (g2d_shm_alloc_phy(PGL_G3D_UV_BYTES, &uv_shm, &uv_px, &uv_phy) != 0
+	if (pgl_shm_alloc_cached(PGL_G3D_UV_BYTES, &uv_shm, &uv_px, &uv_phy) != 0
 	    || uv_shm <= 0 || uv_px == NULL) {
 		uv_px = NULL;
 		uv_shm = 0;
@@ -2569,7 +2726,7 @@ int pgl_g3d_init(int w, int h)
 	   2-attribute mesh draw never allocates on the hot path.  A failure here
 	   does NOT latch the GPU off; the fixed-function and full-screen-quad
 	   compiled paths stay usable and only the mesh path declines. */
-	if (g2d_shm_alloc_phy(PGL_G3D_NRM_BYTES, &nrm_shm, &nrm_px, &nrm_phy) != 0
+	if (pgl_shm_alloc_cached(PGL_G3D_NRM_BYTES, &nrm_shm, &nrm_px, &nrm_phy) != 0
 	    || nrm_shm <= 0 || nrm_px == NULL) {
 		nrm_px = NULL;
 		nrm_shm = 0;
@@ -2585,7 +2742,7 @@ int pgl_g3d_init(int w, int h)
 	   expand the compiled program's QUNIFORM stream.  Allocated non-phy (the
 	   GPU never reads it directly); a failure does NOT latch the GPU off - the
 	   fixed-function path stays live and the compiled path simply declines. */
-	if (g2d_shm_alloc(PGL_G3D_UNIF_BYTES, &unif_shm, &unif_px) != 0
+	if (pgl_shm_alloc_cached(PGL_G3D_UNIF_BYTES, &unif_shm, &unif_px, NULL) != 0
 	    || unif_shm <= 0 || unif_px == NULL) {
 		unif_shm = 0;
 		unif_px = NULL;

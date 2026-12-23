@@ -16,6 +16,12 @@
 
 #include <stdlib.h>
 #include <string.h>
+#if defined(__x86_64__)
+#include <sys/ipc.h>
+#include <sys/shm.h>
+#include <ewoksys/ipc.h>
+#include <unistd.h>
+#endif
 
 #include <g2dclient/g2dclient.h>
 #include <pglcompiler.h>
@@ -215,25 +221,87 @@ int32_t vk_program_free(int32_t prog_handle)
  * vk_kernel_dispatch - these canvases are allocated with g2d_shm_alloc (phy
  * left 0) rather than g2d_shm_alloc_phy. */
 
-static vk_stage_t _fb, _z, _attr, _unif;
-static vk_stage_t _tex[VKCLIENT_MAX_TEX];
+static vk_stage_t _fb, _z, _attr, _attr2, _unif;
+#if defined(__x86_64__)
+/* x86 keeps CPU-written staging pages cacheable and flushes them before the
+ * GPU reads them, avoiding long streams of uncached stores (and the extra
+ * host-buffer copy the non-x86 NOCACHE path needs). */
+static void vk_stage_writeback(const void *p, uint32_t bytes)
+{
+    unsigned long a = ((unsigned long)(uintptr_t)p) & ~63ul;
+    unsigned long e = (((unsigned long)(uintptr_t)p) + (unsigned long)bytes + 63ul) & ~63ul;
+    while (a < e) {
+        __asm__ __volatile__("clflush (%0)" :: "r"((void *)a) : "memory");
+        a += 64ul;
+    }
+    __asm__ __volatile__("mfence" ::: "memory");
+}
+static uint32_t _vk_cached_shm_seq;
+static int vk_shm_alloc_cached(uint32_t size, int *shm_id, uint32_t **pixels)
+{
+    key_t key;
+    int id = -1;
+    void *addr;
+    uint64_t alloc64;
+    if (size == 0 || shm_id == NULL || pixels == NULL)
+        return -1;
+    *shm_id = -1; *pixels = NULL;
+    alloc64 = ((uint64_t)size + 63u) & ~63ULL;
+    if (alloc64 > 0x7fffffffULL)
+        return -1;
+    for (int32_t i = 0; i < 16; i++) {
+        key = (key_t)(0x47325630u + (((uint32_t)getpid() & 0xffffu) << 16) +
+                      (_vk_cached_shm_seq++ & 0xffffu));
+        id = shmget(key, (int)alloc64, 0666 | IPC_CREAT | IPC_EXCL);
+        if (id > 0) break;
+    }
+    if (id <= 0) return -1;
+    addr = shmat(id, 0, 0);
+    if (addr == (void *)-1) { shmctl(id, IPC_RMID, NULL); return -1; }
+    if ((((ewokos_addr_t)addr) & 63u) != 0) {
+        shmdt(addr); shmctl(id, IPC_RMID, NULL); return -1;
+    }
+    *shm_id = id; *pixels = (uint32_t *)addr;
+    return 0;
+}
+#else
+/* Non-x86 keeps the device-backed NOCACHE canvas and gathers into a cacheable
+ * host buffer first; scalar writes straight into uncached shm are costly. */
+static uint8_t *_attr_host;
+static uint32_t _attr_host_cap;
+static uint8_t *_attr2_host;
+static uint32_t _attr2_host_cap;
+#endif
 
-/* Per-slot key describing what is currently tiled into _tex[i].px.  A sampled
- * image whose host pointer, size, filter and content version all still match
- * this key is byte-for-byte what was tiled on the previous draw, so the TMU
- * conversion (pglc_tex_store_2d) is skipped.  The version comes from the image's
- * vk_device_memory content_version, bumped on every host-side pixel write, so a
- * texture that changes re-tiles while a static one is converted exactly once. */
+/* Per-slot key describing what is currently tiled into a cache canvas.  A
+ * sampled image whose host pointer, size, filter and content version all still
+ * match this key is byte-for-byte what was tiled on the previous draw, so the
+ * TMU conversion (pglc_tex_store_2d) is skipped.  The version comes from the
+ * image's vk_device_memory content_version, bumped on every host-side pixel
+ * write, so a texture that changes re-tiles while a static one is converted
+ * exactly once.  The cache is keyed by texture identity rather than binding
+ * slot: a frame alternating scene and HUD textures uses the same unit numbers,
+ * and a single slot per unit would retile the large HUD atlas every draw. */
 typedef struct {
     const void *host;
     uint32_t    w;
     uint32_t    h;
     int         linear;
+    int         swizzle;
     uint32_t    version;
     int         valid;
 } vk_tex_key_t;
 
-static vk_tex_key_t _tex_key[VKCLIENT_MAX_TEX];
+#define VKCLIENT_TEX_CACHE 8u
+
+typedef struct {
+    vk_stage_t   stage;
+    vk_tex_key_t key;
+    uint32_t     last_use;
+} vk_tex_slot_t;
+
+static vk_tex_slot_t _tex_cache[VKCLIENT_TEX_CACHE];
+static uint32_t _tex_clock;
 
 /* Ensure `s` holds at least `need` bytes, growing with headroom so a render
  * target that resizes by a few pixels does not realloc every frame.  Returns 1
@@ -266,6 +334,38 @@ static int ensure_stage(vk_stage_t *s, uint32_t need)
     return 1;
 }
 
+static int ensure_stage_cached(vk_stage_t *s, uint32_t need)
+{
+    uint32_t alloc;
+
+    if (need == 0u)
+        return 0;
+    if (s->px != NULL && s->cap >= need)
+        return 1;
+    if (s->px != NULL) {
+        g2d_shm_free(s->px);
+        s->px = NULL;
+        s->shm = 0;
+        s->cap = 0;
+    }
+    alloc = need + need / 2u;
+    alloc = (alloc + 63u) & ~63u;
+#if defined(__x86_64__)
+    if (vk_shm_alloc_cached(alloc, &s->shm, &s->px) != 0 ||
+        s->shm <= 0 || s->px == NULL) {
+#else
+    if (g2d_shm_alloc(alloc, &s->shm, &s->px) != 0 ||
+        s->shm <= 0 || s->px == NULL) {
+#endif
+        s->px = NULL;
+        s->shm = 0;
+        s->cap = 0;
+        return 0;
+    }
+    s->cap = alloc;
+    return 1;
+}
+
 /* Abandon the whole persistent staging cache after a terminal result: a timed-out
  * / faulted job may still own its GPU-visible buffers, so leak them (freed at
  * process exit) and reset the cache so the next draw allocates fresh segments.
@@ -277,12 +377,17 @@ static void gfx_abandon_staging(void)
     _fb.px = NULL;   _fb.shm = 0;   _fb.cap = 0;
     _z.px = NULL;    _z.shm = 0;    _z.cap = 0;
     _attr.px = NULL; _attr.shm = 0; _attr.cap = 0;
+    _attr2.px = NULL; _attr2.shm = 0; _attr2.cap = 0;
+#if !defined(__x86_64__)
+    _attr_host = NULL; _attr_host_cap = 0;
+    _attr2_host = NULL; _attr2_host_cap = 0;
+#endif
     _unif.px = NULL; _unif.shm = 0; _unif.cap = 0;
-    for (i = 0; i < VKCLIENT_MAX_TEX; i++) {
-        _tex[i].px = NULL;
-        _tex[i].shm = 0;
-        _tex[i].cap = 0;
-        _tex_key[i].valid = 0;   /* tiling discarded with the canvas */
+    for (i = 0; i < VKCLIENT_TEX_CACHE; i++) {
+        _tex_cache[i].stage.px = NULL;
+        _tex_cache[i].stage.shm = 0;
+        _tex_cache[i].stage.cap = 0;
+        _tex_cache[i].key.valid = 0;   /* tiling discarded with the canvas */
     }
 }
 
@@ -346,21 +451,65 @@ void *vk_gfx_attr_stage(uint32_t nverts, uint32_t attr_stride)
         attr_stride > UINT32_MAX / (nverts * 4u))
         return NULL;
     bytes = nverts * attr_stride * 4u;
-    if (!ensure_stage(&_attr, bytes))
+#if defined(__x86_64__)
+    if (!ensure_stage_cached(&_attr, bytes))
         return NULL;
     return _attr.px;
+#else
+    if (!ensure_stage(&_attr, bytes))
+        return NULL;
+    if (_attr_host_cap < bytes) {
+        uint8_t *nh = (uint8_t *)realloc(_attr_host, bytes + bytes / 2u);
+        if (nh == NULL)
+            return NULL;
+        _attr_host = nh;
+        _attr_host_cap = bytes + bytes / 2u;
+    }
+    return _attr_host;
+#endif
+}
+
+void *vk_gfx_attr2_stage(uint32_t nverts, uint32_t attr_stride)
+{
+    uint32_t bytes;
+
+    if (nverts == 0 || nverts > G2D_PGL_MAX_VERTS || attr_stride == 0 ||
+        attr_stride > UINT32_MAX / (nverts * 4u))
+        return NULL;
+    bytes = nverts * attr_stride * 4u;
+#if defined(__x86_64__)
+    if (!ensure_stage_cached(&_attr2, bytes))
+        return NULL;
+    return _attr2.px;
+#else
+    if (!ensure_stage(&_attr2, bytes))
+        return NULL;
+    if (_attr2_host_cap < bytes) {
+        uint8_t *nh = (uint8_t *)realloc(_attr2_host, bytes + bytes / 2u);
+        if (nh == NULL)
+            return NULL;
+        _attr2_host = nh;
+        _attr2_host_cap = bytes + bytes / 2u;
+    }
+    return _attr2_host;
+#endif
 }
 
 int32_t vk_gfx_draw(int32_t prog_handle,
                     void *fb_host, uint32_t fb_w, uint32_t fb_h, uint32_t fb_stride,
                     int fb_shm,
                     const void *attr_host, uint32_t nverts, uint32_t attr_stride,
+                    const void *attr2_host, uint32_t attr2_stride,
                     const uint32_t *unif, uint32_t num_unif,
                     int first_frame, uint32_t clear_rgba, float clear_z,
-                    const vk_gfx_tex *tex, uint32_t ntex)
+                    const vk_gfx_tex *tex, uint32_t ntex, int tex_swizzle,
+                    int32_t dispatch_x, int32_t dispatch_y,
+                    int32_t dispatch_w, int32_t dispatch_h)
 {
+    int _tex_slot_of[VKCLIENT_MAX_TEX];
+
     g2d_pgl_req_t req;
-    uint32_t host_pitch, gpu_w, gpu_pitch, fb_bytes, attr_bytes, unif_bytes;
+    uint32_t host_pitch, gpu_w, gpu_pitch, fb_bytes, attr_bytes, attr2_bytes, unif_bytes;
     uint32_t i, ntex_bound;
     int32_t  rc;
     int direct_fb;
@@ -368,6 +517,8 @@ int32_t vk_gfx_draw(int32_t prog_handle,
     if (prog_handle < 0 || fb_host == NULL || fb_w == 0 || fb_h == 0)
         return G2D_ERR_FAILED;
     if (attr_host == NULL || attr_stride == 0)
+        return G2D_ERR_FAILED;
+    if ((attr2_host == NULL) != (attr2_stride == 0))
         return G2D_ERR_FAILED;
     if (nverts == 0 || (nverts % 3u) != 0 || nverts > G2D_PGL_MAX_VERTS)
         return G2D_ERR_FAILED;
@@ -381,17 +532,18 @@ int32_t vk_gfx_draw(int32_t prog_handle,
     gpu_pitch  = gpu_w * 4u;
     fb_bytes   = gpu_pitch * fb_h;       /* tightly packed, possibly padded rows */
     attr_bytes = nverts * attr_stride * 4u;
+    attr2_bytes = attr2_host ? nverts * attr2_stride * 4u : 0u;
     unif_bytes = num_unif * 4u;
     direct_fb = (fb_shm > 0 && host_pitch == gpu_pitch);
-
     /* A shared swapchain image with a GPU-compatible pitch is itself the GPU
      * destination.  Other images retain staging and host readback. */
     if ((!direct_fb && !ensure_stage(&_fb, fb_bytes)) ||
         !ensure_stage(&_z,  fb_bytes) ||
-        !ensure_stage(&_attr, attr_bytes))
+        !ensure_stage_cached(&_attr, attr_bytes) ||
+        (attr2_bytes != 0u && !ensure_stage_cached(&_attr2, attr2_bytes)))
         return G2D_ERR_FAILED;
     if (num_unif > 0u && unif != NULL) {
-        if (!ensure_stage(&_unif, unif_bytes))
+        if (!ensure_stage_cached(&_unif, unif_bytes))
             return G2D_ERR_FAILED;
     }
 
@@ -404,8 +556,22 @@ int32_t vk_gfx_draw(int32_t prog_handle,
                       fb_w * 4u, fb_h);
     if (attr_host != _attr.px)
         memcpy(_attr.px, attr_host, attr_bytes);
-    if (num_unif > 0u && unif != NULL)
+#if defined(__x86_64__)
+    vk_stage_writeback(_attr.px, attr_bytes);
+#endif
+    if (attr2_bytes != 0u) {
+        if (attr2_host != _attr2.px)
+            memcpy(_attr2.px, attr2_host, attr2_bytes);
+#if defined(__x86_64__)
+        vk_stage_writeback(_attr2.px, attr2_bytes);
+#endif
+    }
+    if (num_unif > 0u && unif != NULL) {
         memcpy(_unif.px, unif, unif_bytes);
+#if defined(__x86_64__)
+        vk_stage_writeback(_unif.px, unif_bytes);
+#endif
+    }
 
     /* Tile each bound combined-image-sampler into its persistent canvas.  V3D's
      * TMU cannot sample linear raster memory (pglc_tex_sampler_reads_raster() ==
@@ -418,31 +584,72 @@ int32_t vk_gfx_draw(int32_t prog_handle,
         for (i = 0; i < ntex && i < VKCLIENT_MAX_TEX; i++) {
             struct pglc_tex_layout layout;
             uint32_t *prev_px;
+            uint32_t j, pick = 0;
+            vk_tex_slot_t *slot = NULL;
             if (tex[i].host == NULL || tex[i].w == 0 || tex[i].h == 0)
                 break;   /* an unbound slot ends the contiguous binding run */
             if (!pglc_tex_layout_2d(tex[i].w, tex[i].h, 4u, &layout) ||
                 layout.size == 0)
                 return G2D_ERR_FAILED;
-            prev_px = _tex[i].px;
-            if (!ensure_stage(&_tex[i], layout.size))
-                return G2D_ERR_FAILED;
-            if (_tex[i].px != prev_px)      /* a grow realloc discards tiling */
-                _tex_key[i].valid = 0;
-            if (!(_tex_key[i].valid &&
-                  _tex_key[i].host == tex[i].host &&
-                  _tex_key[i].w == tex[i].w &&
-                  _tex_key[i].h == tex[i].h &&
-                  _tex_key[i].linear == tex[i].linear &&
-                  _tex_key[i].version == tex[i].version)) {
-                pglc_tex_store_2d(_tex[i].px, tex[i].host, tex[i].w * 4u,
-                                  tex[i].w, tex[i].h, 4u, &layout);
-                _tex_key[i].host = tex[i].host;
-                _tex_key[i].w = tex[i].w;
-                _tex_key[i].h = tex[i].h;
-                _tex_key[i].linear = tex[i].linear;
-                _tex_key[i].version = tex[i].version;
-                _tex_key[i].valid = 1;
+            for (j = 0; j < VKCLIENT_TEX_CACHE; j++) {
+                vk_tex_slot_t *c = &_tex_cache[j];
+                if (c->key.valid &&
+                    c->key.host == tex[i].host &&
+                    c->key.w == tex[i].w &&
+                    c->key.h == tex[i].h &&
+                    c->key.linear == tex[i].linear &&
+                    c->key.swizzle == tex_swizzle &&
+                    c->key.version == tex[i].version) {
+                    slot = c;
+                    break;
+                }
             }
+            if (slot == NULL) {
+                /* Prefer an empty slot, otherwise evict the least recently used. */
+                pick = 0;
+                for (j = 0; j < VKCLIENT_TEX_CACHE; j++) {
+                    vk_tex_slot_t *c = &_tex_cache[j];
+                    if (!c->key.valid) {
+                        pick = j;
+                        break;
+                    }
+                    if (c->last_use < _tex_cache[pick].last_use)
+                        pick = j;
+                }
+                slot = &_tex_cache[pick];
+                prev_px = slot->stage.px;
+                if (!ensure_stage(&slot->stage, layout.size))
+                    return G2D_ERR_FAILED;
+                if (slot->stage.px != prev_px)      /* a grow realloc discards tiling */
+                    slot->key.valid = 0;
+                if (tex_swizzle) {
+                    size_t npix = (size_t)tex[i].w * (size_t)tex[i].h;
+                    uint32_t *tmp = (uint32_t *)malloc(npix * 4u);
+                    if (!tmp)
+                        return G2D_ERR_FAILED;
+                    const uint32_t *sp = (const uint32_t *)tex[i].host;
+                    for (size_t k = 0; k < npix; k++) {
+                        uint32_t p = sp[k];
+                        tmp[k] = (p & 0xff00ff00u) | ((p & 0xffu) << 16) |
+                                 ((p >> 16) & 0xffu);
+                    }
+                    pglc_tex_store_2d(slot->stage.px, tmp, tex[i].w * 4u,
+                                      tex[i].w, tex[i].h, 4u, &layout);
+                    free(tmp);
+                } else {
+                    pglc_tex_store_2d(slot->stage.px, tex[i].host, tex[i].w * 4u,
+                                      tex[i].w, tex[i].h, 4u, &layout);
+                }
+                slot->key.host = tex[i].host;
+                slot->key.w = tex[i].w;
+                slot->key.h = tex[i].h;
+                slot->key.linear = tex[i].linear;
+                slot->key.swizzle = tex_swizzle;
+                slot->key.version = tex[i].version;
+                slot->key.valid = 1;
+            }
+            slot->last_use = ++_tex_clock;
+            _tex_slot_of[i] = (int)(slot - _tex_cache);
             ntex_bound = i + 1;
         }
     }
@@ -474,7 +681,9 @@ int32_t vk_gfx_draw(int32_t prog_handle,
          * rasterizer.  The capacity is constant for the life of the staging
          * shm, keeps size >= w*h*4, and matches what the cache actually pins. */
         g2d_canvas_t pos  = g2d_canvas(_attr.shm, _attr.cap, nverts, attr_stride);
-        g2d_canvas_t col  = g2d_canvas(0, 0, 0, 0);
+        g2d_canvas_t col  = (attr2_bytes != 0u)
+            ? g2d_canvas(_attr2.shm, _attr2.cap, nverts, attr2_stride)
+            : g2d_canvas(0, 0, 0, 0);
         g2d_canvas_t zc   = g2d_canvas(_z.shm,    _z.cap, gpu_w, fb_h);
 
         g2d_pgl_draw_req_init(&req, dst, pos, col,
@@ -484,6 +693,14 @@ int32_t vk_gfx_draw(int32_t prog_handle,
                               G2D_PGL_DEPTH_NONE, 0u, G2D_PGL_CULL_NONE,
                               zc, gpu_pitch, (uint8_t)(first_frame ? 1 : 0),
                               clear_rgba, clear_z);
+        if (first_frame)
+            req.ext.color_mask |= G2D_PGL_EXT_MASK_FILL_FB;
+        if (dispatch_w > 0 && dispatch_h > 0) {
+            req.ext.dispatch_x = dispatch_x;
+            req.ext.dispatch_y = dispatch_y;
+            req.ext.dispatch_w = dispatch_w;
+            req.ext.dispatch_h = dispatch_h;
+        }
         g2d_pgl_draw_req_set_shader(&req, prog_handle,
                                     (num_unif > 0u) ? _unif.shm : 0,
                                     num_unif);
@@ -496,11 +713,12 @@ int32_t vk_gfx_draw(int32_t prog_handle,
 
         for (i = 0; i < ntex_bound; i++) {
             struct pglc_tex_layout layout;
+            vk_tex_slot_t *slot = &_tex_cache[_tex_slot_of[i]];
             /* recompute the layout for the canvas geometry (cheap, no re-alloc);
-             * ensure_stage above already sized _tex[i] to layout.size. */
+             * staging above already sized the cached canvas to layout.size. */
             if (!pglc_tex_layout_2d(tex[i].w, tex[i].h, 4u, &layout))
                 continue;
-            req.ctex[i] = g2d_canvas(_tex[i].shm, layout.size,
+            req.ctex[i] = g2d_canvas(slot->stage.shm, layout.size,
                                      tex[i].w, tex[i].h);
             req.ctex_w[i]      = tex[i].w;
             req.ctex_h[i]      = tex[i].h;

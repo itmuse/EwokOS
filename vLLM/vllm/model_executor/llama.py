@@ -1,7 +1,12 @@
-"""Dense Llama-family model runner on the torch subset.
+"""Dense model runner on the torch subset.
 
-Architectures: llama / mistral / qwen2 / qwen3 (the dense variants the
-projects/llm architecture table covers; gemma/phi3/hybrid stay llm-only).
+Architectures: llama / mistral / qwen2 / qwen3 / gemma / gemma2 / phi3
+(the dense variants the projects/llm architecture table covers;
+hybrid/MoE archs stay llm-only).  Trait switches on ModelConfig keep the
+llama/qwen path unchanged: gemma adds embd*sqrt(E), GeGLU and a final
+logit softcap; gemma2 adds post-attn/post-FFN norms, an attention logit
+softcap and the query_pre_attn_scalar scale; phi3's fused projections
+are split at load, so the forward here never sees them.
 
 Continuous batching lives here: all GEMMs (qkv/o projections, MLP,
 lm_head) run over the concatenated token rows of every scheduled
@@ -29,7 +34,9 @@ class LlamaModel:
         self.cos, self.sin = rope_tables(cfg.ctx_len, cfg.head_dim,
                                          cfg.rope_theta, device)
         self.group = cfg.n_head // cfg.n_head_kv
-        self.scale = cfg.head_dim ** -0.5
+        self.scale = cfg.attn_scale or cfg.head_dim ** -0.5
+        # gemma GeGLU uses the tanh-approx GELU (matches the KUDA kernel)
+        self.act = F.gelu if cfg.mlp_act == "gelu" else F.silu
         # causal-mask arange row, sliced per attention call
         self.mask_base = torch.arange(float(cfg.ctx_len),
                                       device=device).reshape(1, cfg.ctx_len)
@@ -76,6 +83,8 @@ class LlamaModel:
         T = len(all_ids)
 
         h = gather_rows(self.w["embed_tokens.weight"], all_ids)   # [T, E]
+        if c.embd_scale != 1.0:
+            h = h * c.embd_scale          # gemma: embd * sqrt(E)
 
         for l in range(c.n_layers):
             pre = "layers.%d." % l
@@ -121,23 +130,35 @@ class LlamaModel:
                 vc = vc[:seq_len]
                 if t == 1 and not e.is_prefill:
                     outs.append(attend_decode(qe, kc, vc, KVH, self.group,
-                                              self.scale))
+                                              self.scale, c.attn_softcap))
                 else:
                     outs.append(attend_prefill(qe, kc, vc, e.positions, KVH,
                                                self.group, self.scale,
-                                               self.mask_base))
+                                               self.mask_base,
+                                               c.attn_softcap))
             attn = torch.cat(outs, 0) if len(outs) > 1 else outs[0]
-            h = h + self._linear(attn, pre + "self_attn.o_proj.weight")
+            o = self._linear(attn, pre + "self_attn.o_proj.weight")
+            if c.post_norms:
+                # gemma2: norm the branch output before the residual add
+                o = self._rms(o, pre + "post_attn_norm.weight")
+            h = h + o
 
             x = self._rms(h, pre + "post_attention_layernorm.weight")
             gate = self._linear(x, pre + "mlp.gate_proj.weight")
             up = self._linear(x, pre + "mlp.up_proj.weight")
-            h = h + self._linear(F.silu(gate) * up,
-                                 pre + "mlp.down_proj.weight")
+            dn = self._linear(self.act(gate) * up,
+                              pre + "mlp.down_proj.weight")
+            if c.post_norms:
+                dn = self._rms(dn, pre + "post_ffn_norm.weight")
+            h = h + dn
 
         h = self._rms(h, "norm.weight")
         # only each sequence's last token row feeds lm_head
         lasts = [h.select(0, end - 1).reshape(1, E)
                  for (_, end) in ranges]
         last = torch.cat(lasts, 0) if len(lasts) > 1 else lasts[0]
-        return self._linear(last, "lm_head.weight")
+        logits = self._linear(last, "lm_head.weight")
+        if c.final_softcap > 0:
+            cap = c.final_softcap
+            logits = torch.tanh(logits * (1.0 / cap)) * cap
+        return logits

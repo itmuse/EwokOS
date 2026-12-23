@@ -428,6 +428,9 @@ static int build_pos(uint32_t w, uint32_t h)
         }
     }
     pos_nverts = n;
+    /* release the mapping so the runtime can key the buffer on content_version */
+    vkUnmapMemory(T.device, T.pos.mem);
+    T.pos.map = NULL;
     return 0;
 }
 

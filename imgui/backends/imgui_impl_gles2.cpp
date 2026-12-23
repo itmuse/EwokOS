@@ -202,6 +202,84 @@ static void ImGui_ImplGLES2_SetupRenderState(ImDrawData* draw_data, int fb_width
     GL_CALL(glVertexAttribPointer(bd->AttribLocationVtxColor, 4, GL_UNSIGNED_BYTE, GL_TRUE,  sizeof(ImDrawVert), (GLvoid*)IM_OFFSETOF(ImDrawVert, col)));
 }
 
+// Adjacent-command merge helpers: consecutive ImGui commands sharing one
+// texture and a compatible scissor box become one glDrawElements dispatch.
+// When the outer box contains the inner box, the inner command's scissor is
+// dropped only if every vertex it draws lies inside that inner box, so the
+// merged draw cannot change a pixel.
+static inline bool gles2_sc_rect_equal(const int a[4], const int b[4])
+{
+    return a[0] == b[0] && a[1] == b[1] && a[2] == b[2] && a[3] == b[3];
+}
+
+static inline bool gles2_sc_rect_contains(const int a[4], const int b[4])
+{
+    return b[0] >= a[0] && b[1] >= a[1] &&
+           b[0] + b[2] <= a[0] + a[2] &&
+           b[1] + b[3] <= a[1] + a[3];
+}
+
+static bool gles2_verts_within_scissor(const ImDrawList* dl,
+        const ImDrawCmd* cmd, ImVec2 clip_off, ImVec2 clip_scale,
+        int fb_height, const int sc[4])
+{
+    if (cmd->VtxOffset != 0) return false;
+    const ImDrawIdx* idx = dl->IdxBuffer.Data + cmd->IdxOffset;
+    const ImDrawVert* vtx = dl->VtxBuffer.Data;
+    const int vtx_count = dl->VtxBuffer.Size;
+    const float x0 = (float)sc[0];
+    const float x1 = (float)(sc[0] + sc[2]);
+    const float y0 = (float)(fb_height - (sc[1] + sc[3]));
+    const float y1 = (float)(fb_height - sc[1]);
+    for (unsigned int i = 0; i < cmd->ElemCount; i++) {
+        const unsigned int vi = (unsigned int)idx[i];
+        if (vi >= (unsigned int)vtx_count) return false;
+        const float px = (vtx[vi].pos.x - clip_off.x) * clip_scale.x;
+        const float py = (vtx[vi].pos.y - clip_off.y) * clip_scale.y;
+        if (px < x0 || px > x1 || py < y0 || py > y1) return false;
+    }
+    return true;
+}
+
+// Tighten a scissor box to the draw's vertex bounding box (intersected with
+// the existing scissor).  All fragments of a triangle lie inside its vertex
+// bbox, so the intersection is pixel-identical and lets tile kernels skip
+// empty screen regions.
+static bool gles2_scissor_from_bbox(const ImDrawList* dl, ImDrawIdx idx_start,
+        GLsizei elem_count, ImVec2 clip_off, ImVec2 clip_scale,
+        int fb_height, int sc[4])
+{
+    if (elem_count <= 0 || elem_count > 4096) return false;
+    const ImDrawIdx* idx = dl->IdxBuffer.Data + idx_start;
+    const ImDrawVert* vtx = dl->VtxBuffer.Data;
+    const int vtx_count = dl->VtxBuffer.Size;
+    float bx0 = 1e30f, by0 = 1e30f, bx1 = -1e30f, by1 = -1e30f;
+    for (GLsizei i = 0; i < elem_count; i++) {
+        const unsigned int vi = (unsigned int)idx[i];
+        if (vi >= (unsigned int)vtx_count) return false;
+        const float px = (vtx[vi].pos.x - clip_off.x) * clip_scale.x;
+        const float py = (vtx[vi].pos.y - clip_off.y) * clip_scale.y;
+        if (px < bx0) bx0 = px;
+        if (py < by0) by0 = py;
+        if (px > bx1) bx1 = px;
+        if (py > by1) by1 = py;
+    }
+    if (!(bx1 >= bx0) || !(by1 >= by0)) return false;
+    int ix0 = (int)bx0; if ((float)ix0 > bx0) ix0--;
+    int ix1 = (int)bx1; if ((float)ix1 < bx1) ix1++;
+    int iy0 = (int)by0; if ((float)iy0 > by0) iy0--;
+    int iy1 = (int)by1; if ((float)iy1 < by1) iy1++;
+    const int gx0 = ix0, gx1 = ix1;
+    const int gy0 = fb_height - iy1, gy1 = fb_height - iy0;
+    const int nx0 = sc[0] > gx0 ? sc[0] : gx0;
+    const int ny0 = sc[1] > gy0 ? sc[1] : gy0;
+    const int nx1 = (sc[0] + sc[2]) < gx1 ? (sc[0] + sc[2]) : gx1;
+    const int ny1 = (sc[1] + sc[3]) < gy1 ? (sc[1] + sc[3]) : gy1;
+    if (nx1 <= nx0 || ny1 <= ny0) return false;
+    sc[0] = nx0; sc[1] = ny0; sc[2] = nx1 - nx0; sc[3] = ny1 - ny0;
+    return true;
+}
+
 // GLES2 Render function.
 // Note that this implementation is little overcomplicated because we are saving/setting up/restoring every OpenGL state explicitly.
 // This is in order to be able to run within an OpenGL engine that doesn't do so.
@@ -263,7 +341,7 @@ void    ImGui_ImplGLES2_RenderDrawData(ImDrawData* draw_data)
         GL_CALL(glBufferSubData(GL_ARRAY_BUFFER, 0, vtx_buffer_size, (const GLvoid*)cmd_list->VtxBuffer.Data));
         GL_CALL(glBufferSubData(GL_ELEMENT_ARRAY_BUFFER, 0, idx_buffer_size, (const GLvoid*)cmd_list->IdxBuffer.Data));
 
-        for (int cmd_i = 0; cmd_i < cmd_list->CmdBuffer.Size; cmd_i++)
+        for (int cmd_i = 0; cmd_i < cmd_list->CmdBuffer.Size; )
         {
             const ImDrawCmd* pcmd = &cmd_list->CmdBuffer[cmd_i];
             if (pcmd->UserCallback != NULL)
@@ -274,21 +352,79 @@ void    ImGui_ImplGLES2_RenderDrawData(ImDrawData* draw_data)
                     ImGui_ImplGLES2_SetupRenderState(draw_data, fb_width, fb_height);
                 else
                     pcmd->UserCallback(cmd_list, pcmd);
+                cmd_i++;
             }
             else
             {
                 // Project scissor/clipping rectangles into framebuffer space
                 ImVec2 clip_min((pcmd->ClipRect.x - clip_off.x) * clip_scale.x, (pcmd->ClipRect.y - clip_off.y) * clip_scale.y);
                 ImVec2 clip_max((pcmd->ClipRect.z - clip_off.x) * clip_scale.x, (pcmd->ClipRect.w - clip_off.y) * clip_scale.y);
-                if (clip_max.x <= clip_min.x || clip_max.y <= clip_min.y)
+                if (clip_max.x <= clip_min.x || clip_max.y <= clip_min.y) {
+                    cmd_i++;
                     continue;
+                }
+
+                int sc[4];
+                sc[0] = (int)clip_min.x;
+                sc[1] = (int)((float)fb_height - clip_max.y);
+                sc[2] = (int)(clip_max.x - clip_min.x);
+                sc[3] = (int)(clip_max.y - clip_min.y);
+                const ImTextureID tex_id = pcmd->GetTexID();
+                ImDrawIdx idx_start = pcmd->IdxOffset;
+                GLsizei total_elems = pcmd->ElemCount;
+                int next_i = cmd_i + 1;
+                if (pcmd->ElemCount >= 3 && pcmd->VtxOffset == 0) {
+                    while (next_i < cmd_list->CmdBuffer.Size) {
+                        const ImDrawCmd* q = &cmd_list->CmdBuffer[next_i];
+                        if (q->UserCallback != NULL || q->ElemCount < 3 ||
+                            q->VtxOffset != 0 || q->GetTexID() != tex_id ||
+                            q->IdxOffset != idx_start + total_elems)
+                            break;
+                        ImVec2 q_min((q->ClipRect.x - clip_off.x) * clip_scale.x,
+                                     (q->ClipRect.y - clip_off.y) * clip_scale.y);
+                        ImVec2 q_max((q->ClipRect.z - clip_off.x) * clip_scale.x,
+                                     (q->ClipRect.w - clip_off.y) * clip_scale.y);
+                        if (q_max.x <= q_min.x || q_max.y <= q_min.y)
+                            break;
+                        int qs[4];
+                        qs[0] = (int)q_min.x;
+                        qs[1] = (int)((float)fb_height - q_max.y);
+                        qs[2] = (int)(q_max.x - q_min.x);
+                        qs[3] = (int)(q_max.y - q_min.y);
+                        bool absorb = false;
+                        if (gles2_sc_rect_equal(sc, qs)) {
+                            absorb = true;
+                        } else if (gles2_sc_rect_contains(sc, qs) &&
+                                   gles2_verts_within_scissor(cmd_list, q,
+                                           clip_off, clip_scale, fb_height, qs)) {
+                            absorb = true;
+                        }
+                        if (!absorb) break;
+                        total_elems += q->ElemCount;
+                        next_i++;
+                    }
+                }
+
+                // Tighten to the merged vertex bbox when it is cheap to scan
+                bool all_zero_off = (pcmd->VtxOffset == 0);
+                for (int mi = cmd_i + 1; all_zero_off && mi < next_i; mi++)
+                    if (cmd_list->CmdBuffer[mi].VtxOffset != 0) all_zero_off = false;
+                if (all_zero_off) {
+                    int tight[4] = { sc[0], sc[1], sc[2], sc[3] };
+                    if (gles2_scissor_from_bbox(cmd_list, idx_start, total_elems,
+                            clip_off, clip_scale, fb_height, tight)) {
+                        sc[0] = tight[0]; sc[1] = tight[1];
+                        sc[2] = tight[2]; sc[3] = tight[3];
+                    }
+                }
 
                 // Apply scissor/clipping rectangle (Y is inverted in OpenGL)
-                GL_CALL(glScissor((int)clip_min.x, (int)((float)fb_height - clip_max.y), (int)(clip_max.x - clip_min.x), (int)(clip_max.y - clip_min.y)));
+                GL_CALL(glScissor(sc[0], sc[1], sc[2], sc[3]));
 
-                // Bind texture, Draw
-                glBindTexture(GL_TEXTURE_2D, (GLuint)(intptr_t)pcmd->GetTexID());
-                GL_CALL(glDrawElements(GL_TRIANGLES, (GLsizei)pcmd->ElemCount, sizeof(ImDrawIdx) == 2 ? GL_UNSIGNED_SHORT : GL_UNSIGNED_INT, (void*)(intptr_t)(pcmd->IdxOffset * sizeof(ImDrawIdx))));
+                // Bind texture, Draw (possibly several merged adjacent commands)
+                glBindTexture(GL_TEXTURE_2D, (GLuint)(intptr_t)tex_id);
+                GL_CALL(glDrawElements(GL_TRIANGLES, total_elems, sizeof(ImDrawIdx) == 2 ? GL_UNSIGNED_SHORT : GL_UNSIGNED_INT, (void*)(intptr_t)(idx_start * sizeof(ImDrawIdx))));
+                cmd_i = next_i;
             }
         }
     }

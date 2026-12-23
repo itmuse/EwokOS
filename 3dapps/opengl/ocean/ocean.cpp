@@ -39,6 +39,7 @@
 #include <math.h>
 
 #include <unistd.h>
+#include <sched.h>
 #include <ewoksys/proc.h>
 #include <ewoksys/keydef.h>
 #include <ewoksys/kernel_tic.h>
@@ -409,7 +410,7 @@ static void loop(void* p)
         return;
     }
     render_frame();
-    usleep(1000);
+    sched_yield();
 }
 
 int main(int argc, char** argv)

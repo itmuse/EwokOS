@@ -1157,7 +1157,6 @@ static void loop(void* p) {
         return;
     }
     render_frame();
-    usleep(3000);
 }
 
 int main(int argc, char** argv) {

@@ -59,11 +59,12 @@ def apply_rope(x, positions, cos, sin, style):
         .permute(0, 1, 3, 2).reshape(T, H, D)
 
 
-def attend_decode(q, k, v, n_head_kv, group, scale):
+def attend_decode(q, k, v, n_head_kv, group, scale, softcap=0.0):
     """One-token attention. q [1,H,D]; k/v [S,KVH,D] -> [1, H*D].
 
     Per query head: scores = K_h @ q_h (2D x 1D gemv), softmax, then
     probs [1,S] @ V_h (2D gemm) — both on the torch subset's KUDA path.
+    softcap > 0 (gemma2) caps scores via tanh(s/cap)*cap before softmax.
     """
     outs = []
     for kvh in range(n_head_kv):
@@ -72,16 +73,20 @@ def attend_decode(q, k, v, n_head_kv, group, scale):
         for g in range(group):
             qh = q.select(0, 0).select(0, kvh * group + g)   # [D]
             scores = torch.matmul(kh, qh) * scale            # [S]
+            if softcap > 0:
+                scores = torch.tanh(scores * (1.0 / softcap)) * softcap
             probs = torch.softmax(scores.reshape(1, scores.shape[0]), -1)
             outs.append(torch.matmul(probs, vh))             # [1, D]
     return torch.cat(outs, 1)
 
 
-def attend_prefill(q, k, v, positions, n_head_kv, group, scale, mask_base):
+def attend_prefill(q, k, v, positions, n_head_kv, group, scale, mask_base,
+                   softcap=0.0):
     """Chunked-prefill attention. q [T,H,D]; k/v [S,KVH,D] -> [T, H*D].
 
     mask_base is a prebuilt [1, S_max] arange row; the causal mask is
-    (key_pos > query_pos) * -1e30, broadcast-added before the softmax.
+    (key_pos > query_pos) * -1e30, broadcast-added after the optional
+    gemma2 softcap and before the softmax.
     """
     T, H, D = q.shape
     S = k.shape[0]
@@ -95,7 +100,9 @@ def attend_prefill(q, k, v, positions, n_head_kv, group, scale, mask_base):
         vh = v.select(1, kvh)
         for g in range(group):
             qh = q.select(1, kvh * group + g)              # [T, D]
-            scores = torch.matmul(qh, kht) * scale + mask  # [T, S]
-            probs = torch.softmax(scores, -1)
+            scores = torch.matmul(qh, kht) * scale         # [T, S]
+            if softcap > 0:
+                scores = torch.tanh(scores * (1.0 / softcap)) * softcap
+            probs = torch.softmax(scores + mask, -1)
             outs.append(torch.matmul(probs, vh).reshape(T, 1, D))
     return torch.cat(outs, 1).reshape(T, H * D)

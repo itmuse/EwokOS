@@ -606,7 +606,6 @@ static void loop(void* p)
     render_frame();
     /* Let whatever shares this core run, without parking: usleep(1000) is
      * tick-quantized to ~2 ms, which was up to half of every frame. */
-    sched_yield();
 }
 
 static int init_egl(xwin_t* xwin)
