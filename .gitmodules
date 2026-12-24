@@ -1,6 +1,8 @@
 [submodule "projects"]
 	path = projects
-	url = https://github.com/MisaZhu/ewokos.projects.git
+	url = https://github.com/itmuse/EwokOS.git
+	branch = deps/gaokun3-desktop-v0.1.0/projects
 [submodule "hardwares"]
 	path = hardwares
-	url = https://github.com/MisaZhu/ewokos.hardwares.git
+	url = https://github.com/itmuse/EwokOS.git
+	branch = deps/gaokun3-desktop-v0.1.0/hardwares
