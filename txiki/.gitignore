@@ -1,0 +1,10 @@
+third_party/
+aarch64/
+arm/
+x86/
+riscv/
+tests/host/*.key
+tests/host/*.pem
+tests/host/*.csr
+tests/host/*.srl
+tests/host/ext.cnf

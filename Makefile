@@ -149,6 +149,11 @@ kudacc:
 	@$(MAKE) -C kudacc
 
 
+# txiki uses pinned dependencies fetched separately. Keep it opt-in.
+txiki:
+	@$(MAKE) -C $(or $(ewokos),$(EWOKOS_ROOT_DIR))/system/network/libs ARCH=$(or $(ARCH),aarch64) HW=$(or $(HW),virt) libwebsockets-upstream
+	@$(MAKE) -C txiki all
+
 $(DIRS):
 	@$(MAKE) -C $@
 
@@ -178,7 +183,7 @@ list_deps:
 		} \
 		END { print "" }'
 
-.PHONY: all clean list_dirs list_deps kudacc $(DIRS)
+.PHONY: all clean list_dirs list_deps kudacc txiki $(DIRS)
 
 clean:	
 	@for dir in $(DIRS); do \
